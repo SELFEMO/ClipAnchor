@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api.js';
 import { HelpTip } from './widgets.jsx';
 
@@ -20,6 +20,15 @@ export function PositionMap({ settings, t, onSave }) {
     y: clamp(settings.popup_y ?? 24, 0, maxY)
   });
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    setDraft({ x: clamp(settings.popup_x ?? 24, 0, maxX), y: clamp(settings.popup_y ?? 24, 0, maxY) });
+  }, [settings.popup_x, settings.popup_y]);
+  useEffect(() => {
+    // 缩放后可用空间改变，收敛草稿坐标才能避免预览与保存结果不一致。
+    // Scaling changes the usable area; clamp draft coordinates so the preview agrees with the saved position.
+    setDraft((current) => ({ x: clamp(current.x, 0, maxX), y: clamp(current.y, 0, maxY) }));
+  }, [maxX, maxY]);
 
   function updateFromPointer(event) {
     const rect = mapRef.current?.getBoundingClientRect();
@@ -43,11 +52,14 @@ export function PositionMap({ settings, t, onSave }) {
 
   async function save() {
     setSaving(true);
+    setError('');
     try {
       // 定位器用“屏幕尺寸减去弹窗尺寸”作为最大坐标，是为了让真实弹窗和预览弹窗都不会越出屏幕边界。
       // The locator uses screen size minus popup size as the maximum coordinate so both the real popup and preview popup stay inside screen bounds.
       await api.savePopupPosition(draft.x, draft.y);
       onSave(draft.x, draft.y);
+    } catch (error) {
+      setError(String(error));
     } finally {
       setSaving(false);
     }
@@ -60,6 +72,7 @@ export function PositionMap({ settings, t, onSave }) {
 
   return (
     <div className="position-map-card">
+      {error ? <p role="alert" className="runtime-warning">{error}</p> : null}
       <div className="position-map-copy compact-title-help">
         <strong>{t('positionMapTitle')}</strong>
         <HelpTip text={t('positionMapHint')} />

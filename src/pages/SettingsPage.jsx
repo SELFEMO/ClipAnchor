@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { BadgeCheck, Keyboard, MapPinned, Power, RefreshCw, TriangleAlert } from 'lucide-react';
 import { api } from '../api.js';
+import { acceptSettings, createMutationQueue } from '../settingsState.js';
 import { detectSystemLanguageCode, getReferenceMessages, inferLanguageLabel, listLanguageChoices, normalizeLocaleCode } from '../i18n.js';
 import { shouldFlushLanguageProgress, yieldLanguagePackFrame } from '../languagePackProgress.js';
 import { formatShortcutForDisplay, normalizeShortcutForStorage } from '../shortcutDisplay.js';
@@ -49,15 +50,11 @@ function shortcutConflictMessage(conflict, t) {
 
 function normalizeSettings(value) {
   const provider = normalizeTranslationProvider(value?.translation_api_provider, value?.translation_api_url);
-  const storedKeys = { ...(value?.translation_api_keys || {}) };
-  if (!Object.prototype.hasOwnProperty.call(storedKeys, provider) && value?.translation_api_key) {
-    storedKeys[provider] = String(value.translation_api_key);
-  }
-  const activeKey = String(storedKeys[provider] || '');
+  const { translation_api_key: _secret, translation_api_keys: _secrets, ...publicValue } = value || {};
   // 旧版 settings.json 可能缺少新增字段；前端补齐默认值，是为了让升级后的设置页不因历史配置文件而失去控制项。
   // Older settings.json files may miss new fields; the frontend fills defaults so upgraded settings pages do not lose controls because of historical config files.
   return {
-    ...value,
+    ...publicValue,
     locale: value?.locale === 'auto' ? 'auto' : (normalizeLocaleCode(value?.locale || 'auto') || 'auto'),
     auto_update_enabled: value?.auto_update_enabled !== false,
     clipboard_paused: Boolean(value?.clipboard_paused),
@@ -70,8 +67,7 @@ function normalizeSettings(value) {
     filter_file: value?.filter_file !== false,
     translation_api_provider: provider,
     translation_api_url: getTranslationProvider(provider).endpoint,
-    translation_api_key: activeKey,
-    translation_api_keys: storedKeys,
+    credential_providers: value?.credential_providers || [],
     log_retention_days: Number(value?.log_retention_days || 7),
     shortcuts: {
       ...defaultShortcuts,
@@ -166,13 +162,25 @@ function readMessageStatus(status, key) {
 
 export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
   const [settings, setSettings] = useState(() => normalizeSettings(boot.settings));
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const enqueueMutation = useRef(createMutationQueue()).current;
+  const generationBusyRef = useRef(false);
+  const credentialDraftRef = useRef('');
+  const applySettings = (incoming) => {
+    const next = normalizeSettings(acceptSettings(settingsRef.current, incoming));
+    settingsRef.current = next;
+    setSettings(next);
+    onBootChange((current) => ({ ...current, settings: acceptSettings(current.settings, next) }));
+    return next;
+  };
   const [dataUsage, setDataUsage] = useState(null);
   const [logStatus, setLogStatus] = useState(null);
   const [cleanupDays, setCleanupDays] = useState(30);
   const [cleanupPreservePinned, setCleanupPreservePinned] = useState(true);
   const [settingsDialog, setSettingsDialog] = useState(null);
   const [languageCodeDraft, setLanguageCodeDraft] = useState('');
-  const [translationApiKeyDraft, setTranslationApiKeyDraft] = useState(() => String(settings.translation_api_key || ''));
+  const [translationApiKeyDraft, setTranslationApiKeyDraft] = useState('');
   const [languageGenerationState, setLanguageGenerationState] = useState({ busy: false, message: '', error: false, current: 0, total: 0, percent: 0 });
   const [languageReloadState, setLanguageReloadState] = useState({ busy: false, message: '', error: false });
   const [shortcutConflictResults, setShortcutConflictResults] = useState([]);
@@ -181,13 +189,13 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     // 设置页存在本地编辑态；当快捷键从后端改变服务开关时，需要用最新 boot 设置覆盖本地态。
     // The settings page has local edit state; when shortcuts change service switches in the backend, it must mirror the newest boot settings.
     const normalized = normalizeSettings(boot.settings);
-    setSettings(normalized);
-    setTranslationApiKeyDraft(String(normalized.translation_api_key || ''));
+    const current = acceptSettings(settingsRef.current, normalized);
+    settingsRef.current = current;
+    setSettings(current);
   }, [boot.settings]);
 
   useEffect(() => {
-    api.getDataUsage().then(setDataUsage).catch(() => setDataUsage(null));
-    api.getLogStatus().then(setLogStatus).catch(() => setLogStatus(null));
+    void Promise.all([api.getDataUsage().then(setDataUsage).catch(() => setDataUsage(null)), api.getLogStatus().then(setLogStatus).catch(() => setLogStatus(null))]);
   }, [boot.paths.data]);
 
   const globalShortcutsSupported = boot.capabilities?.global_shortcuts_supported !== false;
@@ -277,54 +285,30 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     };
   }, [boot.paths.locales, referenceLanguageMessages, onLanguagePacksChange]);
 
-  async function persist(next) {
-    const previous = normalizeSettings(settings);
-    const normalized = normalizeSettings(next);
-    // 语言与主题先同步到父级状态，可让 React 立即重建翻译器和主题类；若后端拒绝保存，再统一回滚，避免 Linux 上出现“按钮已选中但界面不变化”。
-    // Locale and theme are applied to parent state immediately so React can rebuild the translator and theme class; a backend rejection rolls everything back instead of leaving Linux controls selected without visual change.
-    setSettings(normalized);
-    onBootChange({ ...boot, settings: normalized });
+  async function persist(patch) {
+    // 只提交本次修改的字段，长时间运行的语言任务不会把旧隐私开关重新写回。
+    // Submit only changed fields so a long-running language task cannot restore obsolete privacy switches.
     try {
-      const saved = await api.saveSettings(normalized);
-      const normalizedSaved = normalizeSettings(saved);
-      setSettings(normalizedSaved);
-      onBootChange({ ...boot, settings: normalizedSaved });
-      return normalizedSaved;
+      return await enqueueMutation(async () => applySettings(await api.saveSettings(patch)));
     } catch (error) {
-      setSettings(previous);
-      onBootChange({ ...boot, settings: previous });
-      console.error('ClipAnchor settings save failed:', error);
-      throw error;
+      showSettingsAlert(t('settings'), String(error));
+      return null;
     }
   }
 
   async function toggleService(name, enabled) {
-    // 服务开关走专用命令，是为了和快捷键共享同一套后端状态更新与广播逻辑。
-    // Service switches use dedicated commands so UI clicks and shortcuts share the same backend update and broadcast path.
-    const saved = name === 'pin_service_enabled'
-      ? await api.setPinService(enabled)
-      : await api.setHistoryService(enabled);
-    setSettings(normalizeSettings(saved));
-    onBootChange({ ...boot, settings: normalizeSettings(saved) });
+    await persist({ [name]: enabled });
   }
 
   async function toggleAutostart(enabled) {
-    const previous = settings;
-    const optimistic = normalizeSettings({ ...settings, auto_start: enabled });
-    // 先更新界面再调用系统接口，是为了避免 Windows 注册表写入期间让开关看起来卡住。
-    // The UI updates before the system call so the switch never appears stuck while Windows writes the startup registry entry.
-    setSettings(optimistic);
     try {
-      const saved = await api.setAutostart(enabled);
-      setSettings(normalizeSettings(saved));
-      onBootChange({ ...boot, settings: normalizeSettings(saved) });
+      await enqueueMutation(async () => applySettings(await api.setAutostart(enabled)));
     } catch (error) {
-      setSettings(normalizeSettings(previous));
       showSettingsAlert(t('autoStart'), formatAutostartError(error, t));
     }
   }
 
-  const update = (patch) => persist({ ...settings, ...patch });
+  const update = (patch) => persist(patch);
 
   async function chooseLocale(locale) {
     const normalized = locale === 'auto' ? 'auto' : normalizeLocaleCode(locale);
@@ -334,6 +318,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     await api.logLanguagePackEvent('activate_requested', normalized, provider, true, 'settings-ui').catch(() => {});
     try {
       const saved = await update({ locale: normalized });
+      if (!saved) return null;
       await api.logLanguagePackEvent('activate_saved', saved.locale, provider, true, 'settings-ui').catch(() => {});
       return saved;
     } catch (error) {
@@ -344,66 +329,66 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
   }
 
   async function saveTranslationProvider(providerId) {
-    const previousProvider = getTranslationProvider(settings.translation_api_provider, settings.translation_api_url);
-    const normalized = normalizeTranslationProvider(providerId, settings.translation_api_url);
-    const provider = getTranslationProvider(normalized);
-    const storedKeys = {
-      ...(settings.translation_api_keys || {}),
-      [previousProvider.id]: previousProvider.supportsApiKey ? String(translationApiKeyDraft || '').trim() : ''
-    };
-    const nextKey = provider.supportsApiKey ? String(storedKeys[provider.id] || '') : '';
-    setTranslationApiKeyDraft(nextKey);
-    // 服务商切换时同时切换对应密钥，是为了避免把 UAPI 凭据继续显示或发送给无需密钥的 MyMemory 接口。
-    // Switching providers also switches the matching key so UAPI credentials are never left visible or sent to keyless MyMemory requests.
-    const saved = await update({
-      translation_api_provider: normalized,
-      translation_api_url: provider.endpoint,
-      translation_api_keys: storedKeys,
-      translation_api_key: nextKey
-    });
-    await api.logLanguagePackEvent('translation_provider_saved', '', provider.logName, true, normalized === defaultTranslationProvider ? 'default-provider' : 'selected-provider').catch(() => {});
-    return saved;
+    const provider = getTranslationProvider(providerId);
+    if (credentialDraftRef.current) {
+      try { await saveTranslationApiKey(credentialDraftRef.current); } catch (_) { return null; }
+    }
+    credentialDraftRef.current = '';
+    setTranslationApiKeyDraft('');
+    return update({ translation_api_provider: provider.id });
   }
 
   async function resetTranslationProvider() {
-    const provider = getTranslationProvider(defaultTranslationProvider);
+    try {
+      for (const provider of settingsRef.current.credential_providers || []) {
+        await enqueueMutation(async () => applySettings(await api.setTranslationCredential(provider, '')));
+      }
+    } catch (error) { showSettingsAlert(t('translationApiSettingsTitle'), String(error)); return null; }
+    credentialDraftRef.current = '';
     setTranslationApiKeyDraft('');
-    const saved = await update({
-      translation_api_provider: defaultTranslationProvider,
-      translation_api_url: provider.endpoint,
-      translation_api_keys: {},
-      translation_api_key: ''
-    });
-    await api.logLanguagePackEvent('translation_provider_reset', '', provider.logName, true, 'provider-and-keys-reset').catch(() => {});
-    return saved;
+    return update({ translation_api_provider: defaultTranslationProvider });
   }
 
-  async function saveTranslationApiKey(nextKey = translationApiKeyDraft) {
-    const provider = getTranslationProvider(settings.translation_api_provider, settings.translation_api_url);
-    if (!provider.supportsApiKey) return settings;
-    const normalizedKey = String(nextKey || '').trim();
-    const storedKeys = { ...(settings.translation_api_keys || {}), [provider.id]: normalizedKey };
-    if (normalizedKey === String(settings.translation_api_key || '')
-      && normalizedKey === String(settings.translation_api_keys?.[provider.id] || '')) return settings;
-    // 密钥保存只记录“是否存在”而不记录内容，是为了保留排错能力，同时避免把用户私密凭据写进日志。
-    // Key saving logs only whether a key exists, not its content, preserving diagnostics without writing private credentials to logs.
-    const saved = await update({ translation_api_key: normalizedKey, translation_api_keys: storedKeys });
-    await api.logLanguagePackEvent('translation_api_key_saved', '', provider.logName, true, normalizedKey ? 'key-present' : 'key-empty').catch(() => {});
-    return saved;
+  async function saveTranslationApiKey(nextKey = credentialDraftRef.current) {
+    const provider = getTranslationProvider(settingsRef.current.translation_api_provider);
+    const value = String(nextKey || '').trim();
+    if (!provider.supportsApiKey || !value) return settingsRef.current;
+    // 密钥只进入专用命令，公开设置与翻译请求不再重复传输凭据。
+    // Credentials enter only the dedicated command, never public settings or individual translation requests.
+    try {
+      const saved = await enqueueMutation(async () => applySettings(await api.setTranslationCredential(provider.id, value)));
+      if (credentialDraftRef.current.trim() === value) {
+        credentialDraftRef.current = '';
+        setTranslationApiKeyDraft('');
+      }
+      return saved;
+    } catch (error) {
+      showSettingsAlert(t('translationApiSettingsTitle'), String(error));
+      throw error;
+    }
   }
 
   async function clearTranslationApiKey() {
-    const provider = getTranslationProvider(settings.translation_api_provider, settings.translation_api_url);
-    setTranslationApiKeyDraft('');
-    const storedKeys = { ...(settings.translation_api_keys || {}), [provider.id]: '' };
-    const saved = await update({ translation_api_key: '', translation_api_keys: storedKeys });
-    await api.logLanguagePackEvent('translation_api_key_cleared', '', provider.logName, true, 'settings-ui').catch(() => {});
-    return saved;
+    const provider = getTranslationProvider(settingsRef.current.translation_api_provider);
+    try {
+      const saved = await enqueueMutation(async () => applySettings(await api.setTranslationCredential(provider.id, '')));
+      credentialDraftRef.current = '';
+      setTranslationApiKeyDraft('');
+      return saved;
+    } catch (error) {
+      showSettingsAlert(t('translationApiSettingsTitle'), String(error));
+      return null;
+    }
+  }
+
+  function changeTranslationApiKey(value) {
+    credentialDraftRef.current = value;
+    setTranslationApiKeyDraft(value);
   }
 
   function applyPastedTranslationApiKey(value) {
     const nextKey = String(value || '').replace(/[\r\n]+$/g, '').trim();
-    setTranslationApiKeyDraft(nextKey);
+    changeTranslationApiKey(nextKey);
     return nextKey;
   }
 
@@ -425,21 +410,20 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     }
   }
 
-  const updateShortcuts = (key, value) => update({ shortcuts: { ...defaultShortcuts, ...(settings.shortcuts || {}), [key]: value } });
+  const updateShortcuts = (key, value) => update({ shortcuts: { [key]: value } });
   const isMac = /Mac|iPhone|iPad|iPod/i.test(window.navigator?.platform || '');
 
   async function updateLogRetentionDays(value) {
     const days = Math.min(90, Math.max(1, Math.floor(Number(value) || 7)));
     // 日志保留天数立即写入设置，是为了让后端下一次轮转/刷新时按用户选择清理旧归档。
     // The log retention days are saved immediately so the backend can prune old archives using the user's choice on the next rotation or refresh.
-    await update({ log_retention_days: days });
+    if (!(await update({ log_retention_days: days }))) return;
     setLogStatus((previous) => previous ? { ...previous, retention_days: days } : previous);
     await refreshUsage();
   }
 
   async function refreshUsage() {
-    api.getDataUsage().then(setDataUsage).catch(() => setDataUsage(null));
-    api.getLogStatus().then(setLogStatus).catch(() => setLogStatus(null));
+    await Promise.all([api.getDataUsage().then(setDataUsage).catch(() => setDataUsage(null)), api.getLogStatus().then(setLogStatus).catch(() => setLogStatus(null))]);
   }
 
   async function openLogFolder() {
@@ -462,15 +446,20 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
   }
 
   async function exportHistory(format) {
-    const result = await api.exportHistory(format);
-    if (result) await refreshUsage();
+    try {
+      const result = await api.exportHistory(format);
+      if (result) await refreshUsage();
+    } catch (error) { showSettingsAlert(t('data'), String(error)); }
   }
 
   async function importHistory(format) {
-    const result = await api.importHistory(format);
-    if (result) {
-      await refreshUsage();
-    }
+    try {
+      const result = await api.importHistory(format);
+      if (result) {
+        await refreshUsage();
+        showSettingsAlert(t('data'), t('importHistorySummary').replace('{total}', String(result.total)).replace('{added}', String(result.added)).replace('{merged}', String(result.merged)));
+      }
+    } catch (error) { showSettingsAlert(t('data'), String(error)); }
   }
 
   function showSettingsAlert(title, message) {
@@ -489,6 +478,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       // 清空操作必须先确认再执行，是因为历史数据库位于便携 data 目录内且可能包含用户长期固定资料。
       // Clear actions require confirmation because the portable data database may hold long-lived favorite records.
       await api.clearAllData(preservePinned);
+      await refreshUsage();
       showSettingsAlert(t('data'), t('clearDone'));
     }, true);
   }
@@ -565,18 +555,18 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     return placeholders.reduce((value, [token, original]) => value.replaceAll(token, original), String(text || ''));
   }
 
-  async function translateUiString(text, targetCode, providerId = settings.translation_api_provider, apiKey = translationApiKeyDraft) {
+  async function translateUiString(text, targetCode, providerId = settingsRef.current.translation_api_provider) {
     if (!String(text || '').trim()) return text || '';
     const { safe, placeholders } = preservePlaceholders(text);
     const provider = getTranslationProvider(providerId, settings.translation_api_url);
     const apiTargetCode = mapTranslationTargetCode(targetCode, provider.id);
     // 翻译请求统一交给 Tauri 后端，是为了绕开 WebView 的 CORS/fetch 限制，并让每个 Provider 的请求格式与返回字段集中适配。
     // Translation requests are routed through the Tauri backend to avoid WebView CORS/fetch limits and keep provider-specific request/response adapters centralized.
-    const translated = await api.translateText(provider.id, apiTargetCode, safe, apiKey);
+    const translated = await api.translateText(provider.id, apiTargetCode, safe);
     return restorePlaceholders(translated || safe, placeholders);
   }
 
-  async function runLanguagePackGeneration(requestedCode, { activateAfterSave = false, regenerated = false, existingPack = null } = {}) {
+  async function performLanguagePackGeneration(requestedCode, { activateAfterSave = false, regenerated = false, existingPack = null } = {}) {
     const rawCode = String(requestedCode || '').trim();
     const targetCode = normalizeLocaleCode(rawCode || detectSystemLanguageCode());
     if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/.test(targetCode)) {
@@ -591,9 +581,8 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     }
 
     const effectiveProvider = getTranslationProvider(settings.translation_api_provider, settings.translation_api_url);
-    const activeApiKey = effectiveProvider.supportsApiKey ? String(translationApiKeyDraft || '').trim() : '';
-    if (effectiveProvider.supportsApiKey && activeApiKey !== String(settings.translation_api_key || '')) {
-      await saveTranslationApiKey(activeApiKey);
+    if (effectiveProvider.supportsApiKey && credentialDraftRef.current.trim()) {
+      await saveTranslationApiKey(credentialDraftRef.current);
     }
 
     const reference = getReferenceMessages('en');
@@ -662,7 +651,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
         let lastProgressFlushAt = 0;
         for (let index = 0; index < translateEntries.length; index += 1) {
           const [key, value, sourceHash] = translateEntries[index];
-          const valueTranslated = await translateUiString(value, targetCode, effectiveProvider.id, activeApiKey);
+          const valueTranslated = await translateUiString(value, targetCode, effectiveProvider.id);
           translated[key] = valueTranslated;
           nextMessageStatus[key] = {
             source_hash: sourceHash,
@@ -694,6 +683,8 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
 
       const saved = await api.saveLanguagePack({
         code: targetCode,
+        file_name: existingPack?.fileName || existingPack?.file_name || '',
+        file_hash: existingPack?.fileHash || existingPack?.file_hash || '',
         label,
         native_name: nativeName,
         source: existingPack?.source || `${providerName} (${mapTranslationTargetCode(targetCode, effectiveProvider.id)})`,
@@ -705,7 +696,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       });
       const packs = await refreshLanguagePacks();
       const nextLocale = saved?.code || targetCode;
-      if (activateAfterSave) await chooseLocale(nextLocale);
+      if (activateAfterSave && !(await chooseLocale(nextLocale))) throw new Error('Language pack was saved, but activation failed.');
 
       await api.logLanguagePackEvent(regenerated ? 'incremental_update_finished' : 'generate_finished', nextLocale, providerName, true, `${totalToTranslate} translated, ${reused} reused, ${removed} removed, ${manuallyProtected} manual-review`).catch(() => {});
       setLanguageCodeDraft('');
@@ -733,6 +724,21 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       await api.logLanguagePackEvent(regenerated ? 'incremental_update_failed' : 'generate_failed', targetCode, effectiveProvider.logName, false, rawError === 'TRANSLATION_RATE_LIMITED' ? '429 rate-limited' : rawError).catch(() => {});
       setLanguageGenerationState({ busy: false, message: userMessage, error: true, current: 0, total: 0, percent: 0 });
       return false;
+    }
+  }
+
+  async function runLanguagePackGeneration(code, options) {
+    if (generationBusyRef.current) return false;
+    generationBusyRef.current = true;
+    setLanguageGenerationState((current) => ({ ...current, busy: true }));
+    try {
+      return await performLanguagePackGeneration(code, options);
+    } catch (error) {
+      setLanguageGenerationState({ busy: false, message: String(error), error: true, current: 0, total: 0, percent: 0 });
+      return false;
+    } finally {
+      generationBusyRef.current = false;
+      setLanguageGenerationState((current) => ({ ...current, busy: false }));
     }
   }
 
@@ -795,9 +801,9 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           if (settings.locale === targetCode) {
             // 当前语言被删除前先切回自动，是为了避免设置继续指向一个已经不存在的本地语言文件。
             // The active locale is switched back to Auto before deletion so settings never point at a local pack that no longer exists.
-            await chooseLocale('auto');
+            if (!(await chooseLocale('auto'))) return;
           }
-          const removed = await api.deleteLanguagePack(targetCode);
+          const removed = await api.deleteLanguagePack(targetCode, language.fileName || language.file_name || '');
           await api.logLanguagePackEvent('delete_finished', targetCode, 'local-pack-store', Boolean(removed), removed ? 'file removed' : 'file missing').catch(() => {});
           const packs = await refreshLanguagePacks();
           onLanguagePacksChange(packs);
@@ -842,8 +848,8 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
         <PrivacySection
           t={t}
           settings={settings}
-          onPauseChange={async (paused) => { const saved = await api.setClipboardPaused(paused); setSettings(normalizeSettings(saved)); onBootChange({ ...boot, settings: normalizeSettings(saved) }); }}
-          onPrivacyModeChange={async (mode) => { const saved = await api.setPrivacyFilterMode(mode); setSettings(normalizeSettings(saved)); onBootChange({ ...boot, settings: normalizeSettings(saved) }); }}
+          onPauseChange={(paused) => update({ clipboard_paused: paused })}
+          onPrivacyModeChange={(mode) => update({ privacy_filter_mode: mode })}
           onFilterChange={(patch) => update(patch)}
         />
 
@@ -865,7 +871,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           saveTranslationProvider={saveTranslationProvider}
           activeTranslationProvider={activeTranslationProvider}
           translationApiKeyDraft={translationApiKeyDraft}
-          setTranslationApiKeyDraft={setTranslationApiKeyDraft}
+          setTranslationApiKeyDraft={changeTranslationApiKey}
           applyPastedTranslationApiKey={applyPastedTranslationApiKey}
           saveTranslationApiKey={saveTranslationApiKey}
           pasteTranslationApiKey={pasteTranslationApiKey}
@@ -934,11 +940,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
             <PositionMap
               settings={settings}
               t={t}
-              onSave={(x, y) => {
-                const next = { ...settings, popup_x: x, popup_y: y };
-                setSettings(next);
-                onBootChange({ ...boot, settings: next });
-              }}
+              onSave={() => {}}
             />
           </div>
         ) : null}
@@ -970,7 +972,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           <div className="version-update-panel">
             <div className="version-copy-block">
               <span>{t('softwareVersion')}</span>
-              <strong>ClipAnchor v{boot.app_version || updateStatus?.current_version || ''}</strong>
+              <strong>ClipAnchor</strong>
               <p>{updateStatus?.attention_required ? t('updateAttentionHint') : t('updateQuietHint')}</p>
             </div>
             <label className="setting-row version-auto-row"><SettingName help={t('helpAutoUpdate')}>{t('autoUpdate')}</SettingName><Switch checked={settings.auto_update_enabled !== false} onChange={(v) => update({ auto_update_enabled: v })} /></label>

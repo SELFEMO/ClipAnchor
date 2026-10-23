@@ -44,3 +44,8 @@ pub fn dismiss_update_prompt(state: State<'_, AppState>) -> Result<UpdateStatusP
     // Dismissing later hides only the proactive prompt while keeping the update-entry dot so the main window is not interrupted every time it opens.
     update_service::dismiss_prompt(&state.paths)
 }
+
+#[tauri::command]
+pub fn open_update_download(state: State<'_, AppState>) -> Result<(), String> {
+    update_service::open_manual_download(&state.paths)
+}

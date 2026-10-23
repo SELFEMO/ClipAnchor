@@ -3,6 +3,7 @@
 // The Objective-C runtime bridge macros expand an old cargo-clippy cfg; containing that dependency noise at the crate root keeps macOS release output focused on actionable issues.
 
 mod app_log;
+mod atomic_file;
 mod app_menu;
 mod autostart;
 mod clipboard_service;
@@ -11,6 +12,7 @@ mod database;
 mod fs_guard;
 mod models;
 mod privacy;
+mod resource_store;
 mod secrets;
 mod macos_native;
 mod paths;
@@ -49,7 +51,7 @@ fn reconcile_autostart_setting(state: &AppState) {
         }
     };
 
-    match autostart::reconcile(configured, &state.paths.root) {
+    match autostart::reconcile_with_data(configured, &state.paths.root, &state.paths.data) {
         Ok(actual) if actual != configured => {
             let mut settings_guard = match state.settings.lock() {
                 Ok(settings) => settings,
@@ -63,13 +65,15 @@ fn reconcile_autostart_setting(state: &AppState) {
             };
             // 系统启动项可能在应用外被修改；把核验后的实际状态写回设置，是为了避免界面显示过期值并在下次操作时覆盖用户选择。
             // OS startup entries can change outside the app; writing the verified state back prevents stale UI and avoids overwriting the user's choice later.
-            settings_guard.auto_start = actual;
-            if let Err(error) = settings::save(&state.paths, &settings_guard) {
+            let mut candidate = settings_guard.clone();
+            candidate.auto_start = actual;
+            if let Err(error) = settings::save(&state.paths, &candidate) {
                 log_startup_issue(
                     state,
                     &format!("Autostart state was detected but could not be persisted: {}", error),
                 );
             } else {
+                *settings_guard = candidate;
                 log_startup_issue(
                     state,
                     &format!("Autostart setting synchronized with operating system state: {}", actual),
@@ -169,6 +173,7 @@ pub fn run() {
             log_language_pack_event,
             translate_ui_text,
             save_settings,
+            set_translation_credential,
             check_shortcut_conflicts,
             set_pin_service,
             set_history_service,
@@ -184,6 +189,7 @@ pub fn run() {
             toggle_record_pin,
             create_text_record,
             update_text_record,
+            update_popup_text,
             pin_history_item,
             validate_record,
             validate_favorites,
@@ -206,6 +212,7 @@ pub fn run() {
             get_update_status,
             check_update,
             install_downloaded_update,
+            open_update_download,
             dismiss_update_prompt,
             minimize_window,
             toggle_maximize_window,
@@ -251,9 +258,16 @@ pub fn run() {
             }
             if let Err(error) = database::init(&state.paths) {
                 log_startup_issue(&state, &format!("Database initialization failed: {}", error));
+                if let Ok(mut issues) = state.startup_issues.lock() { issues.push("History storage could not be initialized. History capture is unavailable.".into()); }
+                if let Ok(mut settings) = state.settings.lock() { settings.history_service_enabled = false; }
             } else {
                 log_startup_issue(&state, "Database initialized");
+                if let Err(error) = resource_store::cleanup_unreferenced(&state) {
+                    log_startup_issue(&state, &format!("Resource cleanup deferred: {}", error));
+                }
+                resource_store::start_cleanup_worker(state.clone());
             }
+            start_language_pack_watcher(handle.clone(), state.clone());
             if let Err(error) = clipboard_service::ensure_monitor(handle.clone(), state.clone()) {
                 log_startup_issue(&state, &format!("Clipboard monitor initialization skipped: {}", error));
             } else {

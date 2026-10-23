@@ -3,6 +3,8 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Activity, CheckCircle2, ClipboardList, Download, Info, Loader2, LogOut, Maximize2, Minus, Moon, RefreshCw, Settings, Sparkles, Star, Sun, X } from 'lucide-react';
 import { api } from './api.js';
+import { acceptSettings } from './settingsState.js';
+import { updateAction } from './updateState.js';
 import { createTranslator, getReferenceMessages } from './i18n.js';
 import { resolveThemeClass, useDocumentThemeSync, useSystemThemePreference } from './theme.js';
 import { shortcutDisplayTokens } from './shortcutDisplay.js';
@@ -52,7 +54,7 @@ function updateDialogCopy(t, status) {
   if (key === 'asset_unavailable') {
     return { icon: Info, title: t('updateAssetUnavailableTitle'), message: t('updateAssetUnavailableMessage'), detail: t('updateAssetUnavailableDetail') };
   }
-  if (key === 'update_available') {
+  if (key === 'update_available' || key === 'manual_update') {
     return { icon: Download, title: t('updateAvailableTitle'), message: t('updateAvailableMessage'), detail: t('updateAvailableDetail') };
   }
   if (key === 'update_failed') {
@@ -63,13 +65,21 @@ function updateDialogCopy(t, status) {
 
 function UpdateStatusDialog({ t, status, onClose, onInstall }) {
   const copy = updateDialogCopy(t, status);
+  const updateMessageKeys = {
+    release_checksum_unavailable: 'updateChecksumUnavailable',
+    manual_update_required: 'updateManualChannel',
+    update_install_failed: 'updateInstallFailed',
+    update_install_succeeded: 'updateInstallSucceeded'
+  };
+  const resultMessage = updateMessageKeys[status?.message] ? t(updateMessageKeys[status.message]) : '';
   const Icon = copy.icon || Info;
   const downloaded = Number(status?.downloaded_bytes || 0);
   const total = Number(status?.total_bytes || 0);
   const progress = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
   const showProgress = ['checking', 'downloading', 'installing'].includes(status?.status);
-  const showInstall = Boolean(status?.install_ready || status?.asset_url) && !['checking', 'downloading', 'installing', 'no_update'].includes(status?.status);
-  const primaryLabel = status?.status === 'no_update' ? t('ok') : (showInstall ? t('updateInstallNow') : t('ok'));
+  const action = updateAction(status);
+  const showInstall = Boolean(action);
+  const primaryLabel = action === 'install' ? t('updateInstallNow') : action === 'download' ? t('updateManualDownload') : t('ok');
   // 更新弹窗只保留必要的用户动作与结果，避免发布说明中的开发者链接或变更日志噪音直接暴露给用户。
   // The update dialog keeps only essential user actions and results so developer links or changelog noise from release notes are not exposed directly to users.
   const metaRows = [
@@ -86,6 +96,7 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
         <div className="settings-dialog-copy update-placeholder-copy update-status-copy">
           <strong>{copy.title}</strong>
           <p>{copy.message}</p>
+          {resultMessage ? <p role="status">{resultMessage}</p> : null}
           {copy.detail ? <p className="update-placeholder-note">{copy.detail}</p> : null}
           {showProgress ? (
             <div className={`update-progress ${total > 0 ? 'is-determinate' : 'is-indeterminate'}`}>
@@ -148,10 +159,16 @@ function AppTitlebar({ t }) {
       onPointerDown: stopWindowControlEvent,
       onMouseDown: stopWindowControlEvent,
       onPointerUp: (event) => {
+        if (event.button !== 0) return;
         stopWindowControlEvent(event);
         runWindowAction(action, fallback);
       },
-      onClick: stopWindowControlEvent
+      onClick: (event) => {
+        stopWindowControlEvent(event);
+        // 键盘激活没有 pointerup，保留原生按钮的 Enter/Space 行为才能让窗口控制可访问。
+        // Keyboard activation has no pointerup, so preserve native Enter/Space behavior for accessible window controls.
+        if (event.detail === 0) runWindowAction(action, fallback);
+      }
     };
   }
 
@@ -171,7 +188,16 @@ function AppTitlebar({ t }) {
 
 export default function App() {
   const route = useMemo(viewFromUrl, []);
+  // 弹窗使用独立生命周期，避免它消费主窗口更新提示或调用无权限的主窗口命令。
+  // Popups have a separate lifecycle so they cannot consume main-window update prompts or invoke main-only commands.
+  return route.view === 'popup' ? <PopupWindow id={route.id} /> : <MainApp route={route} />;
+}
+
+function MainApp({ route }) {
   const [boot, setBoot] = useState(null);
+  const [bootError, setBootError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const applySettings = (settings) => setBoot((current) => current ? { ...current, settings: acceptSettings(current.settings, settings) } : current);
   const [tab, setTab] = useState('clipboard');
   const [refreshKey, setRefreshKey] = useState(0);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
@@ -183,9 +209,11 @@ export default function App() {
   useDocumentThemeSync(activeThemeClass);
 
   useEffect(() => {
+    const showActionError = (event) => setActionError(String(event.detail || 'Operation failed.'));
+    window.addEventListener('clipanchor-action-error', showActionError);
     const requiredLanguageMessages = getReferenceMessages('en');
     Promise.all([api.bootstrap(), api.listLanguagePacks(requiredLanguageMessages).catch(() => [])]).then(([payload, packs]) => {
-      setBoot(payload);
+      setBoot((current) => ({ ...payload, settings: acceptSettings(current?.settings, payload.settings) }));
       setLanguagePacks(Array.isArray(packs) ? packs : []);
       return api.getUpdateStatus();
     }).then((status) => {
@@ -194,12 +222,16 @@ export default function App() {
       if (status.prompt_on_main_open) {
         setUpdateDialogOpen(true);
       }
-    }).catch(console.error);
+    }).catch((error) => { console.error('ClipAnchor initialization failed:', error); setBootError(String(error)); });
     const historyUnlistenPromise = listen('history-updated', () => setRefreshKey((value) => value + 1));
+    const recordUnlistenPromise = listen('record-updated', () => setRefreshKey((value) => value + 1));
+    const languageUnlistenPromise = listen('language-packs-changed', () => {
+      api.listLanguagePacks(requiredLanguageMessages).then(setLanguagePacks).catch(console.error);
+    });
     const settingsUnlistenPromise = listen('clipanchor-settings-changed', (event) => {
       // 快捷键会直接修改后端设置，因此主窗口必须监听设置广播，确保“基础设置”里的开关实时同步。
       // Shortcuts mutate backend settings directly, so the main window listens for broadcasts to keep Basic Settings switches in sync.
-      setBoot((current) => current ? { ...current, settings: event.payload } : current);
+      applySettings(event.payload);
     });
     const updateUnlistenPromise = listen('clipanchor-update-status', (event) => {
       // 后台更新检查只记录状态，真正的提示延后到主界面可见时展示，避免自启动静默模式打断用户。
@@ -219,7 +251,7 @@ export default function App() {
         // 主界面从长时间轻量模式恢复时主动重新拉取基础状态，是为了避免隐藏期间的设置、更新和历史变更让界面停留在旧快照。
         // When the main UI returns from a long Lite-mode session, refreshing bootstrap state prevents settings, update, and history views from showing stale snapshots.
         const [payload, status, packs] = await Promise.all([api.bootstrap(), api.getUpdateStatus(), api.listLanguagePacks(requiredLanguageMessages).catch(() => [])]);
-        setBoot(payload);
+        setBoot((current) => ({ ...payload, settings: acceptSettings(current?.settings, payload.settings) }));
         setLanguagePacks(Array.isArray(packs) ? packs : []);
         setUpdateStatus(status);
         setRefreshKey((value) => value + 1);
@@ -231,6 +263,9 @@ export default function App() {
       }
     });
     return () => {
+      window.removeEventListener('clipanchor-action-error', showActionError);
+      recordUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
+      languageUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
       historyUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
       settingsUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
       updateUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
@@ -319,6 +354,7 @@ export default function App() {
           <Sparkles size={30} />
         </div>
         <p>ClipAnchor</p>
+        {bootError ? <div role="alert"><p>{bootError}</p><button onClick={() => window.location.reload()}>Retry</button></div> : null}
       </main>
     );
   }
@@ -333,16 +369,11 @@ export default function App() {
     // 主题切换直接写入共享设置，是为了让主窗口、弹窗和下次启动保持同一套视觉状态。
     // Theme changes are persisted through shared settings so the main window, popups, and next launch keep one visual state.
     const nextTheme = isDark ? 'light' : 'dark';
-    const previousSettings = boot.settings;
-    // 先更新 React 状态可让 Linux WebView 立即切换；保存失败时再回滚，避免系统调用延迟让按钮看似无效。
-    // Updating React first makes the Linux WebView switch immediately; a failed save rolls back instead of making the button appear unresponsive during system calls.
-    setBoot({ ...boot, settings: { ...boot.settings, theme: nextTheme } });
     try {
-      const saved = await api.saveSettings({ ...boot.settings, theme: nextTheme });
-      setBoot((current) => ({ ...current, settings: saved }));
+      applySettings(await api.saveSettings({ theme: nextTheme }));
+      setActionError('');
     } catch (error) {
-      setBoot((current) => ({ ...current, settings: previousSettings }));
-      console.error('ClipAnchor theme switch failed:', error);
+      setActionError(String(error));
     }
   }
 
@@ -382,6 +413,11 @@ export default function App() {
   }
 
   async function installUpdate() {
+    if (updateAction(updateStatus) === 'download') {
+      try { await api.openUpdateDownload(); }
+      catch (error) { setActionError(String(error)); }
+      return;
+    }
     // 安装按钮只调用后端统一入口，是为了避免前端按平台拼接安装命令导致 Windows、macOS、Linux 行为分叉。
     // The install button calls one backend entry so the frontend does not duplicate platform-specific installer commands.
     setUpdateStatus((current) => ({ ...(current || {}), status: 'installing' }));
@@ -483,6 +519,9 @@ export default function App() {
           </header>
 
           <div className="content-surface">
+            {(boot.startup_issues || []).map((issue, index) => <p className="runtime-warning" role="alert" key={index}>{issue}</p>)}
+            {boot.settings.credential_warning ? <p className="runtime-warning" role="alert">{boot.settings.credential_warning}</p> : null}
+            {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
             {tab === 'clipboard' ? (
               <ClipboardPage t={t} refreshKey={refreshKey} mode="clipboard" />
             ) : tab === 'favorites' ? (

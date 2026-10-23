@@ -2,7 +2,7 @@ use crate::{app_log, models::UpdateStatusPayload, paths::DataPaths, update_trust
 #[cfg(target_os = "windows")]
 use crate::fs_guard;
 use chrono::{SecondsFormat, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::fs::PermissionsExt;
@@ -22,6 +22,28 @@ const UPDATE_STATUS_FILE: &str = "update-status.json";
 const UPDATE_DIR: &str = "updates";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/SELFEMO/ClipAnchor/releases";
 const DOWNLOAD_USER_AGENT: &str = "ClipAnchor-Updater";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct InstallAttempt {
+    id: String,
+    target_version: String,
+    #[serde(default)]
+    target_executable: String,
+    started_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallResult {
+    attempt_id: String,
+    success: bool,
+    message: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct VerifiedDownload {
+    asset_url: String,
+    sha256: String,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 struct GitHubRelease {
@@ -75,6 +97,7 @@ impl Drop for UpdateCheckGuard {
 }
 
 fn try_begin_update_check() -> Option<UpdateCheckGuard> {
+    if UPDATE_INSTALL_HANDOFF_STARTED.load(AtomicOrdering::Acquire) { return None; }
     // 同一进程只允许一个检查任务写状态文件，是为了避免启动检查与手动检查互相覆盖、重复下载或重复弹出提示。
     // Only one check may write the status file per process, preventing startup and manual checks from overwriting each other, downloading twice, or reopening the same prompt.
     UPDATE_CHECK_RUNNING
@@ -84,6 +107,11 @@ fn try_begin_update_check() -> Option<UpdateCheckGuard> {
 }
 
 pub fn startup_background_check(app: &AppHandle, paths: &DataPaths, started_in_lite_mode: bool, auto_update_enabled: bool) -> UpdateStatusPayload {
+    // 先消费安装结果，避免启动检查覆盖失败证据并让用户误以为上一次安装成功。
+    // Consume installer outcomes first so startup checks cannot erase failure evidence or imply that the previous install succeeded.
+    if read_status(paths).map(|status| status.status == "installing").unwrap_or(false) {
+        return main_open_check(paths);
+    }
     if !auto_update_enabled {
         // 自动更新关闭时仍写入明确状态，是为了让设置页显示真实状态且启动阶段不再访问网络。
         // When auto update is disabled, an explicit status is saved so Settings shows the real state and startup never touches the network.
@@ -131,38 +159,34 @@ pub fn startup_background_check(app: &AppHandle, paths: &DataPaths, started_in_l
     checking
 }
 
-fn reconcile_stale_installing_status(
+fn reconcile_installing_status(
     mut status: UpdateStatusPayload,
-    current_version: &str,
-    log_text: &str,
+    current: &str,
+    result: Option<&InstallResult>,
+    timed_out: bool,
     package_still_present: bool,
+    target_process: bool,
 ) -> UpdateStatusPayload {
-    if status.status != "installing" {
-        return status;
-    }
-    status.current_version = Some(current_version.to_string());
-    if let Some(latest) = status.latest_version.as_deref() {
-        if compare_versions(current_version, latest) != Ordering::Less {
-            status.status = "idle".into();
-            status.update_available = false;
-            status.update_failed = false;
-            status.install_ready = false;
-            status.attention_required = false;
-            status.prompt_on_main_open = false;
-            status.message = Some("windows_install_succeeded".into());
-            return status;
-        }
-    }
-    let apply_failed = log_text.contains("Windows update apply failed");
-    let apply_finished = log_text.contains("Windows update apply script finished");
-    if apply_failed || apply_finished {
+    if status.status != "installing" { return status; }
+    status.current_version = Some(current.to_string());
+    let replaced = target_process && status.latest_version.as_deref()
+        .map(|latest| compare_versions(current, latest) != Ordering::Less).unwrap_or(false);
+    if replaced && result.map(|result| result.success).unwrap_or(true) {
+        status.status = "idle".into();
+        status.update_available = false;
+        status.update_failed = false;
+        status.install_ready = false;
+        status.attention_required = false;
+        status.prompt_on_main_open = false;
+        status.message = Some("update_install_succeeded".into());
+    } else if result.is_some() || timed_out {
         status.status = "update_failed".into();
         status.update_failed = true;
         status.attention_required = true;
         status.prompt_on_main_open = false;
-        status.update_available = true;
-        status.install_ready = package_still_present;
-        status.message = Some("windows_install_did_not_replace_running_app".into());
+        status.update_available = !replaced;
+        status.install_ready = package_still_present && !replaced;
+        status.message = Some(result.filter(|result| !result.success).map(|result| result.message.clone()).unwrap_or_else(|| "update_install_failed".into()));
     }
     status
 }
@@ -170,17 +194,36 @@ fn reconcile_stale_installing_status(
 pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
     let mut status = read_status(paths).unwrap_or_else(|| idle_status("main_open"));
     if status.status == "installing" {
-        let log_text = fs::read_to_string(paths.logs.join("windows-update.log")).unwrap_or_default();
+        let attempt = fs::read(paths.data.join(UPDATE_DIR).join("install-attempt.json"))
+            .ok().and_then(|bytes| serde_json::from_slice::<InstallAttempt>(&bytes).ok());
+        let result = fs::read(paths.data.join(UPDATE_DIR).join("install-result.json"))
+            .ok().and_then(|bytes| serde_json::from_slice::<InstallResult>(&bytes).ok());
+        let target_process = std::env::current_exe().ok().is_some_and(|executable| attempt.as_ref().is_some_and(|attempt| attempt_targets_executable(attempt, &executable)));
+        if let Some(attempt) = attempt.as_ref() {
+            if target_process && !attempt.id.is_empty() && attempt.id.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
+                && compare_versions(&current_version(), &attempt.target_version) != Ordering::Less
+            {
+                // 新进程确认目标版本已经启动，避免安装助手靠进程名误认另一个旧副本。
+                // The new process acknowledges its target version so helpers cannot mistake another old copy for a successful restart.
+                let _ = fs::write(paths.data.join(UPDATE_DIR).join(format!("install-result.json.started-{}", attempt.id)), b"started");
+            }
+        }
+        let matched = result.filter(|result| attempt.as_ref().map(|attempt| attempt.id == result.attempt_id).unwrap_or(false));
+        let timed_out = attempt.as_ref().map(|attempt| Utc::now().timestamp() - attempt.started_at > 600).unwrap_or(true);
+        // 结果必须绑定本次尝试，历史日志中的失败文字不能污染后续安装。
+        // Outcomes must match this attempt so failure text in historical logs cannot contaminate later installs.
         let package_still_present = status
             .downloaded_path
             .as_deref()
             .map(|path| Path::new(path).is_file())
             .unwrap_or(false);
-        let reconciled = reconcile_stale_installing_status(
+        let reconciled = reconcile_installing_status(
             status,
             &current_version(),
-            &log_text,
+            matched.as_ref(),
+            timed_out,
             package_still_present,
+            target_process,
         );
         if reconciled.status != "installing" {
             let _ = save_status(paths, &reconciled);
@@ -251,6 +294,20 @@ pub fn manual_check(paths: &DataPaths, source: &str) -> UpdateStatusPayload {
     checking
 }
 
+pub fn open_manual_download(paths: &DataPaths) -> Result<(), String> {
+    let url = read_status(paths).and_then(|status| status.asset_url).ok_or("No manual update download is available")?;
+    crate::update_trust::assert_manual_release_url(&url)?;
+    // 缺少可信摘要时只打开浏览器手动下载，绝不通过此入口启动安装器或提升权限。
+    // Without a trusted digest, open only a browser download; this path must never launch an installer or request elevation.
+    #[cfg(target_os = "windows")]
+    let mut command = Command::new("explorer");
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("xdg-open");
+    command.arg(url).spawn().map(|_| ()).map_err(|error| error.to_string())
+}
+
 pub fn install_downloaded_update(app: &AppHandle, paths: &DataPaths) -> Result<UpdateStatusPayload, String> {
     if UPDATE_INSTALL_HANDOFF_STARTED
         .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
@@ -261,6 +318,10 @@ pub fn install_downloaded_update(app: &AppHandle, paths: &DataPaths) -> Result<U
         return read_status(paths).ok_or_else(|| "Update installation is already starting".to_string());
     }
 
+    if UPDATE_CHECK_RUNNING.load(AtomicOrdering::Acquire) {
+        UPDATE_INSTALL_HANDOFF_STARTED.store(false, AtomicOrdering::Release);
+        return Err("Wait for the update check to finish before installing".into());
+    }
     let result = install_downloaded_update_once(app, paths);
     match result {
         Ok((status, quit_after_launch)) => {
@@ -280,6 +341,32 @@ pub fn install_downloaded_update(app: &AppHandle, paths: &DataPaths) -> Result<U
     }
 }
 
+fn normalized_executable_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    { return PathBuf::from(fs_guard::strip_verbatim_prefix(&resolved).to_string_lossy().to_ascii_lowercase()); }
+    #[cfg(not(target_os = "windows"))]
+    { resolved }
+}
+
+fn attempt_targets_executable(attempt: &InstallAttempt, executable: &Path) -> bool {
+    // 版本相同的另一个副本不能确认本次安装成功；启动确认必须绑定实际替换的可执行路径。
+    // Another copy with the same version cannot acknowledge this installation; startup confirmation must match the executable path actually being replaced.
+    !attempt.target_executable.is_empty() && normalized_executable_path(Path::new(&attempt.target_executable)) == normalized_executable_path(executable)
+}
+
+fn installation_target_executable() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let running = current_macos_app_bundle().ok_or("Cannot locate the running application bundle")?;
+        let name = executable.file_name().ok_or("Cannot locate the running executable")?;
+        return Ok(macos_install_target_app_bundle(&running).join("Contents/MacOS").join(name));
+    }
+    #[cfg(not(target_os = "macos"))]
+    { Ok(executable) }
+}
+
 fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<(UpdateStatusPayload, bool), String> {
     let mut status = read_status(paths).ok_or_else(|| "No downloaded update is available".to_string())?;
     let local_path = status.downloaded_path.clone().unwrap_or_default();
@@ -290,17 +377,32 @@ fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<
         return Err("No trusted installer package is available".into());
     }
     if !recorded_url.trim().is_empty() {
-        update_trust::assert_allowed_download_url(&recorded_url)?;
+        update_trust::assert_release_asset_url(&recorded_url)?;
         let actual_fingerprint = update_trust::hex_sha256(recorded_url.as_bytes());
         if expected_url_fingerprint.trim().is_empty() || actual_fingerprint != expected_url_fingerprint {
             return Err("Update URL fingerprint does not match the download record".into());
         }
-    } else if expected_url_fingerprint.trim().is_empty() {
+    } else {
         return Err("Update download metadata is incomplete".into());
     }
     let package = update_trust::trusted_update_package_path(paths, &local_path, &expected_hash)?;
+    let receipt: VerifiedDownload = fs::read(package.with_extension("verified.json"))
+        .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| "Check for updates again to verify the release checksum".to_string())?;
+    if receipt.asset_url != recorded_url || receipt.sha256 != expected_hash {
+        return Err("Update package has no matching published checksum receipt".into());
+    }
     let expected_version = status.latest_version.clone().unwrap_or_else(current_version);
-    let quit_after_launch = open_installer_path(app, paths, &package, &expected_version)?;
+    let attempt = InstallAttempt {
+        id: format!("{}-{}", Utc::now().timestamp_millis(), std::process::id()),
+        target_version: expected_version.clone(),
+        target_executable: installation_target_executable()?.to_string_lossy().to_string(),
+        started_at: Utc::now().timestamp(),
+    };
+    let update_dir = paths.data.join(UPDATE_DIR);
+    let _ = fs::remove_file(update_dir.join("install-result.json"));
+    crate::atomic_file::write(&update_dir.join("install-attempt.json"), &serde_json::to_vec(&attempt).map_err(|error| error.to_string())?)?;
+    let quit_after_launch = open_installer_path(app, paths, &package, &expected_version, &expected_hash, &attempt.id)?;
 
     // 只有独立覆盖脚本真正接管时才进入 installing；系统包管理器或发布页仅被打开时仍保留可安装状态，避免界面永久卡在忙碌态。
     // The state becomes installing only after a detached replacement helper takes over; opening a package manager or release page keeps the update installable instead of leaving the UI permanently busy.
@@ -366,6 +468,16 @@ fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, in
     status.release_name = Some(selected.release_name.clone());
     status.release_notes = Some(selected.release_notes.clone());
 
+    #[cfg(target_os = "linux")]
+    if !std::env::current_exe().map(|path| linux_system_package_layout(&path)).unwrap_or(false) {
+        // Homebrew 和解压版保留原渠道更新，不能先下载系统安装包再提示用户混用安装方式。
+        // Homebrew and unpacked copies keep their original update channel rather than downloading a system package and inviting a mixed installation.
+        status.status = "manual_update".into();
+        status.message = Some("manual_update_required".into());
+        status.asset_url = Some("https://github.com/SELFEMO/ClipAnchor/releases".into());
+        return status;
+    }
+
     let Some(asset) = selected.asset.clone() else {
         app_log::warn(paths, "update", format!("no compatible release asset found for tag {}", selected.release_tag));
         // 新 tag 没有当前系统安装包时不能进入可安装状态，是为了防止“发现更新”后按钮没有有效更新包可打开。
@@ -395,11 +507,14 @@ fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, in
         Ok(value) => value,
         Err(error) => {
             app_log::warn(paths, "update", format!("release checksum lookup failed: {}", error));
-            None
+            status.status = "update_failed".into();
+            status.update_failed = true;
+            status.message = Some("release_checksum_unavailable".into());
+            return status;
         }
     };
 
-    match download_asset(paths, &asset, published_hash.as_deref()) {
+    match download_asset(paths, &asset, &published_hash) {
         Ok((path, sha256)) => {
             app_log::info(paths, "update", format!("update package downloaded: {}", path.to_string_lossy()));
             status.status = "downloaded".into();
@@ -580,10 +695,10 @@ fn published_installer_file_name(path: &Path) -> String {
     }
 }
 
-fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: Option<&str>) -> Result<(PathBuf, String), String> {
+fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str) -> Result<(PathBuf, String), String> {
     // 缓存按资产 URL 指纹、服务端大小和 SHA-256 共同验证，是为了复用完整包，同时避免零字节、中断文件或被替换的安装包被当成可安装更新。
     // Cache reuse validates the asset URL fingerprint, server size, and SHA-256 so complete packages are reused while empty, interrupted, or swapped files cannot be treated as installable.
-    update_trust::assert_allowed_download_url(&asset.browser_download_url)?;
+    update_trust::assert_release_asset_url(&asset.browser_download_url)?;
     let dir = paths.data.join(UPDATE_DIR);
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let target = dir.join(update_asset_cache_name(asset));
@@ -591,8 +706,9 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: Optio
         if let Ok(existing_hash) = update_trust::hex_sha256_file(&target) {
             let size_ok = target.metadata().ok().map(|metadata| metadata.len()).unwrap_or(0) > 0
                 && asset.size.map(|expected| expected == target.metadata().map(|metadata| metadata.len()).unwrap_or(0)).unwrap_or(true);
-            let hash_ok = expected_sha256.map(|expected| expected.eq_ignore_ascii_case(&existing_hash)).unwrap_or(true);
+            let hash_ok = expected_sha256.eq_ignore_ascii_case(&existing_hash);
             if size_ok && hash_ok {
+                save_verified_download(&target, asset, &existing_hash)?;
                 let _ = prune_update_packages(paths, &target);
                 return Ok((target, existing_hash));
             }
@@ -619,12 +735,10 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: Optio
         }
     }
     let sha256 = update_trust::hex_sha256_file(&partial)?;
-    if let Some(expected) = expected_sha256 {
-        if !expected.eq_ignore_ascii_case(&sha256) {
+        if !expected_sha256.eq_ignore_ascii_case(&sha256) {
             let _ = fs::remove_file(&partial);
             return Err("Downloaded package hash does not match the published checksum".into());
         }
-    }
 
     if target.exists() {
         fs::remove_file(&target).map_err(|error| error.to_string())?;
@@ -632,17 +746,24 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: Optio
     // 先下载到临时文件再同目录重命名，是为了让状态文件永远不会引用只写了一半的安装包。
     // Downloading to a sibling temporary file before rename ensures the status file never points at a half-written installer.
     fs::rename(&partial, &target).map_err(|error| error.to_string())?;
+    save_verified_download(&target, asset, &sha256)?;
     prune_update_packages(paths, &target)?;
     Ok((target, sha256))
 }
 
-fn published_checksum_for_asset(assets: &[GitHubAsset], asset: &GitHubAsset) -> Result<Option<String>, String> {
+fn save_verified_download(target: &Path, asset: &GitHubAsset, sha256: &str) -> Result<(), String> {
+    let receipt = VerifiedDownload { asset_url: asset.browser_download_url.clone(), sha256: sha256.into() };
+    fs::write(target.with_extension("verified.json"), serde_json::to_vec(&receipt).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
+}
+
+fn published_checksum_for_asset(assets: &[GitHubAsset], asset: &GitHubAsset) -> Result<String, String> {
     let Some(checksum_asset) = assets.iter().find(|candidate| update_trust::is_checksum_asset_name(&candidate.name)) else {
-        return Ok(None);
+        return Err("Release does not include a SHA-256 checksum manifest".into());
     };
-    update_trust::assert_allowed_download_url(&checksum_asset.browser_download_url)?;
+    update_trust::assert_release_asset_url(&checksum_asset.browser_download_url)?;
     let text = fetch_url_text(&checksum_asset.browser_download_url)?;
-    Ok(update_trust::published_sha256_for_asset(&text, &asset.name))
+    update_trust::require_published_sha256(&text, &asset.name)
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
@@ -686,11 +807,15 @@ fn download_url_to_path(url: &str, target: &Path) -> Result<(), String> {
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let bytes = response.bytes().map_err(|error| error.to_string())?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    fs::write(target, bytes).map_err(|error| error.to_string())
+    // 直接流式落盘，避免整个安装包同时驻留内存导致大包更新耗尽应用内存。
+    // Stream directly to disk so a large installer cannot exhaust application memory by buffering the whole package.
+    let mut output = fs::File::create(target).map_err(|error| error.to_string())?;
+    let mut response = response;
+    std::io::copy(&mut response, &mut output).map_err(|error| error.to_string())?;
+    output.sync_all().map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -730,7 +855,7 @@ fn configure_silent_child_process(command: &mut Command) {
     }
 }
 
-fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected_version: &str) -> Result<bool, String> {
+fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected_version: &str, expected_hash: &str, attempt_id: &str) -> Result<bool, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = expected_version;
@@ -741,7 +866,7 @@ fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected
     }
     #[cfg(target_os = "windows")]
     {
-        install_windows_package_update(paths, path, expected_version)?;
+        install_windows_package_update(paths, path, expected_version, expected_hash, attempt_id)?;
         return Ok(true);
     }
 
@@ -749,7 +874,7 @@ fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected
     {
         let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_lowercase();
         if extension == "dmg" {
-            install_macos_dmg_update(app, paths, path)?;
+            install_macos_dmg_update(app, paths, path, expected_hash, attempt_id)?;
             return Ok(true);
         }
         Command::new("open").arg(path).spawn().map_err(|error| error.to_string())?;
@@ -758,19 +883,30 @@ fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected
 
     #[cfg(target_os = "linux")]
     {
+        let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        // 系统包安装只能更新系统包路径，不能混装 Homebrew 或便携副本后重启旧程序。
+        // System packages may update only system package paths, avoiding mixed Homebrew or portable installs that restart an old executable.
+        if !linux_system_package_layout(&current_exe) {
+            return Err("This installation requires a manual update through Homebrew or its original portable package. The application remains open.".into());
+        }
         if command_status("/bin/sh", &["-c", "command -v pkexec >/dev/null 2>&1"]).is_err() {
             // 缺少图形提权代理时退回系统包管理器界面，是为了不在无 pkexec 的桌面环境中直接退出应用并留下未安装状态。
             // When no graphical privilege agent is available, falling back to the system package UI avoids quitting the app with an update that was never installed.
             Command::new("xdg-open").arg(path).spawn().map_err(|error| error.to_string())?;
             return Ok(false);
         }
-        install_linux_package_update(paths, path)?;
+        install_linux_package_update(paths, path, expected_hash, attempt_id)?;
         return Ok(true);
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn linux_system_package_layout(executable: &Path) -> bool {
+    matches!(executable.to_str(), Some("/usr/bin/clipanchor" | "/usr/lib/clipanchor/clipanchor" | "/opt/clipanchor/clipanchor"))
+}
+
 #[cfg(target_os = "linux")]
-fn install_linux_package_update(paths: &DataPaths, installer_path: &Path) -> Result<(), String> {
+fn install_linux_package_update(paths: &DataPaths, installer_path: &Path, expected_hash: &str, attempt_id: &str) -> Result<(), String> {
     let extension = installer_path
         .extension()
         .and_then(|value| value.to_str())
@@ -789,7 +925,7 @@ fn install_linux_package_update(paths: &DataPaths, installer_path: &Path) -> Res
 
     fs::write(
         &script_path,
-        linux_installer_script(&installer_path, &current_exe, &log_path, std::process::id(), &extension),
+        linux_installer_script(&installer_path, &current_exe, &log_path, std::process::id(), &extension, expected_hash, attempt_id, &update_dir.join("install-result.json")),
     )
     .map_err(|error| error.to_string())?;
     fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).map_err(|error| error.to_string())?;
@@ -807,7 +943,7 @@ fn install_linux_package_update(paths: &DataPaths, installer_path: &Path) -> Res
 }
 
 #[cfg(target_os = "linux")]
-fn linux_installer_script(installer_path: &Path, current_exe: &Path, log_path: &Path, app_pid: u32, package_kind: &str) -> String {
+fn linux_installer_script(installer_path: &Path, current_exe: &Path, log_path: &Path, app_pid: u32, package_kind: &str, expected_hash: &str, attempt_id: &str, result_path: &Path) -> String {
     format!(
         r###"#!/bin/sh
 set -u
@@ -816,6 +952,24 @@ CURRENT_EXE={current_exe}
 LOG_FILE={log}
 APP_PID={pid}
 PACKAGE_KIND={kind}
+EXPECTED_HASH={expected_hash}
+ATTEMPT_ID={attempt_id}
+RESULT_FILE={result_file}
+INSTALL_OK=false
+RESTARTED=false
+
+# 安装失败仍重启原程序并留下本次结果，让取消提权可以恢复而不消失在后台。
+# Restart the original app and persist this attempt on failure so cancelled elevation remains recoverable.
+finish() {{
+  outcome="update_install_failed"
+  [ "$INSTALL_OK" = true ] && outcome="update_install_succeeded"
+  printf '{{"attempt_id":"%s","success":%s,"message":"%s"}}' "$ATTEMPT_ID" "$INSTALL_OK" "$outcome" > "$RESULT_FILE.tmp"
+  mv -f "$RESULT_FILE.tmp" "$RESULT_FILE"
+  if [ "$RESTARTED" != true ] && [ -x "$CURRENT_EXE" ]; then
+    /usr/bin/nohup "$CURRENT_EXE" >/dev/null 2>&1 &
+  fi
+}}
+trap finish EXIT
 
 log() {{
   mkdir -p "$(dirname "$LOG_FILE")" >/dev/null 2>&1 || true
@@ -833,6 +987,9 @@ while kill -0 "$APP_PID" >/dev/null 2>&1; do
   sleep 0.25
 done
 
+ACTUAL_HASH="$(sha256sum "$PACKAGE_PATH" | cut -d ' ' -f 1)"
+[ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || exit 1
+
 if [ "$PACKAGE_KIND" = "deb" ]; then
   log "installing DEB package"
   pkexec /usr/bin/dpkg -i "$PACKAGE_PATH" >> "$LOG_FILE" 2>&1 || exit 1
@@ -845,24 +1002,28 @@ else
   log "installing RPM package"
   pkexec "$RPM_BIN" -U --replacepkgs "$PACKAGE_PATH" >> "$LOG_FILE" 2>&1 || exit 1
 fi
-
-sleep 1
-if [ -x "$CURRENT_EXE" ]; then
-  log "restarting updated application from previous executable path"
-  /usr/bin/nohup "$CURRENT_EXE" >/dev/null 2>&1 &
-elif command -v clipanchor >/dev/null 2>&1; then
-  log "restarting updated application from PATH"
-  /usr/bin/nohup "$(command -v clipanchor)" >/dev/null 2>&1 &
-else
-  log "update installed but application executable could not be located"
-  exit 1
-fi
+# 包管理器成功退出还不足以证明新版可启动，必须收到指定路径进程的确认。
+# A successful package-manager exit does not prove the new app starts; require acknowledgement from the specified executable path.
+[ -x "$CURRENT_EXE" ] || exit 1
+/usr/bin/nohup "$CURRENT_EXE" >/dev/null 2>&1 &
+RESTARTED=true
+RESTART_INDEX=0
+while [ "$RESTART_INDEX" -lt 120 ]; do
+  if [ -f "$RESULT_FILE.started-$ATTEMPT_ID" ]; then INSTALL_OK=true; exit 0; fi
+  RESTART_INDEX=$((RESTART_INDEX + 1))
+  sleep 0.5
+done
+RESTARTED=false
+exit 1
 "###,
         package = shell_quote(&installer_path.to_string_lossy()),
         current_exe = shell_quote(&current_exe.to_string_lossy()),
         log = shell_quote(&log_path.to_string_lossy()),
         pid = app_pid,
         kind = shell_quote(package_kind),
+        expected_hash = shell_quote(expected_hash),
+        attempt_id = shell_quote(attempt_id),
+        result_file = shell_quote(&result_path.to_string_lossy()),
     )
 }
 
@@ -873,7 +1034,7 @@ fn win32_usable_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn install_windows_package_update(paths: &DataPaths, installer_path: &Path, expected_version: &str) -> Result<(), String> {
+fn install_windows_package_update(paths: &DataPaths, installer_path: &Path, expected_version: &str, expected_hash: &str, attempt_id: &str) -> Result<(), String> {
     let extension = installer_path
         .extension()
         .and_then(|value| value.to_str())
@@ -903,6 +1064,9 @@ fn install_windows_package_update(paths: &DataPaths, installer_path: &Path, expe
             std::process::id(),
             expected_version,
             portable_root.as_deref(),
+            expected_hash,
+            attempt_id,
+            &update_dir.join("install-result.json"),
         ),
     )
     .map_err(|error| error.to_string())?;
@@ -930,6 +1094,9 @@ fn windows_installer_script(
     app_pid: u32,
     expected_version: &str,
     portable_root: Option<&Path>,
+    expected_hash: &str,
+    attempt_id: &str,
+    result_path: &Path,
 ) -> String {
     let portable_root_literal = portable_root
         .map(|path| powershell_literal(&fs_guard::strip_verbatim_prefix(path).to_string_lossy()))
@@ -952,6 +1119,14 @@ $PortableRoot = {portable_root}
 $LogFile = {log_file}
 $ExpectedVersion = {expected_version}
 $AppPid = {pid}
+$ExpectedHash = {expected_hash}
+$AttemptId = {attempt_id}
+$ResultFile = {result_file}
+function Write-InstallResult([bool]$Success, [string]$Message) {{
+  $json = @{{ attempt_id = $AttemptId; success = $Success; message = $Message }} | ConvertTo-Json -Compress
+  [System.IO.File]::WriteAllText("$ResultFile.tmp", $json, (New-Object System.Text.UTF8Encoding $false))
+  Move-Item -LiteralPath "$ResultFile.tmp" -Destination $ResultFile -Force
+}}
 $InstallerExtension = [System.IO.Path]::GetExtension($InstallerPath).TrimStart('.').ToLowerInvariant()
 $ProcessName = [System.IO.Path]::GetFileNameWithoutExtension($CurrentExe)
 function Write-UpdateLog([string]$Message) {{
@@ -981,20 +1156,10 @@ function Get-ExeVersion([string]$Path) {{
   }}
 }}
 function Find-RestartExe {{
-  $candidates = New-Object System.Collections.Generic.List[string]
-  if ($PortableRoot -and $CurrentExe) {{ $candidates.Add($CurrentExe) }}
-  $roots = @($env:ProgramFiles, ${{env:ProgramFiles(x86)}}, (Join-Path $env:LOCALAPPDATA 'Programs'), $env:LOCALAPPDATA) | Where-Object {{ $_ -and $_.Trim() -ne '' }}
-  foreach ($root in $roots) {{
-    $candidates.Add((Join-Path $root 'ClipAnchor\clipanchor.exe'))
-    $candidates.Add((Join-Path $root 'ClipAnchor\ClipAnchor.exe'))
-  }}
-  if ($CurrentExe -and -not $candidates.Contains($CurrentExe)) {{ $candidates.Add($CurrentExe) }}
+  # 只重启本次替换的路径，避免选中另一目录里恰好具有相同版本的副本。
+  # Restart only the replaced path, never another directory's copy that happens to have the same version.
   $expected = Normalize-Version $ExpectedVersion
-  foreach ($candidate in $candidates) {{
-    if ($candidate -and (Test-Path -LiteralPath $candidate) -and ((Get-ExeVersion $candidate) -eq $expected)) {{
-      return $candidate
-    }}
-  }}
+  if ($CurrentExe -and (Test-Path -LiteralPath $CurrentExe) -and ((Get-ExeVersion $CurrentExe) -eq $expected)) {{ return $CurrentExe }}
   return $null
 }}
 function Wait-ForClipAnchorExit {{
@@ -1008,7 +1173,7 @@ function Wait-ForClipAnchorExit {{
   }}
   $deadline = (Get-Date).AddSeconds(45)
   while ((Get-Date) -lt $deadline) {{
-    $running = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne $PID }})
+    $running = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne $PID -and $_.Path -eq $CurrentExe }})
     if ($running.Count -eq 0) {{ return }}
     Start-Sleep -Milliseconds 500
   }}
@@ -1027,6 +1192,7 @@ function Copy-InstallerForWindowsInstaller([string]$Source, [string]$PackageName
   New-Item -ItemType Directory -Force -Path $staging | Out-Null
   $dest = Join-Path $staging $name
   Copy-Item -LiteralPath $source -Destination $dest -Force
+  if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $ExpectedHash) {{ throw 'Staged installer checksum mismatch' }}
   Write-UpdateLog "staged installer at $dest"
   return $dest
 }}
@@ -1038,13 +1204,9 @@ function Start-NsisSilentInstall([string]$Installer, $InstallDir) {{
   $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
 {nsis_arguments}
   Write-UpdateLog ("starting installer: " + $psi.FileName + " " + $psi.Arguments)
-  try {{
-    $process = [System.Diagnostics.Process]::Start($psi)
-  }} catch {{
-    Write-UpdateLog "elevated installer start failed, retrying without WindowStyle: $($_.Exception.Message)"
-    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
-    $process = [System.Diagnostics.Process]::Start($psi)
-  }}
+  # 取消授权必须直接进入恢复流程，不能通过重试再次向用户弹出同一授权请求。
+  # Cancelled elevation must enter recovery directly rather than prompting for the same authorization again.
+  $process = [System.Diagnostics.Process]::Start($psi)
   if ($null -eq $process) {{ return 0 }}
   $process.WaitForExit()
   return [int]$process.ExitCode
@@ -1064,9 +1226,19 @@ try {{
   if (-not $restartExe -or -not (Test-Path -LiteralPath $restartExe)) {{ throw "cannot locate ClipAnchor $ExpectedVersion executable to restart" }}
   Write-UpdateLog "restarting ClipAnchor from $restartExe"
   Start-Process -FilePath $restartExe | Out-Null
+  $deadline = (Get-Date).AddSeconds(60)
+  while (-not (Test-Path -LiteralPath "$ResultFile.started-$AttemptId")) {{
+    if ((Get-Date) -ge $deadline) {{ throw 'Updated executable did not acknowledge startup' }}
+    Start-Sleep -Milliseconds 500
+  }}
+  Write-InstallResult $true 'update_install_succeeded'
   Write-UpdateLog 'Windows update apply script finished'
 }} catch {{
   Write-UpdateLog "Windows update apply failed: $($_.Exception.Message)"
+  # 失败必须先落盘再恢复原进程，避免启动检查覆盖此次失败原因。
+  # Persist failure before restoring the original process so startup cannot erase this attempt's outcome.
+  try {{ Write-InstallResult $false 'update_install_failed' }} catch {{ }}
+  if (Test-Path -LiteralPath $CurrentExe) {{ Start-Process -FilePath $CurrentExe | Out-Null }}
   exit 1
 }}
 "###,
@@ -1078,6 +1250,9 @@ try {{
         expected_version = powershell_literal(expected_version),
         pid = app_pid,
         nsis_arguments = nsis_arguments,
+        expected_hash = powershell_literal(expected_hash),
+        attempt_id = powershell_literal(attempt_id),
+        result_file = powershell_literal(&fs_guard::strip_verbatim_prefix(result_path).to_string_lossy()),
     )
 }
 
@@ -1137,7 +1312,7 @@ fn platform_auto_install_log_message() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos_dmg_update(app: &AppHandle, paths: &DataPaths, dmg_path: &Path) -> Result<(), String> {
+fn install_macos_dmg_update(app: &AppHandle, paths: &DataPaths, dmg_path: &Path, expected_hash: &str, attempt_id: &str) -> Result<(), String> {
     let _ = app;
     let running_app = current_macos_app_bundle().ok_or_else(|| "Cannot locate the running ClipAnchor.app bundle for automatic DMG installation".to_string())?;
     let target_app = macos_install_target_app_bundle(&running_app);
@@ -1151,7 +1326,7 @@ fn install_macos_dmg_update(app: &AppHandle, paths: &DataPaths, dmg_path: &Path)
     fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755)).map_err(|error| error.to_string())?;
     fs::write(
         &script_path,
-        macos_dmg_installer_script(dmg_path, &target_app, &helper_path, &log_path, std::process::id()),
+        macos_dmg_installer_script(dmg_path, &target_app, &helper_path, &log_path, std::process::id(), expected_hash, attempt_id, &update_dir.join("install-result.json")),
     ).map_err(|error| error.to_string())?;
     fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).map_err(|error| error.to_string())?;
 
@@ -1187,144 +1362,153 @@ fn macos_install_target_app_bundle(running_app: &Path) -> PathBuf {
     running_app.to_path_buf()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn macos_copy_helper_script() -> &'static str {
     r#"#!/bin/sh
 set -eu
-SOURCE_APP="$1"
-TARGET_APP="$2"
-rm -rf "$TARGET_APP"
-ditto "$SOURCE_APP" "$TARGET_APP"
-xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+ACTION="$1"
+SOURCE_APP="$2"
+TARGET_APP="$3"
+ATTEMPT_ID="$4"
+case "$TARGET_APP" in /*.app) ;; *) exit 1 ;; esac
+case "$ATTEMPT_ID" in ''|*[!0-9-]*) exit 1 ;; esac
+STAGING="$TARGET_APP.clipanchor-new-$ATTEMPT_ID"
+BACKUP="$TARGET_APP.clipanchor-backup-$ATTEMPT_ID"
+case "$ACTION" in
+  replace)
+    # 先完成同卷副本与验证，再移动旧应用；复制失败时旧应用仍保持完整。
+    # Complete and validate a same-volume copy before moving the old app, preserving it if copying fails.
+    [ ! -e "$STAGING" ] && [ ! -e "$BACKUP" ]
+    trap 'rm -rf "$STAGING"' EXIT
+    ditto "$SOURCE_APP" "$STAGING"
+    IDENTIFIER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGING/Contents/Info.plist")"
+    [ "$IDENTIFIER" = 'com.clipanchor.desktop' ]
+    EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$STAGING/Contents/Info.plist")"
+    case "$EXECUTABLE" in ''|*/*) exit 1 ;; esac
+    [ -x "$STAGING/Contents/MacOS/$EXECUTABLE" ]
+    if [ -d "$TARGET_APP/Contents/MacOS/data" ]; then
+      ditto "$TARGET_APP/Contents/MacOS/data" "$STAGING/Contents/MacOS/data"
+    fi
+    if [ -e "$TARGET_APP" ]; then mv "$TARGET_APP" "$BACKUP"; fi
+    if ! mv "$STAGING" "$TARGET_APP"; then
+      [ ! -e "$BACKUP" ] || mv "$BACKUP" "$TARGET_APP"
+      exit 1
+    fi
+    ;;
+  rollback)
+    if [ -e "$BACKUP" ]; then
+      # 旧备份在恢复成功前不可删除，避免一次恢复失败破坏最后的可用副本。
+      # Retain the backup until restoration succeeds so a failed rollback cannot destroy the last working copy.
+      if [ -e "$TARGET_APP" ]; then mv "$TARGET_APP" "$STAGING"; fi
+      if mv "$BACKUP" "$TARGET_APP"; then
+        rm -rf "$STAGING"
+      else
+        [ ! -e "$STAGING" ] || mv "$STAGING" "$TARGET_APP"
+        exit 1
+      fi
+    fi
+    ;;
+  finalize) rm -rf "$BACKUP" ;;
+  *) exit 1 ;;
+esac
 "#
 }
 
-#[cfg(target_os = "macos")]
-fn macos_dmg_installer_script(dmg_path: &Path, target_app: &Path, helper_path: &Path, log_path: &Path, app_pid: u32) -> String {
-    let target_name = target_app
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("ClipAnchor.app");
+#[cfg(any(test, target_os = "macos"))]
+fn macos_dmg_installer_script(dmg_path: &Path, target_app: &Path, helper_path: &Path, log_path: &Path, app_pid: u32, expected_hash: &str, attempt_id: &str, result_path: &Path) -> String {
     format!(
         r###"#!/bin/sh
 set -u
 DMG_PATH={dmg}
 TARGET_APP={target}
-TARGET_NAME={target_name}
 HELPER_SCRIPT={helper}
 LOG_FILE={log}
 APP_PID={pid}
-MOUNT_POINT="$(mktemp -d /tmp/clipanchor-update.XXXXXX)"
-DATA_BACKUP_DIR=""
+EXPECTED_HASH={expected_hash}
+ATTEMPT_ID={attempt_id}
+RESULT_FILE={result_file}
+MOUNT_POINT=""
+APPLIED=false
+INSTALL_OK=false
 
 log() {{
   printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE" 2>/dev/null || true
 }}
-
 shell_quote() {{
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }}
-
 applescript_quote() {{
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }}
-
-cleanup() {{
-  hdiutil detach "$MOUNT_POINT" -quiet >/dev/null 2>&1 || true
-  rmdir "$MOUNT_POINT" >/dev/null 2>&1 || true
-  if [ -n "$DATA_BACKUP_DIR" ]; then
-    rm -rf "$DATA_BACKUP_DIR" >/dev/null 2>&1 || true
+run_helper() {{
+  ACTION="$1"
+  if "$HELPER_SCRIPT" "$ACTION" "$SOURCE_APP" "$TARGET_APP" "$ATTEMPT_ID" >> "$LOG_FILE" 2>&1; then return 0; fi
+  # Application Support 自带空格，脚本路径与参数必须使用同一套 shell 引号。
+  # Application Support contains spaces, so the script path needs the same shell quoting as every argument.
+  HELPER_CMD="$(shell_quote "$HELPER_SCRIPT") $(shell_quote "$ACTION") $(shell_quote "$SOURCE_APP") $(shell_quote "$TARGET_APP") $(shell_quote "$ATTEMPT_ID")"
+  osascript -e "do shell script \"$(applescript_quote "$HELPER_CMD")\" with administrator privileges" >> "$LOG_FILE" 2>&1
+}}
+finish() {{
+  outcome="update_install_failed"
+  if [ "$INSTALL_OK" = true ]; then
+    outcome="update_install_succeeded"
+  elif [ "$APPLIED" = true ]; then
+    run_helper rollback || log "rollback failed; previous app backup retained beside target"
+  fi
+  printf '{{"attempt_id":"%s","success":%s,"message":"%s"}}' "$ATTEMPT_ID" "$INSTALL_OK" "$outcome" > "$RESULT_FILE.tmp"
+  mv -f "$RESULT_FILE.tmp" "$RESULT_FILE"
+  if [ "$INSTALL_OK" != true ] && [ -d "$TARGET_APP" ]; then /usr/bin/open -n "$TARGET_APP" >> "$LOG_FILE" 2>&1 || true; fi
+  if [ -n "$MOUNT_POINT" ]; then
+    hdiutil detach "$MOUNT_POINT" -quiet >/dev/null 2>&1 || true
+    rmdir "$MOUNT_POINT" >/dev/null 2>&1 || true
   fi
 }}
-trap cleanup EXIT
-
-mkdir -p "$(dirname "$LOG_FILE")"
-log "waiting for ClipAnchor to quit"
-# 必须等当前进程完全退出后再覆盖 .app，否则 macOS 可能锁住包内二进制，导致复制失败或生成并存的重复应用。
-# The running process must fully exit before replacing the .app, otherwise macOS can keep bundle binaries locked and cause copy failures or duplicate app bundles.
+SOURCE_APP=""
+trap finish EXIT
+mkdir -p "$(dirname "$LOG_FILE")" || exit 1
 WAIT_INDEX=0
 while kill -0 "$APP_PID" >/dev/null 2>&1; do
   WAIT_INDEX=$((WAIT_INDEX + 1))
-  if [ "$WAIT_INDEX" -gt 120 ]; then
-    log "ClipAnchor process did not exit in time; aborting update to avoid partial overwrite"
-    exit 1
-  fi
+  [ "$WAIT_INDEX" -le 180 ] || exit 1
   sleep 0.25
 done
-log "ClipAnchor exited; preparing data backup"
-# 兼容旧版本仍把 data 放在 .app 内部的用户；覆盖前备份、覆盖后恢复，避免升级瞬间把 settings.json 和数据库删除。
-# Users from older builds may still have data inside the .app; backing up before replacement and restoring after copy prevents settings.json and the database from being deleted during update.
-TARGET_DATA="$TARGET_APP/Contents/MacOS/data"
-if [ -d "$TARGET_DATA" ]; then
-  DATA_BACKUP_DIR="$(mktemp -d /tmp/clipanchor-data.XXXXXX)"
-  log "backing up legacy bundle data from $TARGET_DATA to $DATA_BACKUP_DIR"
-  ditto "$TARGET_DATA" "$DATA_BACKUP_DIR/data" >> "$LOG_FILE" 2>&1 || log "legacy bundle data backup failed; continuing because Application Support data is primary on new versions"
-fi
-log "attaching DMG: $DMG_PATH"
-hdiutil attach "$DMG_PATH" -nobrowse -quiet -mountpoint "$MOUNT_POINT"
-SOURCE_APP="$(find "$MOUNT_POINT" -maxdepth 2 -name "$TARGET_NAME" -type d | head -n 1)"
-if [ -z "$SOURCE_APP" ]; then
-  SOURCE_APP="$(find "$MOUNT_POINT" -maxdepth 2 -name '*.app' -type d | head -n 1)"
-fi
-if [ -z "$SOURCE_APP" ]; then
-  log "no app bundle found in DMG"
-  exit 1
-fi
-log "copying $SOURCE_APP to $TARGET_APP"
-if ! "$HELPER_SCRIPT" "$SOURCE_APP" "$TARGET_APP" >> "$LOG_FILE" 2>&1; then
-  log "direct copy failed; requesting administrator privileges"
-  HELPER_CMD="$HELPER_SCRIPT $(shell_quote "$SOURCE_APP") $(shell_quote "$TARGET_APP")"
-  osascript -e "do shell script \"$(applescript_quote "$HELPER_CMD")\" with administrator privileges" >> "$LOG_FILE" 2>&1
-fi
-if [ ! -d "$TARGET_APP" ]; then
-  log "target app is missing after copy; aborting restart"
-  exit 1
-fi
-if [ -n "$DATA_BACKUP_DIR" ] && [ -d "$DATA_BACKUP_DIR/data" ]; then
-  # 新版本会优先使用 Application Support，但仍恢复旧 data 目录，保证跨版本迁移和回滚时配置不丢。
-  # New builds prefer Application Support, but the legacy data directory is still restored so migration and rollback keep user settings intact.
-  log "restoring legacy bundle data into updated app"
-  rm -rf "$TARGET_APP/Contents/MacOS/data"
-  mkdir -p "$TARGET_APP/Contents/MacOS"
-  ditto "$DATA_BACKUP_DIR/data" "$TARGET_APP/Contents/MacOS/data" >> "$LOG_FILE" 2>&1 || log "legacy bundle data restore failed; Application Support data remains the primary persistence location"
-fi
-/usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
-if [ -x /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister ]; then
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >> "$LOG_FILE" 2>&1 || true
-fi
-EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET_APP/Contents/Info.plist" 2>/dev/null || printf 'clipanchor')"
+ACTUAL_HASH="$(shasum -a 256 "$DMG_PATH" | cut -d ' ' -f 1)"
+[ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || exit 1
+MOUNT_POINT="$(mktemp -d /tmp/clipanchor-update.XXXXXX)" || exit 1
+hdiutil attach "$DMG_PATH" -nobrowse -quiet -mountpoint "$MOUNT_POINT" || exit 1
+SOURCE_APP="$(find "$MOUNT_POINT" -maxdepth 2 -name 'ClipAnchor.app' -type d | head -n 1)"
+[ -n "$SOURCE_APP" ] || exit 1
+run_helper replace || exit 1
+APPLIED=true
+EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET_APP/Contents/Info.plist")" || exit 1
 EXECUTABLE_PATH="$TARGET_APP/Contents/MacOS/$EXECUTABLE_NAME"
-log "opening updated app: $TARGET_APP"
-# 更新完成后必须主动重启新版应用；优先使用 LaunchServices，失败时再直接启动包内可执行文件，避免出现“安装完成但软件没有重新打开”的情况。
-# The updated app must be restarted explicitly after replacement; LaunchServices is tried first, then the bundle executable is used as a fallback so the update never appears to finish without reopening.
-/usr/bin/open -n "$TARGET_APP" >> "$LOG_FILE" 2>&1 || true
+# 必须由新版进程确认启动，避免同名旧副本或仅成功提交 open 命令被当成安装完成。
+# Require acknowledgement from the new process so an old namesake or merely submitting open cannot count as success.
+/usr/bin/open -n "$TARGET_APP" >> "$LOG_FILE" 2>&1 || exit 1
 RESTART_INDEX=0
-while [ "$RESTART_INDEX" -lt 20 ]; do
-  if pgrep -f "$TARGET_APP/Contents/MacOS" >/dev/null 2>&1 || pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
-    log "updated app is running"
+while [ "$RESTART_INDEX" -lt 120 ]; do
+  if [ -f "$RESULT_FILE.started-$ATTEMPT_ID" ]; then
+    INSTALL_OK=true
+    run_helper finalize || log "updated app started; backup retained because cleanup failed"
     exit 0
   fi
   RESTART_INDEX=$((RESTART_INDEX + 1))
   sleep 0.5
 done
-if [ -x "$EXECUTABLE_PATH" ]; then
-  log "LaunchServices did not report a running app; starting executable fallback: $EXECUTABLE_PATH"
-  /usr/bin/nohup "$EXECUTABLE_PATH" >/dev/null 2>&1 &
-else
-  log "cannot find executable fallback at $EXECUTABLE_PATH"
-  exit 1
-fi
+exit 1
 "###,
         dmg = shell_quote(&dmg_path.to_string_lossy()),
         target = shell_quote(&target_app.to_string_lossy()),
-        target_name = shell_quote(target_name),
         helper = shell_quote(&helper_path.to_string_lossy()),
         log = shell_quote(&log_path.to_string_lossy()),
         pid = app_pid,
+        expected_hash = shell_quote(expected_hash),
+        attempt_id = shell_quote(attempt_id),
+        result_file = shell_quote(&result_path.to_string_lossy()),
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn shell_quote(value: &str) -> String {
     let escaped = value.replace('\'', "'\\''");
     format!("'{}'", escaped)
@@ -1549,23 +1733,9 @@ fn save_status(paths: &DataPaths, status: &UpdateStatusPayload) -> Result<(), St
     let _guard = UPDATE_STATUS_LOCK.lock().map_err(|_| "Update status lock is poisoned".to_string())?;
     fs::create_dir_all(&paths.data).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(status).map_err(|error| error.to_string())?;
-    let target = status_path(paths);
-    let temporary = target.with_extension("json.tmp");
-    // 状态先完整写入临时文件再替换，是为了让轮询线程永远读到完整 JSON，而不是并发写入中的半截内容。
-    // Status is fully written to a temporary file before replacement so polling threads always read complete JSON instead of a concurrent partial write.
-    fs::write(&temporary, text).map_err(|error| error.to_string())?;
-    match fs::rename(&temporary, &target) {
-        Ok(()) => Ok(()),
-        Err(first_error) => {
-            if target.exists() {
-                fs::remove_file(&target).map_err(|error| error.to_string())?;
-                fs::rename(&temporary, &target).map_err(|error| error.to_string())
-            } else {
-                let _ = fs::remove_file(&temporary);
-                Err(first_error.to_string())
-            }
-        }
-    }
+    // 状态失败不能先删掉旧文件；复用原子替换，保留安装交接和恢复证据。
+    // A state-write failure must not delete the old file; atomic replacement preserves handoff and recovery evidence.
+    crate::atomic_file::write(&status_path(paths), text.as_bytes())
 }
 
 fn status_path(paths: &DataPaths) -> PathBuf {
@@ -1587,53 +1757,52 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_leaves_non_installing_status_unchanged() {
-        let mut status = UpdateStatusPayload::default();
+    fn reconcile_requires_target_process_or_reports_failure() {
+        let current = current_version();
+        let mut status = installing_status(&current);
         status.status = "downloaded".into();
-        let reconciled = reconcile_stale_installing_status(status.clone(), "0.7.0", "Windows update apply failed", true);
-        assert_eq!(reconciled.status, "downloaded");
+        assert_eq!(reconcile_installing_status(status, &current, None, true, true, true).status, "downloaded");
+        assert_eq!(reconcile_installing_status(installing_status(&current), &current, None, false, true, true).status, "idle");
+        let failed = InstallResult { attempt_id: "1-1".into(), success: false, message: "update_install_failed".into() };
+        assert_eq!(reconcile_installing_status(installing_status(&current), &current, Some(&failed), false, true, true).status, "update_failed");
+        let future = format!("{}.1", current);
+        assert_eq!(reconcile_installing_status(installing_status(&future), &current, None, false, true, true).status, "installing");
+        let timeout = reconcile_installing_status(installing_status(&future), &current, None, true, true, true);
+        assert_eq!(timeout.status, "update_failed");
+        assert!(timeout.install_ready);
+        let other_copy = reconcile_installing_status(installing_status(&current), &current, None, false, true, false);
+        assert_eq!(other_copy.status, "installing");
+        let success = InstallResult { attempt_id: "1-1".into(), success: true, message: "update_install_succeeded".into() };
+        let wrong_version = reconcile_installing_status(installing_status(&future), &current, Some(&success), false, true, true);
+        assert_eq!(wrong_version.status, "update_failed");
+        assert_eq!(wrong_version.message.as_deref(), Some("update_install_failed"));
     }
 
     #[test]
-    fn reconcile_marks_install_success_when_current_version_matches() {
-        let reconciled = reconcile_stale_installing_status(installing_status("0.7.1"), "0.7.1", "", false);
-        assert_eq!(reconciled.status, "idle");
-        assert!(!reconciled.update_available);
-        assert!(!reconciled.install_ready);
-        assert!(!reconciled.attention_required);
+    fn install_acknowledgement_rejects_another_copy_and_missing_legacy_identity() {
+        let path = std::env::current_exe().unwrap();
+        let mut attempt = InstallAttempt { id: "1-1".into(), target_version: current_version(), target_executable: path.to_string_lossy().to_string(), started_at: 0 };
+        assert!(attempt_targets_executable(&attempt, &path));
+        assert!(!attempt_targets_executable(&attempt, &path.with_file_name("another-copy.exe")));
+        attempt.target_executable.clear();
+        assert!(!attempt_targets_executable(&attempt, &path));
     }
 
     #[test]
-    fn reconcile_marks_failure_when_apply_log_failed() {
-        let reconciled = reconcile_stale_installing_status(
-            installing_status("0.7.1"),
-            "0.7.0",
-            "Windows update apply failed: installer failed with exit code 1619",
-            true,
-        );
-        assert_eq!(reconciled.status, "update_failed");
-        assert!(reconciled.update_failed);
-        assert!(reconciled.attention_required);
-        assert!(reconciled.install_ready);
-        assert!(reconciled.update_available);
+    fn linux_updates_do_not_mix_installation_channels() {
+        assert!(linux_system_package_layout(Path::new("/usr/bin/clipanchor")));
+        assert!(!linux_system_package_layout(Path::new("/home/user/apps/clipanchor")));
+        assert!(!linux_system_package_layout(Path::new("/home/linuxbrew/.linuxbrew/Cellar/clipanchor/current/libexec/clipanchor")));
     }
 
     #[test]
-    fn reconcile_marks_failure_when_script_finished_but_app_still_old() {
-        let reconciled = reconcile_stale_installing_status(
-            installing_status("0.7.1"),
-            "0.7.0",
-            "Windows update apply script finished",
-            true,
-        );
-        assert_eq!(reconciled.status, "update_failed");
-        assert!(reconciled.install_ready);
-    }
-
-    #[test]
-    fn reconcile_keeps_installing_when_log_is_incomplete() {
-        let reconciled = reconcile_stale_installing_status(installing_status("0.7.1"), "0.7.0", "Windows update apply script started", true);
-        assert_eq!(reconciled.status, "installing");
+    fn macos_handoff_quotes_helper_and_waits_for_target_acknowledgement() {
+        let script = macos_dmg_installer_script(Path::new("/tmp/app.dmg"), Path::new("/Applications/ClipAnchor.app"), Path::new("/Users/test/Library/Application Support/copy.sh"), Path::new("/tmp/update.log"), 12, &"a".repeat(64), "1-1", Path::new("/tmp/install-result.json"));
+        assert!(script.contains(r#"HELPER_CMD="$(shell_quote "$HELPER_SCRIPT")"#));
+        assert!(script.contains("$RESULT_FILE.started-$ATTEMPT_ID"));
+        let helper = macos_copy_helper_script();
+        assert!(helper.find("ditto \"$SOURCE_APP\" \"$STAGING\"").unwrap() < helper.find("mv \"$TARGET_APP\" \"$BACKUP\"").unwrap());
+        assert!(!helper.contains("rm -rf \"$TARGET_APP\""));
     }
 
     fn github_asset(name: &str) -> GitHubAsset {
@@ -1681,6 +1850,7 @@ mod tests {
         assert_eq!(selected.name, "ClipAnchor_Windows_x64.exe");
     }
 
+    #[cfg(windows)]
     #[test]
     fn published_installer_file_name_strips_update_cache_prefix() {
         assert_eq!(
@@ -1710,6 +1880,7 @@ mod tests {
             4242,
             "0.7.5",
             Some(Path::new(r"D:\portable")),
+            &"a".repeat(64), "1-1", Path::new("D:/result.json"),
         );
         assert!(script.contains(
             r"D:\ClipAnchor\data\updates\00ec86e14365294b-ClipAnchor_Windows_x64.exe"
@@ -1719,7 +1890,8 @@ mod tests {
         assert!(script.contains("/S"));
         assert!(script.contains("/NS"));
         assert!(script.contains("/D="));
-        assert!(script.contains("if ($PortableRoot -and $CurrentExe)"));
+        assert!(script.contains("if ($CurrentExe -and (Test-Path -LiteralPath $CurrentExe)"));
+        assert!(!script.contains("$roots ="));
         assert!(script.contains("0.7.5"));
         assert!(!script.contains("--portable"));
         assert!(!script.contains("-ElevatedMsiInstall"));
@@ -1744,7 +1916,7 @@ mod tests {
         let installer = Path::new(r"D:\ClipAnchor\data\updates\ClipAnchor_Windows_x64.exe");
         let current_exe = Path::new(r"C:\Program Files\ClipAnchor\clipanchor.exe");
         let log_path = Path::new(r"C:\Program Files\ClipAnchor\data\logs\windows-update.log");
-        let script = windows_installer_script(installer, current_exe, log_path, 1, "0.7.5", None);
+        let script = windows_installer_script(installer, current_exe, log_path, 1, "0.7.5", None, &"a".repeat(64), "1-1", Path::new("D:/result.json"));
         assert!(script.contains("$PortableRoot = $null"));
         assert!(script.contains("/S"));
         assert!(!script.contains("/D="));
@@ -1754,6 +1926,7 @@ mod tests {
         assert!(!script.contains("SourceList"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn is_portable_windows_layout_when_data_is_beside_exe() {
         assert!(is_portable_windows_layout(

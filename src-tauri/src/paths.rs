@@ -141,13 +141,6 @@ fn migrate_macos_bundle_data(root: &Path, persistent_data: &Path) -> Result<(), 
         // macOS 更新会整体替换 .app；首次启动新版时把旧包内 data 迁移到 Application Support，才能从根源上避免设置随应用覆盖而丢失。
         // macOS updates replace the whole .app bundle; migrating legacy in-bundle data to Application Support on first launch prevents settings from being lost during replacement.
         copy_dir_contents(&legacy_data, persistent_data)?;
-    } else {
-        // 已存在数据库时仍单独迁移新增语言包，避免用户放入旧 data/locales 的 JSON 因“主数据已迁移”而被跳过。
-        // Even when the database already exists, migrate newly added language packs so JSON files placed in legacy data/locales are not skipped after the main data migration.
-        let legacy_locales = legacy_data.join("locales");
-        if legacy_locales.exists() {
-            copy_dir_contents(&legacy_locales, &persistent_data.join("locales"))?;
-        }
     }
     Ok(())
 }
@@ -171,166 +164,87 @@ fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 
 
 
-pub fn sync_language_pack_sources(paths: &DataPaths, resource_dir: Option<&Path>) -> Result<usize, String> {
-    fs::create_dir_all(&paths.locales).map_err(|error| error.to_string())?;
+static LANGUAGE_MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+fn read_language_markers(path: &Path) -> Result<HashSet<String>, String> {
+    if !path.exists() { return Ok(HashSet::new()); }
+    serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
+        .map_err(|_| "Language migration metadata is damaged".to_string())
+}
+
+fn save_language_markers(path: &Path, markers: &HashSet<String>) -> Result<(), String> {
+    let mut ordered: Vec<_> = markers.iter().collect();
+    ordered.sort();
+    crate::atomic_file::write(path, &serde_json::to_vec(&ordered).map_err(|error| error.to_string())?)
+}
+
+pub fn mark_language_pack_deleted(paths: &DataPaths, file_name: &str, code: &str) -> Result<(), String> {
+    let _guard = LANGUAGE_MARKER_LOCK.lock().map_err(|_| "Language metadata is unavailable".to_string())?;
+    let path = paths.data.join("language-pack-deletions.json");
+    let mut deleted = read_language_markers(&path)?;
+    deleted.insert(format!("file:{}", file_name.to_lowercase()));
+    deleted.insert(format!("code:{}", code.to_ascii_lowercase()));
+    save_language_markers(&path, &deleted)
+}
+
+pub fn clear_language_pack_deleted(paths: &DataPaths, file_name: &str, code: &str) -> Result<(), String> {
+    let _guard = LANGUAGE_MARKER_LOCK.lock().map_err(|_| "Language metadata is unavailable".to_string())?;
+    let path = paths.data.join("language-pack-deletions.json");
+    let mut deleted = read_language_markers(&path)?;
+    deleted.remove(&format!("file:{}", file_name.to_lowercase()));
+    deleted.remove(&format!("code:{}", code.to_ascii_lowercase()));
+    save_language_markers(&path, &deleted)
+}
+
+pub fn sync_language_pack_sources(paths: &DataPaths, resource_dir: Option<&Path>) -> Result<usize, String> {
+    let _guard = LANGUAGE_MARKER_LOCK.lock().map_err(|_| "Language metadata is unavailable".to_string())?;
+    fs::create_dir_all(&paths.locales).map_err(|error| error.to_string())?;
+    let manifest = paths.data.join("language-source-migrations.json");
+    let mut migrated = read_language_markers(&manifest)?;
+    let deleted = read_language_markers(&paths.data.join("language-pack-deletions.json"))?;
+    let mut candidates = Vec::new();
     if let Some(resources) = resource_dir {
-        // Linux 包管理器与 Tauri 的资源映射可能把上级资源放在 extension-locales 或 _up_/extension-locales；同时探测两种布局可避免安装版漏掉内置语言。
-        // Linux packages and Tauri resource mapping may place parent resources under extension-locales or _up_/extension-locales; probing both layouts keeps bundled languages discoverable.
         candidates.push((resources.join("extension-locales"), false));
         candidates.push((resources.join("_up_").join("extension-locales"), false));
     }
     candidates.push((paths.root.join("extension-locales"), false));
     candidates.push((paths.root.join("data/locales"), true));
-
-    if let Ok(current_dir) = env::current_dir() {
-        candidates.push((current_dir.join("extension-locales"), false));
-        candidates.push((current_dir.join("data/locales"), true));
-        if current_dir.file_name().and_then(|value| value.to_str()) == Some("src-tauri") {
-            if let Some(project_root) = current_dir.parent() {
-                candidates.push((project_root.join("extension-locales"), false));
-                candidates.push((project_root.join("data/locales"), true));
+    if let Ok(current) = env::current_dir() {
+        candidates.push((current.join("extension-locales"), false));
+        candidates.push((current.join("data/locales"), true));
+        if current.file_name().and_then(|name| name.to_str()) == Some("src-tauri") {
+            if let Some(parent) = current.parent() {
+                candidates.push((parent.join("extension-locales"), false));
+                candidates.push((parent.join("data/locales"), true));
             }
         }
     }
-
-    let destination_key = normalized_existing_path(&paths.locales);
-    let mut visited = HashSet::new();
-    let mut synchronized = 0usize;
-    for (source, refresh_existing) in candidates {
-        if !source.is_dir() {
-            continue;
+    let destination = normalized_existing_path(&paths.locales);
+    let mut copied = 0;
+    for (source, migrate_once) in candidates {
+        if !source.is_dir() { continue; }
+        let identity = normalized_existing_path(&source);
+        if identity == destination || (migrate_once && migrated.contains(&identity)) { continue; }
+        // 旧数据目录只迁移一次，安装资源仅补缺失；二者都不覆盖活动副本，也不能恢复用户已删除的语言。
+        // Legacy data migrates once and bundles only fill missing files; neither replaces active copies nor restores deleted languages.
+        for file in collect_language_json_files(&source, 3) {
+            let Some(name) = file.file_name().and_then(|name| name.to_str()) else { continue; };
+            let target = paths.locales.join(name);
+            if target.exists() || deleted.contains(&format!("file:{}", name.to_lowercase())) { continue; }
+            let bytes = fs::read(&file).map_err(|error| error.to_string())?;
+            let declared = serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                .and_then(|value| value.get("code").and_then(|code| code.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().to_string());
+            if deleted.contains(&format!("code:{}", declared.replace('_', "-").to_ascii_lowercase())) { continue; }
+            crate::atomic_file::write(&target, &bytes)?;
+            copied += 1;
         }
-        let source_key = normalized_existing_path(&source);
-        if source_key == destination_key || !visited.insert(source_key) {
-            continue;
-        }
-
-        // Linux 的 DEB/RPM 资源映射可能额外保留一层源目录；有限深度递归可兼容该布局，同时避免遍历整个安装树。
-        // Linux DEB/RPM resource mappings may retain an extra source-directory level; bounded recursion supports that layout without walking the entire installation tree.
-        for source_file in collect_language_json_files(&source, 3) {
-            let Some(file_name) = source_file.file_name() else {
-                continue;
-            };
-            let target = paths.locales.join(file_name);
-            if target.exists() {
-                if !refresh_existing && !should_refresh_reviewed_language_pack(&source_file, &target) {
-                    // 普通随包语言只补齐缺失文件；只有经过人工校正且目标包没有手动修改时才更新，避免覆盖用户维护的翻译。
-                    // Ordinary bundled languages only fill missing files; a reviewed pack refreshes an existing file only when that target has no manual edits, preventing user-maintained translations from being overwritten.
-                    continue;
-                }
-                let source_bytes = match fs::read(&source_file) {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue,
-                };
-                let target_matches = fs::read(&target).map(|bytes| bytes == source_bytes).unwrap_or(false);
-                if target_matches {
-                    continue;
-                }
-                // 开发目录、旧便携目录或更晚的人工校正包需要刷新活动副本；前面的保护条件已经排除了带手动修改标记的用户翻译。
-                // Development directories, legacy portable sources, and newer reviewed packs refresh the active copy; the guard above has already excluded user translations marked as manually edited.
-                fs::write(&target, source_bytes).map_err(|error| {
-                    format!(
-                        "Cannot refresh language file {} from {}: {}",
-                        target.display(),
-                        source_file.display(),
-                        error
-                    )
-                })?;
-                synchronized += 1;
-                continue;
-            }
-
-            fs::copy(&source_file, &target).map_err(|error| {
-                format!(
-                    "Cannot copy language file {} to {}: {}",
-                    source_file.display(),
-                    target.display(),
-                    error
-                )
-            })?;
-            synchronized += 1;
+        if migrate_once {
+            migrated.insert(identity);
+            save_language_markers(&manifest, &migrated)?;
         }
     }
-    Ok(synchronized)
-}
-
-
-fn should_refresh_reviewed_language_pack(source: &Path, target: &Path) -> bool {
-    let source_value = match fs::read(source)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    {
-        Some(value) => value,
-        None => return false,
-    };
-    let target_value = match fs::read(target)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    {
-        Some(value) => value,
-        None => return false,
-    };
-
-    let source_provider = source_value
-        .get("source")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if !source_provider.starts_with("ClipAnchor reviewed language pack") {
-        return false;
-    }
-
-    let source_code = source_value
-        .get("code")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let target_code = target_value
-        .get("code")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if source_code.is_empty() || !source_code.eq_ignore_ascii_case(target_code) {
-        return false;
-    }
-
-    let target_provider = target_value
-        .get("source")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let generated_target = target_provider.starts_with("UAPI translate API")
-        || target_provider.starts_with("MyMemory")
-        || target_provider.starts_with("ClipAnchor reviewed language pack");
-    if !generated_target {
-        return false;
-    }
-
-    let statuses = match target_value
-        .get("message_status")
-        .and_then(serde_json::Value::as_object)
-    {
-        Some(statuses) if !statuses.is_empty() => statuses,
-        _ => return false,
-    };
-    if statuses.values().any(|status| {
-        status
-            .get("modified")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    }) {
-        return false;
-    }
-
-    let source_generated_at = source_value
-        .get("generated_at")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let target_generated_at = target_value
-        .get("generated_at")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    // ISO 8601 UTC 时间可以按字符串比较；仅接受更新的人工校正包，避免每次启动重复写入相同文件。
-    // ISO 8601 UTC timestamps are lexically sortable; accepting only a newer reviewed pack avoids rewriting the same file on every startup.
-    source_generated_at > target_generated_at
+    Ok(copied)
 }
 
 fn collect_language_json_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
@@ -405,8 +319,55 @@ pub fn ensure(paths: &DataPaths) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::select_linux_data_dir;
+    use super::*;
     use std::path::{Path, PathBuf};
+
+    fn language_paths(root: &Path) -> DataPaths {
+        let data = root.join("active");
+        DataPaths {
+            root: root.join("bundle"), settings: data.join("settings.json"), database: data.join("clipanchor.db"),
+            resources: data.join("resources"), exports: data.join("exports"), locales: data.join("locales"),
+            logs: data.join("logs"), data,
+        }
+    }
+
+    #[test]
+    fn migration_preserves_edits_and_deleted_packs_across_new_sources() {
+        let root = std::env::var_os("CLIPANCHOR_TEST_TMP_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("clipanchor-language-{}", uuid::Uuid::new_v4()));
+        let paths = language_paths(&root);
+        let first = root.join("first-package");
+        let second = root.join("second-package");
+        fs::create_dir_all(first.join("extension-locales")).unwrap();
+        fs::create_dir_all(second.join("extension-locales")).unwrap();
+        fs::create_dir_all(&paths.locales).unwrap();
+        let file_name = "custom-audit-language.json";
+        let source = br#"{"code":"zz-AUDIT","messages":{"hello":"source"}}"#;
+        let edited = br#"{"code":"zz-AUDIT","messages":{"hello":"manual edit"}}"#;
+        fs::write(first.join("extension-locales").join(file_name), source).unwrap();
+        fs::write(second.join("extension-locales").join(file_name), source).unwrap();
+        let target = paths.locales.join(file_name);
+        fs::write(&target, edited).unwrap();
+        sync_language_pack_sources(&paths, Some(&first)).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), edited);
+        mark_language_pack_deleted(&paths, file_name, "zz-AUDIT").unwrap();
+        fs::remove_file(&target).unwrap();
+        sync_language_pack_sources(&paths, Some(&first)).unwrap();
+        sync_language_pack_sources(&paths, Some(&second)).unwrap();
+        assert!(!target.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_migration_manifest_is_not_silently_reset() {
+        let root = std::env::var_os("CLIPANCHOR_TEST_TMP_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!("clipanchor-language-{}", uuid::Uuid::new_v4()));
+        let paths = language_paths(&root);
+        fs::create_dir_all(&paths.data).unwrap();
+        let manifest = paths.data.join("language-source-migrations.json");
+        fs::write(&manifest, b"broken").unwrap();
+        assert!(sync_language_pack_sources(&paths, None).is_err());
+        assert_eq!(fs::read(manifest).unwrap(), b"broken");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn linux_portable_mode_keeps_sibling_data_dir() {

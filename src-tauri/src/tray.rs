@@ -19,32 +19,23 @@ pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
                 // The tray menu uses the strong activation path to fix Windows cases where show succeeds but the window stays behind other apps.
                 let _ = crate::window_control::activate_main_window(app);
             }
-            "privacy" => {
+            "privacy" | "pause" => {
                 if let Some(state) = app.try_state::<crate::models::AppState>() {
-                    if let Ok(mut settings) = state.settings.lock() {
-                        settings.privacy_filter_mode = if settings.privacy_filter_mode == "off" { "light".into() } else { "off".into() };
-                        settings.privacy_mode = settings.privacy_filter_mode != "off";
-                        let updated = settings.clone();
-                        app_log::info(&state.paths, "tray", format!("privacy menu toggled to {}", updated.privacy_filter_mode));
-                        let _ = crate::settings::save(&state.paths, &updated);
-                        drop(settings);
-                        // 托盘切换隐私状态后也广播设置，是为了让主窗口、弹窗和托盘菜单文字保持同一份语言与状态。
-                        // Broadcasting after tray privacy changes keeps the main window, popups, and tray labels synchronized in language and state.
-                        let _ = app.emit("clipanchor-settings-changed", updated);
-                        let _ = refresh_tray(app);
-                    }
-                }
-            }
-            "pause" => {
-                if let Some(state) = app.try_state::<crate::models::AppState>() {
-                    if let Ok(mut settings) = state.settings.lock() {
-                        settings.clipboard_paused = !settings.clipboard_paused;
-                        let updated = settings.clone();
-                        app_log::info(&state.paths, "tray", format!("clipboard pause toggled to {}", updated.clipboard_paused));
-                        let _ = crate::settings::save(&state.paths, &updated);
-                        drop(settings);
-                        let _ = app.emit("clipanchor-settings-changed", updated);
-                        let _ = refresh_tray(app);
+                    // 托盘使用同一提交入口，保存失败时不发布看似成功的隐私状态。
+                    // Tray actions share the commit path so persistence failures cannot publish a misleading privacy state.
+                    let result = crate::settings::commit(state.inner(), |settings| {
+                        if event.id.as_ref() == "pause" { settings.clipboard_paused = !settings.clipboard_paused; }
+                        else {
+                            settings.privacy_filter_mode = if settings.privacy_filter_mode == "off" { "light".into() } else { "off".into() };
+                            settings.privacy_mode = settings.privacy_filter_mode != "off";
+                        }
+                    });
+                    match result {
+                        Ok(updated) => crate::commands::emit_settings(app, &updated),
+                        Err(error) => {
+                            app_log::warn(&state.paths, "settings", format!("Tray settings change failed: {}", error));
+                            let _ = app.emit_to("main", "clipanchor-log", "Settings could not be saved; the previous state was preserved.");
+                        }
                     }
                 }
             }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeChecksumManifest } from './release-checksums.mjs';
 
 const root = process.cwd();
 const releaseDir = path.join(root, 'release');
@@ -81,3 +82,7 @@ for (const artifact of artifacts) {
   fs.copyFileSync(artifact, target);
   console.log(`Copied ${path.relative(root, artifact)} -> ${path.relative(root, target)}`);
 }
+
+// 清单覆盖 release 目录的全部安装包，避免多平台依次收集时漏掉先前复制的资产。
+// Cover every installer in release so sequential platform collection cannot omit previously copied assets.
+writeChecksumManifest(releaseDir);

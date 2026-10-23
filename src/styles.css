@@ -7911,3 +7911,7 @@ body:not(.clipanchor-popup-body) .workspace-header.compact-workspace-header {
     font-size: 21px !important;
   }
 }
+
+/* 保持持久化和权限错误可见，避免用户把失败误认为已保存。 */
+/* Keep persistence and permission failures visible so failed actions cannot look saved. */
+.runtime-warning { padding: 10px 14px; margin: 8px 12px; color: var(--text-strong); border: 1px solid #b76c28; border-radius: 8px; background: rgba(183, 108, 40, .12); overflow-wrap: anywhere; }

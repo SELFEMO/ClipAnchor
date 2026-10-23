@@ -81,7 +81,7 @@ function ConfirmDialog({ config, onClose }) {
         </div>
         <div className="native-confirm-actions">
           <button className="soft-button" onClick={onClose}>{config.cancelLabel}</button>
-          <button className={config.danger ? 'danger-button' : 'primary-button'} onClick={() => { config.onConfirm(); onClose(); }}>
+          <button className={config.danger ? 'danger-button' : 'primary-button'} onClick={() => { onClose(); Promise.resolve().then(config.onConfirm).catch((error) => window.dispatchEvent(new CustomEvent('clipanchor-action-error', { detail: String(error) }))); }}>
             {config.confirmLabel}
           </button>
         </div>
@@ -127,6 +127,8 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   const paneRef = useRef(null);
   useTransientScrollbar(paneRef);
   const [query, setQuery] = useState('');
+  const requestRef = useRef(0);
+  const [actionError, setActionError] = useState('');
   const [kind, setKind] = useState(favoriteMode ? 'favorite' : 'all');
   const [records, setRecords] = useState([]);
   const [selected, setSelected] = useState(new Set());
@@ -154,11 +156,17 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
 
   const refresh = () => {
     const requestKind = favoriteMode ? 'favorite' : kind;
-    api.listHistory(query, requestKind).then(setRecords).catch(console.error);
+    const sequence = ++requestRef.current;
+    api.listHistory(query, requestKind).then((next) => {
+      // 搜索响应可能乱序，只接受最新筛选条件的结果，避免用户对过期记录执行操作。
+      // Search responses may arrive out of order; accept only the current filter before users act on records.
+      if (sequence === requestRef.current) setRecords(next);
+    }).catch((error) => { if (sequence === requestRef.current) setActionError(String(error)); });
   };
 
   useEffect(() => {
     refresh();
+    return () => { requestRef.current += 1; };
   }, [query, kind, refreshKey, favoriteMode]);
 
   const visibleRecords = useMemo(() => {
@@ -206,22 +214,28 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   }
 
   async function handleCopy(record) {
+    try {
     if (!(await ensureRecordValid(record))) return;
     await api.copyItem(record.id);
+    } catch (error) { setActionError(String(error)); }
   }
 
   async function handlePinPopup(record) {
+    try {
     if (!(await ensureRecordValid(record))) return;
     // 历史记录置顶复用后端临时弹窗缓存，是为了避免重新写剪贴板造成监听服务重复生成普通弹窗。
     // History-to-popup pinning reuses the backend temporary popup cache to avoid rewriting the clipboard and spawning a duplicate normal popup.
     await api.pinHistoryItem(record.id);
+    } catch (error) { setActionError(String(error)); }
   }
 
   async function toggleFavorite(record) {
+    try {
     // 收藏状态直接落库，是为了让导入导出、清空保护和列表置顶始终使用同一可信状态源。
     // Favorite state is persisted directly so import/export, clear protection, and list pinning all share one reliable source of truth.
     await api.toggleRecordPin(record.id, !record.is_pinned);
     refresh();
+    } catch (error) { setActionError(String(error)); }
   }
 
   function startCreateText() {
@@ -243,6 +257,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   }
 
   async function saveTextRecord() {
+    try {
     const text = draftText.trim();
     if (!text) {
       setConfirmConfig({
@@ -264,6 +279,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     }
     closeDialog();
     refresh();
+    } catch (error) { setActionError(String(error)); }
   }
 
   function removeRecord(record) {
@@ -308,6 +324,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   }
 
   async function refreshFavoritesValidity() {
+    try {
     const invalid = await api.validateFavorites();
     if (!invalid.length) {
       setConfirmConfig({
@@ -332,6 +349,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
         refresh();
       },
     });
+    } catch (error) { setActionError(String(error)); }
   }
 
   function scrollToTop() {
@@ -342,6 +360,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
 
   return (
     <section className="clipboard-pane scroll-area" ref={paneRef}>
+      {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
       <div className="clipboard-hero compact-history-hero">
         <div>
           <p className="eyebrow">{favoriteMode ? t('favoritesEyebrow') : t('historyEyebrow')}</p>
@@ -432,7 +451,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
                   })()}
                   <small>{new Date(record.created_at).toLocaleString()} · {humanBytes(record.bytes)}</small>
                 </div>
-                <div className="record-actions">
+                <div className="record-actions" onDoubleClick={(event) => event.stopPropagation()}>
                   {record.kind === 'text' && (
                     <button className="icon-action" onClick={() => startEditText(record)} title={t('editText')}>
                       <Pencil size={16} />

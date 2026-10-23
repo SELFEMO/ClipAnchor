@@ -29,7 +29,9 @@ class Clipanchor < Formula
 
     (bin/"clipanchor").write <<~SH
       #!/bin/bash
-      export CLIPANCHOR_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data"
+      # 保留自启动记录的显式数据目录，避免登录时重新选择另一个数据库。
+      # Preserve the explicit data directory from autostart so login cannot select another database.
+      export CLIPANCHOR_DATA_DIR="${CLIPANCHOR_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data}"
       exec "#{libexec}/clipanchor" "$@"
     SH
     chmod 0755, bin/"clipanchor"

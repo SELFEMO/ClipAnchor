@@ -3,6 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { Copy, FileIcon, ImageIcon, Pencil, Pin, Star, Type, X } from 'lucide-react';
 import { api } from '../api.js';
+import { acceptSettings } from '../settingsState.js';
 import { createTranslator, getReferenceMessages } from '../i18n.js';
 import { safeImageSrc } from '../safeImageSrc.js';
 import { resolveThemeClass, useDocumentThemeSync, useSystemThemePreference } from '../theme.js';
@@ -31,6 +32,11 @@ function previewsFromPaths(paths = []) {
 export default function PopupWindow({ id }) {
   const fileListRef = useTransientScrollbar();
   const [item, setItem] = useState(null);
+  const itemRef = useRef(null);
+  const itemRequestRef = useRef(0);
+  const actionBusyRef = useRef(false);
+  const editOpenRef = useRef(false);
+  const [actionError, setActionError] = useState('');
   const [settings, setSettings] = useState(null);
   const [pinned, setPinned] = useState(false);
   const [hover, setHover] = useState(false);
@@ -38,6 +44,7 @@ export default function PopupWindow({ id }) {
   const [imageSrc, setImageSrc] = useState('');
   const [filePreviews, setFilePreviews] = useState([]);
   const [editOpen, setEditOpen] = useState(false);
+  editOpenRef.current = editOpen;
   const [confirmUnpinOpen, setConfirmUnpinOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
   const [favorited, setFavorited] = useState(false);
@@ -66,14 +73,53 @@ export default function PopupWindow({ id }) {
   }, []);
 
   useEffect(() => {
-    let unlisten = null;
-    listen('clipanchor-settings-changed', (event) => {
-      // 弹窗独立于主窗口存在，必须监听设置广播才能在用户切换深浅模式时同步更新。
-      // Popups live outside the main window, so they listen for settings broadcasts to stay in sync with theme changes.
-      setSettings(event.payload);
-    }).then((off) => { unlisten = off; }).catch(() => {});
-    return () => { if (unlisten) unlisten(); };
+    const subscription = listen('clipanchor-settings-changed', (event) => {
+      setSettings((current) => acceptSettings(current, event.payload));
+    });
+    return () => { subscription.then((off) => off()).catch(() => {}); };
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let sequence = 0;
+    const reload = async () => {
+      const request = ++sequence;
+      try {
+        const packs = await api.listLanguagePacks(getReferenceMessages('en'));
+        if (!disposed && request === sequence) setLanguagePacks(packs);
+      } catch (error) { if (!disposed) setActionError(String(error)); }
+    };
+    reload();
+    const subscription = listen('language-packs-changed', reload);
+    return () => { disposed = true; subscription.then((off) => off()).catch(() => {}); };
+  }, [settings?.locale]);
+
+  function applyItem(payload) {
+    itemRef.current = payload;
+    setItem(payload);
+    setPinned(Boolean(payload.is_pinned));
+    setFavorited(Boolean(payload.is_favorited));
+    if (!editOpenRef.current) setDraftText(payload.text_content || payload.summary || '');
+    setLoadError('');
+  }
+
+  async function reloadItem() {
+    const sequence = ++itemRequestRef.current;
+    const payload = await api.getPopupItem(id);
+    if (sequence === itemRequestRef.current) applyItem(payload);
+    return payload;
+  }
+
+  useEffect(() => {
+    const subscription = listen('record-updated', (event) => {
+      const changed = event.payload || {};
+      const own = itemRef.current;
+      if ([id, own?.source_record_id].some((value) => value && (value === changed.source_record_id || [...(changed.merged_ids || []), ...(changed.deleted_ids || [])].includes(value)))) {
+        reloadItem().catch((error) => setActionError(String(error)));
+      }
+    });
+    return () => { itemRequestRef.current += 1; subscription.then((off) => off()).catch(() => {}); };
+  }, [id]);
 
   useEffect(() => {
     const updatePopupMetrics = () => {
@@ -134,14 +180,10 @@ export default function PopupWindow({ id }) {
   useEffect(() => {
     const requiredLanguageMessages = getReferenceMessages('en');
     Promise.all([api.bootstrap(), api.listLanguagePacks(requiredLanguageMessages).catch(() => [])]).then(([boot, packs]) => {
-      setSettings(boot.settings);
+      setSettings((current) => acceptSettings(current, boot.settings));
       setLanguagePacks(Array.isArray(packs) ? packs : []);
     }).catch((error) => setLoadError(String(error)));
-    api.getPopupItem(id).then((payload) => {
-      setItem(payload);
-      setPinned(Boolean(payload.is_pinned));
-      setFavorited(Boolean(payload.is_favorited));
-      setDraftText(payload.text_content || payload.summary || '');
+    reloadItem().then((payload) => {
       if (payload.kind === 'image') {
         api.readImageDataUrl(id).then((src) => setImageSrc(src || '')).catch(() => setImageSrc(''));
       }
@@ -198,10 +240,10 @@ export default function PopupWindow({ id }) {
   }, [id, editOpen, confirmUnpinOpen, pinned]);
 
   useEffect(() => {
-    if (!settings || pinned || hover) return;
+    if (!item || !settings || pinned || hover || editOpen) return;
     timerRef.current = window.setTimeout(() => api.closePopup(id), settings.auto_destroy_seconds * 1000);
     return () => window.clearTimeout(timerRef.current);
-  }, [settings, pinned, hover, id]);
+  }, [settings, pinned, hover, id, item, editOpen]);
 
   useEffect(() => {
     if (!pinned && confirmUnpinOpen) {
@@ -232,6 +274,7 @@ export default function PopupWindow({ id }) {
     <main tabIndex={0} className={`popup-shell ${themeClass}`} onMouseEnter={() => setHover(true)} onMouseMove={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <section className="popup-card popup-loading-card">
         <div className="popup-content">
+          {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
           <div className="popup-meta">
             <span>ClipAnchor</span>
             <button className="popup-close" onClick={() => api.closePopup(id)} title="Close" aria-label="Close"><X size={13} /></button>
@@ -253,25 +296,38 @@ export default function PopupWindow({ id }) {
   // 文件列表不再按弹窗尺寸截断，是为了复制 25 个或更多文件时仍能确认完整内容；滚动交给样式层处理。
   // The file list is no longer truncated by popup size so copying 25 or more files still shows the full selection; CSS handles scrolling.
 
-  async function pin() {
-    setPinned(true);
+  async function runItemAction(action) {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
+    try {
+      setActionError('');
+      await action();
+    } catch (error) {
+      setActionError(String(error));
+    } finally {
+      actionBusyRef.current = false;
+    }
+  }
+
+  const pin = () => runItemAction(async () => {
     await api.pinPopup(id);
-  }
+    await reloadItem();
+  });
 
-  async function toggleFavorite() {
-    const next = !favorited;
-    setFavorited(next);
-    await api.togglePopupFavorite(id, next);
-  }
+  const toggleFavorite = () => runItemAction(async () => {
+    await api.togglePopupFavorite(id, !itemRef.current?.is_favorited);
+    await reloadItem();
+  });
 
-  async function savePopupText() {
-    const text = draftText.trim();
-    if (!text) return;
-    const sourceId = id.split('-pinned-')[0];
-    await api.updateTextRecord(sourceId, text);
-    setItem({ ...item, text_content: text, summary: text.slice(0, 200) });
+  const savePopupText = () => runItemAction(async () => {
+    if (!draftText.trim()) throw new Error('Text cannot be empty.');
+    // 后端返回已同步缓存和持久记录的权威条目，界面与复制操作才能使用同一内容。
+    // The backend returns the authoritative synchronized item so display and copying use the same content.
+    const payload = await api.updatePopupText(id, draftText);
+    applyItem(payload);
+    setDraftText(payload.text_content || '');
     setEditOpen(false);
-  }
+  });
 
   function drag(event) {
     if (!pinned || event.button !== 0 || event.target.closest('button, a, input, textarea, select, .popup-unpin-confirm')) return;
@@ -287,8 +343,8 @@ export default function PopupWindow({ id }) {
     setHover(true);
     const popupWindow = getCurrentWindow();
     try {
-      // ResizeDirection 在 Tauri v2 中只是类型别名并非运行时导出，直接导入会让整个 React 入口模块加载失败而白屏。
-      // ResizeDirection is only a Tauri v2 type alias, not a runtime export, so importing it breaks the React entry module and causes a blank white app.
+      // ResizeDirection 在 Tauri 中只是类型别名并非运行时导出，直接导入会让整个 React 入口模块加载失败而白屏。
+      // ResizeDirection is only a Tauri type alias, not a runtime export, so importing it breaks the React entry module and causes a blank white app.
       await popupWindow.startResizeDragging('SouthEast');
     } catch (error) {
       // 某些 API 文档示例允许不传方向；失败时再尝试无参调用，避免不同 Tauri 小版本造成右下角缩放完全不可用。
@@ -336,6 +392,7 @@ export default function PopupWindow({ id }) {
       <section className={`popup-card ${confirmUnpinOpen ? 'confirm-unpin-open' : ''}`} ref={cardRef}>
         <div className="popup-glow" />
         <div className="popup-content">
+          {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
           <div className="popup-meta">
             <span>{kindIcon(item.kind)} {isTextItem ? t('text') : 'ClipAnchor'}</span>
             <div className="popup-meta-actions">
@@ -374,7 +431,7 @@ export default function PopupWindow({ id }) {
             <div className={`split-actions popup-pinned-actions ${isTextItem ? 'text-actions' : 'media-actions'}`}>
               {isTextItem ? <button className="icon-only" onClick={() => setEditOpen(true)} title={t('edit')} aria-label={t('edit')}><Pencil size={15} /></button> : null}
               <button className="icon-only" onClick={toggleFavorite} title={favorited ? t('unmarkFavorite') : t('markFavorite')} aria-label={favorited ? t('unmarkFavorite') : t('markFavorite')}><Star size={15} /></button>
-              <button onClick={() => api.copyItem(id)}><Copy size={15} /><span className="popup-action-text">{t('copy')}</span></button>
+              <button onClick={() => runItemAction(() => api.copyItem(id))}><Copy size={15} /><span className="popup-action-text">{t('copy')}</span></button>
               <button className="unpin-action-button" onClick={() => api.closePopup(id)}><X size={15} /><span className="popup-action-text">{t('unpin')}</span></button>
             </div>
           )}

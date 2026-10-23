@@ -73,6 +73,45 @@ pub fn assert_allowed_download_url(value: &str) -> Result<(), String> {
     }
 }
 
+pub fn assert_release_asset_url(value: &str) -> Result<(), String> {
+    assert_allowed_download_url(value)?;
+    let url = reqwest::Url::parse(value).map_err(|error| error.to_string())?;
+    // 原始资产必须属于本项目；CDN 白名单只用于随后的重定向，不能充当发布者身份。
+    // Original assets must belong to this project; the CDN allowlist permits redirects, not publisher identity.
+    if url.host_str() != Some("github.com")
+        || !url.path().starts_with("/SELFEMO/ClipAnchor/releases/download/")
+    {
+        return Err("Update asset does not belong to the ClipAnchor release repository".into());
+    }
+    Ok(())
+}
+
+pub fn assert_manual_release_url(value: &str) -> Result<(), String> {
+    // 手动入口也只能打开本项目发布资源，避免可变状态把用户送到无关下载站。
+    // Manual actions may open only this project's releases so mutable state cannot send users to unrelated download sites.
+    assert_allowed_download_url(value)?;
+    let url = reqwest::Url::parse(value).map_err(|_| "Invalid manual update URL")?;
+    let releases = "/SELFEMO/ClipAnchor/releases";
+    if url.host_str() != Some("github.com") || !(url.path() == releases || url.path().starts_with(&format!("{}/", releases))) {
+        return Err("Manual updates must open this project's release page or asset".into());
+    }
+    Ok(())
+}
+
+pub fn require_published_sha256(checksum_text: &str, asset_name: &str) -> Result<String, String> {
+    let hashes = parse_sha256_sums(checksum_text)
+        .into_iter()
+        .filter(|(_, name)| name == asset_name)
+        .map(|(hash, _)| hash)
+        .collect::<Vec<_>>();
+    // 缺项或重复条目都拒绝安装，避免清单解析歧义悄悄退化为本地自签哈希。
+    // Missing or duplicate entries reject installation so ambiguous manifests cannot degrade into self-computed trust.
+    if hashes.len() != 1 {
+        return Err("Release checksum manifest must contain exactly one matching package entry".into());
+    }
+    Ok(hashes[0].clone())
+}
+
 pub fn parse_sha256_sums(text: &str) -> Vec<(String, String)> {
     let mut entries = Vec::new();
     for raw_line in text.lines() {
@@ -97,17 +136,6 @@ pub fn parse_sha256_sums(text: &str) -> Vec<(String, String)> {
         entries.push((hash.to_ascii_lowercase(), Path::new(name).file_name().and_then(|value| value.to_str()).unwrap_or(name).to_string()));
     }
     entries
-}
-
-pub fn published_sha256_for_asset(checksum_text: &str, asset_name: &str) -> Option<String> {
-    let file_name = Path::new(asset_name)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(asset_name);
-    parse_sha256_sums(checksum_text)
-        .into_iter()
-        .find(|(_, name)| name.eq_ignore_ascii_case(file_name))
-        .map(|(hash, _)| hash)
 }
 
 pub fn is_checksum_asset_name(name: &str) -> bool {
@@ -164,13 +192,32 @@ mod tests {
     }
 
     #[test]
+    fn manual_downloads_remain_within_the_original_release_repository() {
+        assert!(assert_manual_release_url("https://github.com/SELFEMO/ClipAnchor/releases").is_ok());
+        assert!(assert_manual_release_url("https://github.com/SELFEMO/ClipAnchor/releases/download/tag/app.exe").is_ok());
+        assert!(assert_manual_release_url("https://github.com/other/project/releases").is_err());
+        assert!(assert_manual_release_url("https://github.com/SELFEMO/ClipAnchor/releases-other").is_err());
+    }
+
+    #[test]
     fn parses_checksum_lines_for_matching_assets() {
         let text = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd  ClipAnchor_Windows_x64.msi\n# comment\n";
+        // 直接覆盖生产使用的严格入口，避免测试仅验证宽松查找而遗漏缺项或重复项的拒绝规则。
+        // Exercise the strict production entry directly so tests cover missing or duplicate entry rejection instead of only permissive lookup.
         assert_eq!(
-            published_sha256_for_asset(text, "ClipAnchor_Windows_x64.msi").as_deref(),
-            Some("abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd")
+            require_published_sha256(text, "ClipAnchor_Windows_x64.msi").unwrap(),
+            "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
         );
-        assert!(published_sha256_for_asset(text, "other.exe").is_none());
+        assert!(require_published_sha256(text, "other.exe").is_err());
+    }
+
+    #[test]
+    fn published_digest_is_required_and_unambiguous() {
+        let line = format!("{}  ClipAnchor.exe\n", "a".repeat(64));
+        assert!(require_published_sha256(&line, "ClipAnchor.exe").is_ok());
+        assert!(require_published_sha256("", "ClipAnchor.exe").is_err());
+        assert!(require_published_sha256(&(line.clone() + &line), "ClipAnchor.exe").is_err());
+        assert!(assert_release_asset_url("https://github.com/another/project/releases/download/tag/app.exe").is_err());
     }
 
     #[test]

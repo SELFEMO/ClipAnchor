@@ -5,7 +5,7 @@ use crate::{
     settings,
 };
 #[cfg(target_os = "windows")]
-use std::{collections::HashSet, sync::OnceLock, thread, time::Duration};
+use std::{collections::HashSet, sync::{Mutex, OnceLock}, thread, time::Duration};
 #[cfg(target_os = "linux")]
 use std::{
     fs,
@@ -15,7 +15,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub(crate) fn global_shortcuts_supported() -> bool {
@@ -111,6 +111,8 @@ pub(crate) fn action_from_cli_id(value: &str) -> Option<ShortcutAction> {
 
 #[cfg(target_os = "windows")]
 static WINDOWS_FALLBACK_STARTED: OnceLock<()> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static WINDOWS_FALLBACK_BINDINGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static LINUX_TRIGGER_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -200,7 +202,7 @@ pub fn sync_shortcuts(app: &AppHandle, shortcuts: &ShortcutSettings) -> Result<(
     #[cfg(not(target_os = "linux"))]
     {
         let manager = app.global_shortcut();
-        let _ = manager.unregister_all();
+        manager.unregister_all().map_err(|error| error.to_string())?;
         let configured = [
             &shortcuts.toggle_pin_service,
             &shortcuts.toggle_history_service,
@@ -211,17 +213,30 @@ pub fn sync_shortcuts(app: &AppHandle, shortcuts: &ShortcutSettings) -> Result<(
         ];
 
         let mut errors = Vec::new();
+        #[cfg(target_os = "windows")]
+        let mut failed_bindings = HashSet::new();
         for shortcut in configured {
             match parse_shortcut(shortcut) {
                 Ok(parsed) => {
                     if let Err(error) = manager.register(parsed) {
                         errors.push(format!("{}: {}", shortcut, error));
+                        #[cfg(target_os = "windows")]
+                        failed_bindings.insert(canonical_shortcut_string(shortcut));
                     }
                 }
                 Err(error) => errors.push(format!("{}: {}", shortcut, error)),
             }
         }
 
+        // 已注册的组合只由原生回调执行；后备集合随每次同步替换，避免同一次按键反向切换两次。
+        // Registered bindings execute only through native callbacks; replace the fallback set on every sync to prevent two opposite toggles from one press.
+        #[cfg(target_os = "windows")]
+        {
+            if failed_bindings.iter().any(|binding| binding.split('+').last().and_then(key_code_from_name).is_none()) {
+                return Err("A shortcut could not be registered and is unsupported by the keyboard fallback".into());
+            }
+            *WINDOWS_FALLBACK_BINDINGS.get_or_init(|| Mutex::new(HashSet::new())).lock().map_err(|error| error.to_string())? = failed_bindings;
+        }
         if errors.is_empty() {
             if let Some(state) = app.try_state::<crate::models::AppState>() {
                 app_log::info(
@@ -385,28 +400,18 @@ fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: Short
         ShortcutAction::TogglePinService | ShortcutAction::ToggleHistoryService => {}
     }
 
-    let mut settings_guard = state.settings.lock().map_err(|error| error.to_string())?;
-    match action {
-        ShortcutAction::TogglePinService => settings_guard.pin_service_enabled = !settings_guard.pin_service_enabled,
-        ShortcutAction::ToggleHistoryService => settings_guard.history_service_enabled = !settings_guard.history_service_enabled,
-        ShortcutAction::ToggleThemeMode => {
-            // 快捷键只在深色和浅色之间切换，是为了让结果明确可见，并避免“跟随系统”在不同系统设置下产生不确定反馈。
-            // The shortcut toggles only between dark and light so the result is immediately visible and avoids ambiguous system-theme feedback.
-            settings_guard.theme = if settings_guard.theme == "light" { "dark".into() } else { "light".into() };
+    let updated = settings::commit(state, |settings| {
+        match action {
+            ShortcutAction::TogglePinService => settings.pin_service_enabled = !settings.pin_service_enabled,
+            ShortcutAction::ToggleHistoryService => settings.history_service_enabled = !settings.history_service_enabled,
+            ShortcutAction::ToggleThemeMode => settings.theme = if settings.theme == "light" { "dark".into() } else { "light".into() },
+            ShortcutAction::ToggleClipboardPause => settings.clipboard_paused = !settings.clipboard_paused,
+            ShortcutAction::ToggleMainWindow | ShortcutAction::EnterLightMode => {}
         }
-        ShortcutAction::ToggleClipboardPause => {
-            settings_guard.clipboard_paused = !settings_guard.clipboard_paused;
-        }
-        ShortcutAction::ToggleMainWindow | ShortcutAction::EnterLightMode => {}
-    }
-
-    let updated = settings_guard.clone();
-    settings::save(&state.paths, &updated)?;
-    drop(settings_guard);
-    // 快捷键修改的是后台真实状态，必须立即广播给前端，否则侧栏状态会滞后并让用户误以为快捷键没有生效。
-    // Shortcuts mutate backend state directly, so the update is broadcast immediately to prevent the sidebar from looking stale.
-    let _ = app.emit("clipanchor-settings-changed", updated.clone());
-    let _ = crate::tray::refresh_tray(app);
+    })?;
+    // 快捷键与界面共享原子提交和脱敏广播，避免保存失败或凭据跨窗口暴露。
+    // Shortcuts share atomic commits and redacted broadcasts with the UI to prevent failed saves or cross-window credential exposure.
+    crate::commands::emit_settings(app, &updated);
     Ok(())
 }
 
@@ -1519,9 +1524,11 @@ fn ensure_windows_keyboard_fallback(app: AppHandle) {
                 (ShortcutAction::ToggleThemeMode, settings_snapshot.shortcuts.toggle_theme_mode.as_str()),
                 (ShortcutAction::ToggleClipboardPause, settings_snapshot.shortcuts.toggle_clipboard_pause.as_str()),
             ];
+            let failed = WINDOWS_FALLBACK_BINDINGS.get_or_init(|| Mutex::new(HashSet::new()))
+                .lock().map(|bindings| bindings.clone()).unwrap_or_default();
             let mut currently_down = HashSet::new();
             for (action, shortcut) in candidates {
-                if windows_shortcut_is_down(shortcut) {
+                if failed.contains(&canonical_shortcut_string(shortcut)) && windows_shortcut_is_down(shortcut) {
                     currently_down.insert(action);
                     if !active.contains(&action) {
                         let _ = handle_action(&app, state.inner(), action);
@@ -1539,11 +1546,12 @@ fn windows_shortcut_is_down(value: &str) -> bool {
     const VK_SHIFT: i32 = 0x10;
     const VK_MENU: i32 = 0x12;
     const KEY_DOWN_MASK: i16 = i16::MIN;
-    let normalized = value.replace(' ', "").replace("CommandOrControl", "Ctrl");
+    let normalized = canonical_shortcut_string(&value.replace("CommandOrControl", "Ctrl"));
     let mut key_code: Option<i32> = None;
     let mut needs_ctrl = false;
     let mut needs_shift = false;
     let mut needs_alt = false;
+    let mut needs_meta = false;
 
     for part in normalized.split('+') {
         let lower = part.to_ascii_lowercase();
@@ -1551,23 +1559,24 @@ fn windows_shortcut_is_down(value: &str) -> bool {
             "ctrl" | "control" => needs_ctrl = true,
             "shift" => needs_shift = true,
             "alt" | "option" => needs_alt = true,
+            "meta" | "command" | "cmd" | "super" | "win" | "windows" => needs_meta = true,
             other => key_code = key_code_from_name(other),
         }
     }
 
     let Some(key) = key_code else { return false; };
     unsafe {
-        if needs_ctrl && (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_CONTROL) & KEY_DOWN_MASK) == 0 {
-            return false;
-        }
-        if needs_shift && (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_SHIFT) & KEY_DOWN_MASK) == 0 {
-            return false;
-        }
-        if needs_alt && (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_MENU) & KEY_DOWN_MASK) == 0 {
-            return false;
-        }
-        (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) & KEY_DOWN_MASK) != 0
+        let down = |key| (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) & KEY_DOWN_MASK) != 0;
+        modifiers_match(needs_ctrl, needs_shift, needs_alt, needs_meta,
+            down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU), down(0x5B) || down(0x5C)) && down(key)
     }
+}
+
+// 精确比较修饰键状态，避免较长组合同时触发其较短子组合。
+// Match modifier states exactly so a longer chord cannot also trigger its shorter subset.
+#[cfg(any(target_os = "windows", test))]
+fn modifiers_match(ctrl: bool, shift: bool, alt: bool, meta: bool, actual_ctrl: bool, actual_shift: bool, actual_alt: bool, actual_meta: bool) -> bool {
+    (ctrl, shift, alt, meta) == (actual_ctrl, actual_shift, actual_alt, actual_meta)
 }
 
 #[cfg(target_os = "windows")]
@@ -1604,6 +1613,13 @@ fn key_code_from_name(name: &str) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::models::ShortcutSettings;
+
+    #[test]
+    fn fallback_rejects_extra_modifiers_and_requires_meta() {
+        assert!(modifiers_match(true, false, false, false, true, false, false, false));
+        assert!(!modifiers_match(true, false, false, false, true, true, false, false));
+        assert!(!modifiers_match(false, false, false, true, false, false, false, false));
+    }
 
     #[test]
     fn accepts_unique_default_shortcuts_including_pause() {

@@ -430,3 +430,13 @@ docs: improve language-pack guide
 ## License
 
 ClipAnchor is licensed under the Apache License 2.0. See the root [`LICENSE`](LICENSE) file for the full license text.
+
+## Data safety and recovery
+
+- Unreadable settings start with clipboard capture paused. The original settings file is preserved, and recovery saves retain a separate copy of damaged input.
+- Pausing skips clipboard changes made while paused. Resuming establishes a fresh baseline; only subsequent copy actions are captured.
+- With history disabled, popup edits stay temporary. Explicitly favoriting a popup saves its latest content; pinning a window only keeps that window visible.
+- Clipboard images and their previews are retained while referenced by history or an open popup. Removing the last reference releases both files; failed cleanup is retried during maintenance/startup.
+- Translation credentials use Windows DPAPI, macOS Keychain, or Linux Secret Service (`secret-tool`). If secure storage is unavailable, the interface reports session-only credentials; ordinary settings and popup events never contain keys.
+- JSON/CSV history exports contain metadata and resource paths, not an embedded cross-device image backup. Import validates all rows and referenced resources before committing the batch.
+- Automatic update installation requires a matching published SHA-256 checksum. Missing checksums leave manual download available. Linux Homebrew and unpacked installations use manual update instructions rather than installing a second system package.

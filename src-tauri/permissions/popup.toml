@@ -13,5 +13,5 @@ commands.allow = [
   "refresh_popup_shape",
   "toggle_popup_favorite",
   "copy_item",
-  "update_text_record"
+  "update_popup_text"
 ]

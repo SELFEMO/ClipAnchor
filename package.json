@@ -1,6 +1,6 @@
 {
   "name": "clipanchor",
-  "version": "0.7.6",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -32,5 +32,8 @@
   "license": "Apache-2.0",
   "engines": {
     "node": ">=20.19.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.1": true
   }
 }

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { createLatestLoader } from './settingsState.js';
 
 export const api = {
   bootstrap: () => invoke('get_bootstrap'),
@@ -19,7 +20,9 @@ export const api = {
   pinPopup: (id) => invoke('pin_popup', { id }),
   resizePopup: (id, width, height) => invoke('resize_popup', { id, width, height }),
   refreshPopupShape: (id) => invoke('refresh_popup_shape', { id }),
-  saveSettings: (settings) => invoke('save_settings', { settingsValue: settings }),
+  saveSettings: (patch) => invoke('save_settings', { patch }),
+  setTranslationCredential: (provider, value) => invoke('set_translation_credential', { provider, value }),
+  updatePopupText: (id, text) => invoke('update_popup_text', { id, text }),
   checkShortcutConflicts: (shortcuts) => invoke('check_shortcut_conflicts', { shortcuts }),
   setPinService: (enabled) => invoke('set_pin_service', { enabled }),
   setHistoryService: (enabled) => invoke('set_history_service', { enabled }),
@@ -32,9 +35,10 @@ export const api = {
   getUpdateStatus: () => invoke('get_update_status'),
   checkUpdate: (source = 'manual') => invoke('check_update', { source }),
   installDownloadedUpdate: () => invoke('install_downloaded_update'),
+  openUpdateDownload: () => invoke('open_update_download'),
   dismissUpdatePrompt: () => invoke('dismiss_update_prompt'),
   getDataUsage: () => invoke('get_data_usage'),
-  listLanguagePacks: (referenceMessages = {}) => {
+  listLanguagePacks: createLatestLoader((referenceMessages = {}) => {
     // Pass the full English dictionary whenever available. The backend uses each source string's
     // lightweight hash to detect changed UI copy, while key-only arrays remain accepted for
     // compatibility with older frontend builds.
@@ -42,13 +46,13 @@ export const api = {
       ? referenceMessages.filter((key) => typeof key === 'string')
       : (referenceMessages && typeof referenceMessages === 'object' ? referenceMessages : {});
     return invoke('list_language_packs', { requiredKeys: normalizedReference });
-  },
+  }),
   openLanguagePackFolder: () => invoke('open_language_pack_folder'),
   readClipboardTextForInput: () => invoke('read_clipboard_text_for_input'),
   saveLanguagePack: (pack) => invoke('save_language_pack', { pack }),
-  deleteLanguagePack: (code) => invoke('delete_language_pack', { code }),
+  deleteLanguagePack: (code, fileName = '') => invoke('delete_language_pack', { code, fileName }),
   logLanguagePackEvent: (event, code = '', provider = '', success = null, detail = '') => invoke('log_language_pack_event', { event, code, provider, success, detail }),
-  translateText: (provider, targetCode, text, apiKey = '') => invoke('translate_ui_text', { provider, targetCode, text, apiKey }),
+  translateText: (provider, targetCode, text) => invoke('translate_ui_text', { provider, targetCode, text }),
   getLogStatus: () => invoke('get_log_status'),
   clearLogs: () => invoke('clear_logs'),
   openLogFolder: () => invoke('open_log_folder'),

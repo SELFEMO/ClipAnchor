@@ -78,10 +78,12 @@ fn line_has_explicit_secret_assignment(line: &str) -> bool {
     if !assignment_markers.iter().any(|marker| lower.contains(marker)) {
         return false;
     }
-    let Some(separator) = line.find('=').or_else(|| line.find(':')).or_else(|| line.find('：')) else {
+    // 分隔符可能占多个字节，按字符分割才能避免中文输入触发切片 panic。
+    // Separators may span several bytes; character-aware splitting prevents Chinese input from causing a slicing panic.
+    let Some((_, value)) = line.split_once(['=', ':', '：']) else {
         return false;
     };
-    let value = line[separator + 1..].trim().trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | ',' | ';'));
+    let value = value.trim().trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | ',' | ';'));
     if value.is_empty() || value.contains(' ') || value.chars().count() < 4 {
         return false;
     }
@@ -212,6 +214,13 @@ fn token_looks_like_secret(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_secret_assignment_never_slices_inside_a_character() {
+        assert!(text_looks_sensitive("密码：abcdefgh"));
+        assert!(text_looks_sensitive("password:abcdefgh"));
+        assert!(!text_looks_sensitive("说明：输入你的 password here"));
+    }
 
     #[test]
     fn detects_private_keys_and_api_tokens() {

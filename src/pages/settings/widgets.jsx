@@ -195,12 +195,16 @@ export function SettingsSoftDialog({ dialog, t, onClose }) {
   async function runConfirm() {
     const action = dialog.onConfirm;
     onClose();
-    if (action) await action();
+    if (action) {
+      try { await action(); } catch (error) { window.dispatchEvent(new CustomEvent('clipanchor-action-error', { detail: String(error) })); }
+    }
   }
   async function runCancel() {
     const action = dialog.onCancel;
     onClose();
-    if (action) await action();
+    if (action) {
+      try { await action(); } catch (error) { window.dispatchEvent(new CustomEvent('clipanchor-action-error', { detail: String(error) })); }
+    }
   }
   return (
     <div className="soft-modal-backdrop settings-dialog-backdrop" role="presentation" onClick={onClose}>

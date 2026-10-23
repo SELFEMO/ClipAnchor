@@ -1,4 +1,6 @@
-use crate::{models::AppSettings, paths::DataPaths, secrets};
+use crate::{atomic_file, models::{AppSettings, AppState}, paths::DataPaths, secrets};
+use serde::Deserialize;
+use std::sync::atomic::Ordering;
 use std::fs;
 
 const DEFAULT_TRANSLATION_PROVIDER: &str = "uapis";
@@ -25,7 +27,7 @@ fn provider_endpoint(provider: &str) -> &'static str {
 }
 
 pub fn normalize_translation_settings(settings: &mut AppSettings, accept_active_key_edit: bool) -> bool {
-    let before = serde_json::to_string(settings).unwrap_or_default();
+    let before = (settings.translation_api_provider.clone(), settings.translation_api_url.clone(), settings.translation_api_key.clone(), settings.translation_api_keys.clone());
     let provider = normalized_provider(&settings.translation_api_provider, &settings.translation_api_url);
 
     // 每个服务商保存独立密钥，是为了切换服务时恢复对应凭据，并避免把 UAPI 密钥误发给无密钥的 MyMemory 接口。
@@ -55,7 +57,7 @@ pub fn normalize_translation_settings(settings: &mut AppSettings, accept_active_
         .cloned()
         .unwrap_or_default();
 
-    before != serde_json::to_string(settings).unwrap_or_default()
+    before != (settings.translation_api_provider.clone(), settings.translation_api_url.clone(), settings.translation_api_key.clone(), settings.translation_api_keys.clone())
 }
 
 pub fn normalize_runtime_settings(settings: &mut AppSettings) {
@@ -81,40 +83,139 @@ pub fn normalize_runtime_settings(settings: &mut AppSettings) {
     }
 }
 
+// 补丁只描述本次意图，合并时使用锁内最新设置，避免长任务携带旧快照覆盖隐私开关。
+// Patches describe only this operation and merge into the latest locked settings so long tasks cannot overwrite privacy switches with stale snapshots.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct SettingsPatch(pub serde_json::Value);
+
+pub fn merge_patch(current: &AppSettings, patch: SettingsPatch) -> Result<AppSettings, String> {
+    let changes = patch.0.as_object().ok_or("Settings patch must be an object")?;
+    let mut value = serde_json::to_value(current).map_err(|error| error.to_string())?;
+    let object = value.as_object_mut().ok_or("Settings must be an object")?;
+    for (key, value) in changes {
+        if matches!(key.as_str(), "translation_api_key" | "translation_api_keys" | "credential_providers" | "credential_warning" | "settings_epoch") || !object.contains_key(key) {
+            return Err(format!("Setting cannot be changed through this command: {}", key));
+        }
+        if key == "shortcuts" {
+            let entries = value.as_object().ok_or("Shortcuts patch must be an object")?;
+            let shortcuts = object.get_mut(key).and_then(|value| value.as_object_mut()).ok_or("Invalid shortcuts")?;
+            for (name, binding) in entries {
+                if !shortcuts.contains_key(name) { return Err("Unknown shortcut setting".into()); }
+                shortcuts.insert(name.clone(), binding.clone());
+            }
+        } else { object.insert(key.clone(), value.clone()); }
+    }
+    let mut next: AppSettings = serde_json::from_value(value).map_err(|_| "Invalid setting value".to_string())?;
+    next.translation_api_key = current.translation_api_key.clone();
+    next.translation_api_keys = current.translation_api_keys.clone();
+    next.credential_providers = current.credential_providers.clone();
+    next.credential_warning = current.credential_warning.clone();
+    next.settings_epoch = current.settings_epoch;
+    normalize_translation_settings(&mut next, false);
+    normalize_runtime_settings(&mut next);
+    Ok(next)
+}
+
 pub fn load(paths: &DataPaths) -> Result<AppSettings, String> {
     if !paths.settings.exists() {
         let default = AppSettings::default();
         save(paths, &default)?;
         return Ok(default);
     }
-    let text = fs::read_to_string(&paths.settings).map_err(|error| error.to_string())?;
-    let mut loaded: AppSettings = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    let disk_had_keys = !loaded.translation_api_key.trim().is_empty() || !loaded.translation_api_keys.is_empty();
+    let text = fs::read_to_string(&paths.settings).map_err(|_| "Settings file cannot be read".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "Settings file contains invalid JSON".to_string())?;
+    let legacy_privacy = value.get("privacy_filter_mode").is_none();
+    let mut loaded: AppSettings = serde_json::from_value(value).map_err(|_| "Settings file contains invalid values".to_string())?;
+    if legacy_privacy { loaded.privacy_filter_mode.clear(); }
     normalize_translation_settings(&mut loaded, false);
     normalize_runtime_settings(&mut loaded);
-
-    let secret_keys = secrets::load_translation_keys(paths)?;
-    if secret_keys.is_empty() && disk_had_keys {
-        // 首次启动把旧 settings.json 里的明文密钥迁走，是为了升级后不再把凭据留在可被同步或复制的配置文件中。
-        // The first launch migrates plaintext keys out of settings.json so upgrades stop leaving credentials in a file that can be copied or synced.
-        secrets::save_translation_keys(paths, &loaded.translation_api_keys)?;
-        save(paths, &loaded)?;
-    } else if !secret_keys.is_empty() {
-        loaded.translation_api_keys = secret_keys;
-        normalize_translation_settings(&mut loaded, false);
+    let has_legacy_keys = !loaded.translation_api_keys.is_empty();
+    // 凭据保护失效不能重置暂停和过滤设置；保留原文件，仅隔离不可用的翻译凭据。
+    // Credential failures must not reset pause or filtering; preserve the original file and isolate only unavailable translation credentials.
+    match secrets::load_translation_keys(paths) {
+        Ok(keys) => {
+            if keys.is_empty() && !loaded.translation_api_keys.is_empty() {
+                match secrets::save_translation_keys(paths, &loaded.translation_api_keys) {
+                    Ok(()) => { save(paths, &loaded)?; }
+                    Err(_) => { loaded.credential_warning = "Credentials could not be stored securely and are available for this session only.".into(); }
+                }
+            } else {
+                loaded.translation_api_keys = keys;
+                if has_legacy_keys { save(paths, &loaded)?; }
+            }
+        }
+        Err(_) => {
+            if let Ok(legacy) = secrets::load_legacy_translation_keys(paths) {
+                for (provider, value) in legacy { loaded.translation_api_keys.entry(provider).or_insert(value); }
+            }
+            if loaded.translation_api_keys.is_empty() { loaded.translation_api_key.clear(); }
+            loaded.credential_warning = if loaded.translation_api_keys.is_empty() {
+                "Stored credentials are unavailable. The original credential store has been preserved."
+            } else {
+                "Legacy credentials are available for this session only; original credential sources are preserved until secure migration completes."
+            }.into();
+        }
     }
+    normalize_translation_settings(&mut loaded, false);
+    refresh_credential_metadata(&mut loaded);
     Ok(loaded)
 }
 
+pub fn refresh_credential_metadata(settings: &mut AppSettings) {
+    settings.credential_providers = settings.translation_api_keys.iter()
+        .filter(|(_, value)| !value.trim().is_empty()).map(|(provider, _)| provider.clone()).collect();
+    settings.credential_providers.sort();
+}
+
 pub fn save(paths: &DataPaths, settings: &AppSettings) -> Result<(), String> {
-    secrets::save_translation_keys(paths, &settings.translation_api_keys)?;
+    // 普通设置不触碰独立凭据存储；损坏配置首次修复前保留原始字节以供恢复。
+    // Ordinary settings never touch the credential store; preserve corrupt original bytes before the first recovery save.
+    if let Ok(original) = fs::read(&paths.settings) {
+        if !settings.credential_warning.is_empty() {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&original) {
+                let legacy_key = value.get("translation_api_key").and_then(|value| value.as_str()).map(|value| !value.is_empty()).unwrap_or(false);
+                let legacy_map = value.get("translation_api_keys").and_then(|value| value.as_object()).map(|value| !value.is_empty()).unwrap_or(false);
+                if legacy_key || legacy_map {
+                    // 保留现有源文件的字节后继续保存普通设置，凭据迁移故障不能阻止用户暂停监听。
+                    // Preserve the existing source bytes before saving ordinary settings; credential migration failure must never block pausing capture.
+                    let backup = paths.data.join(format!("settings-legacy-credentials-{}.json", uuid::Uuid::new_v4()));
+                    atomic_file::write(&backup, &original)?;
+                }
+            }
+        }
+        if serde_json::from_slice::<AppSettings>(&original).is_err() {
+            let backup = paths.data.join(format!("settings-recovery-{}.json", uuid::Uuid::new_v4()));
+            atomic_file::write(&backup, &original)?;
+        }
+    }
     let mut disk = settings.clone();
-    // JSON 只保留服务商名称和开关；密钥走操作系统保护存储，避免便携 data 目录被复制时泄露凭据。
-    // JSON keeps provider names and switches only; keys use OS-protected storage so copying the portable data directory does not leak credentials.
-    disk.translation_api_key.clear();
-    disk.translation_api_keys.clear();
-    let text = serde_json::to_string_pretty(&disk).map_err(|error| error.to_string())?;
-    fs::write(&paths.settings, text).map_err(|error| error.to_string())
+    disk.credential_providers.clear();
+    disk.credential_warning.clear();
+    disk.settings_epoch = 0;
+    let text = serde_json::to_vec_pretty(&disk).map_err(|error| error.to_string())?;
+    atomic_file::write(&paths.settings, &text)
+}
+
+pub fn capture_settings_changed(previous: &AppSettings, next: &AppSettings) -> bool {
+    previous.clipboard_paused != next.clipboard_paused
+        || previous.pin_service_enabled != next.pin_service_enabled
+        || previous.history_service_enabled != next.history_service_enabled
+        || previous.privacy_filter_mode != next.privacy_filter_mode
+        || previous.filter_text != next.filter_text || previous.filter_image != next.filter_image || previous.filter_file != next.filter_file
+}
+
+pub fn commit(state: &AppState, change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
+    let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
+    let mut guard = state.settings.lock().map_err(|error| error.to_string())?;
+    let mut next = guard.clone();
+    change(&mut next);
+    normalize_runtime_settings(&mut next);
+    save(&state.paths, &next)?;
+    if capture_settings_changed(&guard, &next) { state.capture_epoch.fetch_add(1, Ordering::SeqCst); }
+    next.settings_epoch = guard.settings_epoch.saturating_add(1);
+    *guard = next.clone();
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -123,8 +224,52 @@ mod tests {
     use crate::paths::DataPaths;
     use std::fs;
 
+    fn state_for(paths: DataPaths) -> AppState {
+        use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicI64, AtomicU64}}};
+        AppState {
+            paths,
+            settings: Arc::new(Mutex::new(AppSettings::default())),
+            temp_items: Arc::new(Mutex::new(HashMap::new())),
+            monitor_stop: Arc::new(Mutex::new(None::<Arc<AtomicBool>>)),
+            monitor_heartbeat: Arc::new(AtomicI64::new(0)),
+            storage_lock: Arc::new(Mutex::new(())),
+            capture_epoch: Arc::new(AtomicU64::new(0)),
+            popup_sources: Arc::new(Mutex::new(HashMap::new())),
+            startup_issues: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[test]
+    fn failed_commit_preserves_runtime_and_capture_boundary() {
+        let (paths, root) = temp_paths();
+        fs::create_dir(&paths.settings).unwrap();
+        let state = state_for(paths);
+        assert!(commit(&state, |settings| settings.clipboard_paused = true).is_err());
+        assert!(!state.settings.lock().unwrap().clipboard_paused);
+        assert_eq!(state.capture_epoch.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_commits_preserve_both_intents() {
+        let (paths, root) = temp_paths();
+        let state = state_for(paths);
+        let pause_state = state.clone();
+        let theme_state = state.clone();
+        let pause = std::thread::spawn(move || commit(&pause_state, |settings| settings.clipboard_paused = true));
+        let theme = std::thread::spawn(move || commit(&theme_state, |settings| settings.theme = "light".into()));
+        pause.join().unwrap().unwrap();
+        theme.join().unwrap().unwrap();
+        let current = state.settings.lock().unwrap().clone();
+        assert!(current.clipboard_paused);
+        assert_eq!(current.theme, "light");
+        assert_eq!(current.settings_epoch, 2);
+        assert_eq!(state.capture_epoch.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn temp_paths() -> (DataPaths, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!(
+        let root = std::env::var_os("CLIPANCHOR_TEST_TMP_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(format!(
             "clipanchor-settings-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -146,6 +291,76 @@ mod tests {
     }
 
     #[test]
+    fn patch_preserves_concurrent_pause_and_never_accepts_secrets() {
+        let mut current = AppSettings::default();
+        current.clipboard_paused = true;
+        current.theme = "light".into();
+        current.translation_api_keys.insert("uapis".into(), "sentinel-secret".into());
+        let next = merge_patch(&current, SettingsPatch(serde_json::json!({"locale": "fr"}))).unwrap();
+        assert!(next.clipboard_paused);
+        assert_eq!(next.theme, "light");
+        assert_eq!(next.locale, "fr");
+        let serialized = serde_json::to_string(&next).unwrap();
+        assert!(!serialized.contains("sentinel-secret"));
+        assert!(!serialized.contains("translation_api_key"));
+        assert!(merge_patch(&current, SettingsPatch(serde_json::json!({"translation_api_key":"bad"}))).is_err());
+        assert!(merge_patch(&current, SettingsPatch(serde_json::json!({"clipboard_paused":null}))).is_err());
+    }
+
+    #[test]
+    fn unavailable_credentials_do_not_block_pause_or_discard_legacy_source() {
+        let (paths, root) = temp_paths();
+        let original = br#"{"translation_api_key":"legacy-test-secret","clipboard_paused":false}"#;
+        fs::write(&paths.settings, original).unwrap();
+        let state = state_for(paths);
+        {
+            let mut settings = state.settings.lock().unwrap();
+            settings.credential_warning = "Secure storage is unavailable".into();
+            settings.translation_api_key = "legacy-test-secret".into();
+            settings.translation_api_keys.insert("uapis".into(), "legacy-test-secret".into());
+        }
+        let saved = commit(&state, |settings| settings.clipboard_paused = true).unwrap();
+        assert!(saved.clipboard_paused);
+        let disk = fs::read_to_string(&state.paths.settings).unwrap();
+        assert!(!disk.contains("legacy-test-secret"));
+        let recovered = secrets::load_legacy_translation_keys(&state.paths).unwrap();
+        assert_eq!(recovered.get("uapis").map(String::as_str), Some("legacy-test-secret"));
+        let snapshot = fs::read_dir(&root).unwrap().filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("settings-legacy-credentials-")).unwrap();
+        assert_eq!(fs::read(snapshot.path()).unwrap(), original);
+        #[cfg(windows)]
+        {
+            secrets::save_translation_keys(&state.paths, &recovered).unwrap();
+            assert!(!snapshot.path().exists());
+            assert_eq!(secrets::load_translation_keys(&state.paths).unwrap(), recovered);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reads_legacy_privacy_from_actual_missing_field() {
+        let (paths, root) = temp_paths();
+        fs::write(&paths.settings, br#"{"privacy_mode":true,"clipboard_paused":true}"#).unwrap();
+        let loaded = load(&paths).unwrap();
+        assert_eq!(loaded.privacy_filter_mode, "light");
+        assert!(loaded.clipboard_paused);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_settings_are_preserved_before_recovery_save() {
+        let (paths, root) = temp_paths();
+        fs::write(&paths.settings, b"{broken").unwrap();
+        assert!(load(&paths).is_err());
+        assert_eq!(fs::read(&paths.settings).unwrap(), b"{broken");
+        save(&paths, &AppSettings::default()).unwrap();
+        let backup = fs::read_dir(&root).unwrap().filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("settings-recovery-")).unwrap();
+        assert_eq!(fs::read(backup.path()).unwrap(), b"{broken");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn save_strips_translation_keys_from_settings_json() {
         let (paths, root) = temp_paths();
         let mut settings = AppSettings::default();
@@ -155,8 +370,9 @@ mod tests {
         save(&paths, &settings).unwrap();
         let disk = fs::read_to_string(&paths.settings).unwrap();
         assert!(!disk.contains("plain-secret"));
-        let loaded = load(&paths).unwrap();
-        assert_eq!(loaded.translation_api_key, "plain-secret");
+        // 保存普通设置不会隐式保存或删除凭据。
+        // Ordinary settings saves neither persist nor delete credentials implicitly.
+        assert!(load(&paths).unwrap().translation_api_key.is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

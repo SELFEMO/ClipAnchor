@@ -1,4 +1,4 @@
-use crate::{app_log, database, models::{AppState, AppSettings, ClipItem, ClipKind, HistoryRecord}, popup};
+use crate::{app_log, database, models::{AppState, AppSettings, ClipItem, ClipKind, HistoryRecord}, popup, resource_store};
 use arboard::{Clipboard, ImageData};
 use chrono::Utc;
 use image::{ImageBuffer, Rgba};
@@ -141,14 +141,17 @@ pub fn ensure_monitor(app: AppHandle, state: AppState) -> Result<(), String> {
     state.monitor_heartbeat.store(unix_now(), Ordering::Relaxed);
     app_log::info(&state.paths, "clipboard", "clipboard monitor started");
     thread::spawn(move || {
-        let mut last_signature = initial_signature(&app, &state).unwrap_or_default();
+        let mut last_signature = String::new();
+        let mut last_epoch = None;
+        let mut failures = 0u32;
         while !stop.load(Ordering::Relaxed) {
             state.monitor_heartbeat.store(unix_now(), Ordering::Relaxed);
             // 剪贴板来源不可控，轮询体必须捕获 panic，避免某次系统剪贴板异常导致后台服务永久退出。
             // Clipboard providers are outside our control, so the polling body catches panics to keep one OS clipboard failure from permanently killing the background service.
-            match catch_unwind(AssertUnwindSafe(|| poll_once(&app, &state, &mut last_signature))) {
-                Ok(Ok(())) => {}
+            match catch_unwind(AssertUnwindSafe(|| poll_once(&app, &state, &mut last_signature, &mut last_epoch))) {
+                Ok(Ok(())) => { failures = 0; }
                 Ok(Err(error)) => {
+                    failures = failures.saturating_add(1);
                     app_log::warn(&state.paths, "clipboard", format!("poll skipped: {}", error));
                     let _ = app.emit("clipanchor-log", error);
                 }
@@ -156,7 +159,9 @@ pub fn ensure_monitor(app: AppHandle, state: AppState) -> Result<(), String> {
                     app_log::error(&state.paths, "clipboard", "clipboard poll panicked and was recovered");
                 }
             }
-            thread::sleep(Duration::from_millis(MONITOR_POLL_MS));
+            // 失败保留未提交指纹并有限退避，避免短暂磁盘错误永久丢失当前剪贴板内容。
+            // Failures retain the uncommitted signature with capped backoff so temporary storage errors do not lose clipboard content permanently.
+            thread::sleep(Duration::from_millis(MONITOR_POLL_MS * (1u64 << failures.min(4))));
         }
         app_log::info(&state.paths, "clipboard", "clipboard monitor thread stopped");
     });
@@ -196,6 +201,9 @@ fn force_restart_monitor(app: &AppHandle, state: &AppState) {
             stop.store(true, Ordering::Relaxed);
         }
     }
+    // 换代使阻塞后恢复的旧监听结果失效，避免看门狗与旧线程同时提交。
+    // Advancing the generation invalidates results from an old blocked monitor so watchdog replacement cannot double-commit them.
+    state.capture_epoch.fetch_add(1, Ordering::AcqRel);
     thread::sleep(Duration::from_millis(200));
     if let Err(error) = ensure_monitor(app.clone(), state.clone()) {
         app_log::error(&state.paths, "clipboard", format!("clipboard monitor restart failed: {}", error));
@@ -233,24 +241,63 @@ fn initial_signature(app: &AppHandle, state: &AppState) -> Result<String, String
     #[cfg(not(target_os = "linux"))]
     {
         if settings.filter_file {
-            if let Ok(paths) = read_file_paths_from_clipboard() {
-                if !paths.is_empty() {
-                    return Ok(clipboard_change_signature(&content_hash_for_paths(&paths)));
-                }
+            let paths = read_file_paths_from_clipboard()?;
+            if !paths.is_empty() {
+                return Ok(clipboard_change_signature(&content_hash_for_paths(&paths)));
             }
         }
         if settings.filter_image {
-            if let Ok(Some(image)) = read_clipboard_image() {
-                return Ok(clipboard_change_signature(&content_hash_for_bytes("image", image.bytes.as_ref())));
+            if let Some(image) = read_clipboard_image()? {
+                return Ok(clipboard_change_signature(&content_hash_for_image(image.width, image.height, image.bytes.as_ref())));
             }
         }
         if settings.filter_text {
-            if let Ok(Some(text)) = read_clipboard_text() {
+            if let Some(text) = read_clipboard_text()? {
                 return Ok(clipboard_change_signature(&content_hash_for_bytes("text", text.as_bytes())));
             }
         }
-        Ok(String::new())
+        Ok(clipboard_change_signature("empty"))
     }
+}
+
+fn refresh_capture_baseline(
+    last_signature: &mut String,
+    last_epoch: &mut Option<u64>,
+    epoch: u64,
+    read: impl FnOnce() -> Result<String, String>,
+) -> Result<bool, String> {
+    if *last_epoch == Some(epoch) { return Ok(false); }
+    // 读取失败不能确认恢复基线，否则下一轮会把暂停期间的内容误判为新事件。
+    // A failed read cannot confirm the resume baseline, or the next poll could mistake paused content for a new event.
+    let signature = read()?;
+    *last_signature = signature;
+    *last_epoch = Some(epoch);
+    Ok(true)
+}
+
+fn same_clipboard_event(previous: &str, observed: &str) -> bool {
+    if previous == observed { return true; }
+    // 原生事件计数相同时，延迟就绪的另一种表示仍属于同一次复制，尤其不能补录恢复时的旧内容。
+    // With the same native event counter, a representation that becomes readable later still belongs to the same copy and must not backfill resumed content.
+    for prefix in ["seq:", "change:", "linux-change:"] {
+        if let (Some(previous), Some(observed)) = (previous.strip_prefix(prefix), observed.strip_prefix(prefix)) {
+            return previous.split_once(':').zip(observed.split_once(':')).map(|(left, right)| left.0 == right.0).unwrap_or(false);
+        }
+    }
+    false
+}
+
+fn process_changed_signature(
+    last_signature: &mut String,
+    signature: String,
+    process: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if same_clipboard_event(last_signature, &signature) { return Ok(()); }
+    // 只有处理成功才消费事件，暂时写入失败必须允许同一内容重试而不重复已完成的提交。
+    // Consume an event only after processing succeeds so temporary write failures retry the same content without repeating completed commits.
+    process()?;
+    *last_signature = signature;
+    Ok(())
 }
 
 pub fn stop_monitor(state: &AppState) {
@@ -262,8 +309,14 @@ pub fn stop_monitor(state: &AppState) {
     }
 }
 
-fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String) -> Result<(), String> {
+fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String, last_epoch: &mut Option<u64>) -> Result<(), String> {
+    let epoch = state.capture_epoch.load(Ordering::Acquire);
     let settings = state.settings.lock().map_err(|error| error.to_string())?.clone();
+    // 启动或设置切换后只建立基线，恢复监听绝不能补录暂停期间的最后一条内容。
+    // Startup and configuration changes establish only a baseline; resuming must never record the last item copied while paused.
+    if refresh_capture_baseline(last_signature, last_epoch, epoch, || initial_signature(app, state))? {
+        return Ok(());
+    }
     if settings.clipboard_paused {
         // 暂停监听时既不写库也不弹窗，是为了让输入密码等敏感操作有明确的临时关闭入口。
         // Pause stops both database writes and popups so password entry and similar sensitive work have an explicit off switch.
@@ -275,24 +328,19 @@ fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String) -> 
 
     #[cfg(target_os = "linux")]
     {
-        return poll_linux_once(app, state, &settings, last_signature);
+        return poll_linux_once(app, state, &settings, epoch, last_signature);
     }
 
     #[cfg(not(target_os = "linux"))]
     {
         if settings.filter_file {
-            if let Ok(paths) = read_file_paths_from_clipboard() {
-                if !paths.is_empty() {
-                    let signature = clipboard_change_signature(&content_hash_for_paths(&paths));
-                    if signature != *last_signature {
-                        *last_signature = signature;
-                        let item = item_from_files(paths);
-                        process_item(app, state, &settings, item)?;
-                    }
-                    // Finder 和 Explorer 会同时提供真实文件对象与文本回退；确认文件后停止读取，避免同一复制动作被重复分类。
-                    // Finder and Explorer expose real file objects plus text fallbacks; stopping after a confirmed file prevents one copy action from being classified twice.
-                    return Ok(());
-                }
+            let paths = read_file_paths_from_clipboard()?;
+            if !paths.is_empty() {
+                let signature = clipboard_change_signature(&content_hash_for_paths(&paths));
+                process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || Ok(item_from_files(paths))))?;
+                // Finder 和 Explorer 会同时提供真实文件对象与文本回退；确认文件后停止读取，避免同一复制动作被重复分类。
+                // Finder and Explorer expose real file objects plus text fallbacks; stopping after a confirmed file prevents one copy action from being classified twice.
+                return Ok(());
             }
         }
 
@@ -301,12 +349,8 @@ fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String) -> 
         if settings.filter_image {
             if let Some(image) = read_clipboard_image()? {
                 let bytes = image.bytes.to_vec();
-                let signature = clipboard_change_signature(&content_hash_for_bytes("image", &bytes));
-                if signature != *last_signature {
-                    *last_signature = signature;
-                    let item = item_from_image(image, state)?;
-                    process_item(app, state, &settings, item)?;
-                }
+                let signature = clipboard_change_signature(&content_hash_for_image(image.width, image.height, &bytes));
+                process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || item_from_image(image, state)))?;
                 return Ok(());
             }
         }
@@ -315,11 +359,7 @@ fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String) -> 
             match read_clipboard_text() {
                 Ok(Some(text)) => {
                     let signature = clipboard_change_signature(&content_hash_for_bytes("text", text.as_bytes()));
-                    if signature != *last_signature {
-                        *last_signature = signature;
-                        let item = item_from_text(text, &settings);
-                        process_item(app, state, &settings, item)?;
-                    }
+                    process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || Ok(item_from_text(text, &settings))))?;
                 }
                 Ok(None) => {}
                 Err(error) => return Err(format!("text clipboard read failed: {}", error)),
@@ -1008,6 +1048,7 @@ fn poll_linux_once(
     app: &AppHandle,
     state: &AppState,
     settings: &AppSettings,
+    epoch: u64,
     last_signature: &mut String,
 ) -> Result<(), String> {
     // 文件管理器和截图工具的非文本 MIME 往往晚于兼容文本就绪，因此变化轮次必须完成短暂重协商后才能最终分类。
@@ -1015,35 +1056,21 @@ fn poll_linux_once(
     let snapshot = read_linux_snapshot_after_change(app, settings, last_signature)?;
     log_linux_clipboard_diagnostics(state, &snapshot.diagnostics);
     let signature = linux_snapshot_signature(&snapshot);
-    if signature == *last_signature {
-        return Ok(());
-    }
-    *last_signature = signature;
-
-    let item = match snapshot.content {
-        LinuxClipboardContent::Files(paths) => Some(item_from_files(paths)),
-        LinuxClipboardContent::Image(image) => {
-            let data = ImageData {
-                width: image.width,
-                height: image.height,
-                bytes: Cow::Owned(image.bytes),
-            };
-            Some(item_from_image(data, state)?)
-        }
-        LinuxClipboardContent::Text(text) => Some(item_from_text(text, settings)),
-        LinuxClipboardContent::Empty => None,
-    };
-    if let Some(item) = item {
-        process_item(app, state, settings, item)?;
-    }
-    Ok(())
+    process_changed_signature(last_signature, signature, || match snapshot.content {
+        LinuxClipboardContent::Files(paths) => process_capture(app, state, settings, epoch, || Ok(item_from_files(paths))),
+        LinuxClipboardContent::Image(image) => process_capture(app, state, settings, epoch, || {
+            item_from_image(ImageData { width: image.width, height: image.height, bytes: Cow::Owned(image.bytes) }, state)
+        }),
+        LinuxClipboardContent::Text(text) => process_capture(app, state, settings, epoch, || Ok(item_from_text(text, settings))),
+        LinuxClipboardContent::Empty => Ok(()),
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_snapshot_signature(snapshot: &LinuxClipboardSnapshot) -> String {
     let content_hash = match &snapshot.content {
         LinuxClipboardContent::Files(paths) => content_hash_for_paths(paths),
-        LinuxClipboardContent::Image(image) => content_hash_for_bytes("image", &image.bytes),
+        LinuxClipboardContent::Image(image) => content_hash_for_image(image.width, image.height, &image.bytes),
         LinuxClipboardContent::Text(text) => content_hash_for_bytes("text", text.as_bytes()),
         LinuxClipboardContent::Empty => "empty".into(),
     };
@@ -1067,43 +1094,49 @@ fn log_linux_clipboard_diagnostics(state: &AppState, diagnostics: &[String]) {
     }
 }
 
+fn process_capture(app: &AppHandle, state: &AppState, settings: &AppSettings, epoch: u64, construct: impl FnOnce() -> Result<ClipItem, String>) -> Result<(), String> {
+    let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
+    // 捕获与设置提交使用同一个写锁，设置生效后的旧快照不能再落盘或创建卡片。
+    // Capture and settings commits share the write lock so stale snapshots cannot persist or schedule cards after a setting takes effect.
+    if state.capture_epoch.load(Ordering::Acquire) != epoch { return Ok(()); }
+    let item = construct()?;
+    let result = process_item(app, state, settings, item.clone());
+    resource_store::cleanup_after_commit(state, &[item]);
+    result
+}
+
 fn process_item(app: &AppHandle, state: &AppState, settings: &AppSettings, item: ClipItem) -> Result<(), String> {
-    app_log::info(&state.paths, "clipboard", format!("captured item kind={:?} id={} bytes={} hash={}", item.kind, item.id, item.bytes, short_hash(&item.content_hash)));
     if crate::privacy::should_filter_sensitive(settings, &item) {
-        // 敏感过滤按设置级别运行；轻量模式只做正则/启发式检查，避免拖慢剪贴板捕获。
-        // Sensitive filtering follows the configured level; light mode only uses regex-like heuristics so clipboard capture stays fast.
-        app_log::warn(&state.paths, "privacy", format!("sensitive item skipped kind={:?} hash={}", item.kind, short_hash(&item.content_hash)));
+        // 被过滤内容不写可枚举指纹，避免短密码或验证码可以通过日志哈希反查。
+        // Filtered content leaves no enumerable fingerprint that could reveal short passwords or verification codes from logs.
+        app_log::info(&state.paths, "privacy", "sensitive clipboard item skipped");
         return Ok(());
     }
-
     let duplicate_popups = duplicate_temp_popups(state, &item)?;
     let has_pinned_duplicate_popup = duplicate_popups.iter().any(|popup| popup.is_pinned);
     let mut effective_item = item.clone();
-
+    let mut source_id = None;
     if settings.history_service_enabled {
         let outcome = database::insert_or_refresh(&state.paths, &item)?;
-        app_log::info(
-            &state.paths,
-            "history",
-            format!("record {} id={} kind={:?}", if outcome.was_duplicate { "refreshed" } else { "stored" }, outcome.record.id, outcome.record.kind)
-        );
         effective_item = item_from_record(&outcome.record, item.is_pinned);
+        effective_item.id = item.id.clone();
+        source_id = Some(outcome.record.id.clone());
+        resource_store::refresh_cached_record_locked(state, &outcome.record, &outcome.merged_ids)?;
+        resource_store::cleanup_after_commit(state, &outcome.retired);
         let _ = app.emit("history-updated", &outcome.record.id);
+        let _ = app.emit("record-updated", resource_store::RecordUpdated { source_record_id: outcome.record.id, merged_ids: outcome.merged_ids, deleted_ids: Vec::new() });
     }
-
-    if !settings.pin_service_enabled {
-        return Ok(());
-    }
-
-    if has_pinned_duplicate_popup {
-        app_log::info(&state.paths, "popup", format!("duplicate pinned popup kept for hash={}", short_hash(&item.content_hash)));
-        return Ok(());
-    }
-
+    if !settings.pin_service_enabled || has_pinned_duplicate_popup { return Ok(()); }
     close_duplicate_temp_popups(app, state, &duplicate_popups)?;
     state.temp_items.lock().map_err(|error| error.to_string())?.insert(effective_item.id.clone(), effective_item.clone());
-    app_log::info(&state.paths, "popup", format!("creating popup for id={} kind={:?}", effective_item.id, effective_item.kind));
-    popup::create_popup(app, state, &effective_item, settings)?;
+    if let Some(source_id) = source_id { state.popup_sources.lock().map_err(|error| error.to_string())?.insert(effective_item.id.clone(), source_id); }
+    // 历史已保存后的窗口错误只报告展示失败，不回滚或再次消费同一个剪贴板事件。
+    // Window errors after a history commit report presentation failure without rolling back or consuming the clipboard event again.
+    if let Err(error) = popup::create_popup(app, state, &effective_item, settings) {
+        state.temp_items.lock().map_err(|error| error.to_string())?.remove(&effective_item.id);
+        state.popup_sources.lock().map_err(|error| error.to_string())?.remove(&effective_item.id);
+        app_log::warn(&state.paths, "popup", error);
+    }
     Ok(())
 }
 
@@ -1120,12 +1153,6 @@ fn item_from_record(record: &HistoryRecord, pinned: bool) -> ClipItem {
         content_hash: record.content_hash.clone(),
         is_pinned: pinned,
     }
-}
-
-fn short_hash(hash: &str) -> String {
-    // 日志只记录哈希前缀，是为了定位重复内容问题，同时避免把完整剪贴板指纹写入诊断文件。
-    // Logs keep only a hash prefix to diagnose duplicate handling without writing the full clipboard fingerprint to diagnostic files.
-    hash.chars().take(12).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1152,8 +1179,12 @@ fn close_duplicate_temp_popups(app: &AppHandle, state: &AppState, duplicates: &[
         app_log::info(&state.paths, "popup", format!("duplicate transient popup closed: {}", duplicate.id));
         // 只回收未置顶的同内容临时弹窗，是为了避免重复复制干扰用户已经 Pin 住的内容。
         // Only unpinned duplicate transient popups are recycled so repeated copies never disturb content the user has pinned.
-        let _ = popup::close_popup(app, &duplicate.id);
-        state.temp_items.lock().map_err(|error| error.to_string())?.remove(&duplicate.id);
+        let removed = state.temp_items.lock().map_err(|error| error.to_string())?.remove(&duplicate.id);
+        state.popup_sources.lock().map_err(|error| error.to_string())?.remove(&duplicate.id);
+        if let Some(removed) = removed { resource_store::cleanup_after_commit(state, &[removed]); }
+        let app_for_close = app.clone();
+        let id = duplicate.id.clone();
+        let _ = app.run_on_main_thread(move || { let _ = popup::close_popup(&app_for_close, &id); });
     }
     Ok(())
 }
@@ -1226,23 +1257,33 @@ fn item_from_text(text: String, settings: &AppSettings) -> ClipItem {
 }
 
 fn item_from_image(image: ImageData<'_>, state: &AppState) -> Result<ClipItem, String> {
+    let width = u32::try_from(image.width).map_err(|_| "Image width exceeds the supported limit".to_string())?;
+    let height = u32::try_from(image.height).map_err(|_| "Image height exceeds the supported limit".to_string())?;
+    if image.bytes.len() != checked_image_bytes(width, height)? { return Err("Invalid clipboard image byte length".into()); }
     let id = Uuid::new_v4().to_string();
     let path = state.paths.resources.join(format!("{}.clipanchorrgba", id));
     let thumb_path = state.paths.resources.join(format!("{}-thumb.png", id));
     let bytes = image.bytes.to_vec();
-    let content_hash = content_hash_for_bytes("image", &bytes);
+    let content_hash = content_hash_for_image(image.width, image.height, &bytes);
     let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(image.width as u32, image.height as u32, bytes.clone())
         .ok_or_else(|| "Cannot decode clipboard image buffer".to_string())?;
 
     // 只同步写入无压缩 RGBA 原始数据，是为了避免大图 PNG 压缩阻塞剪贴板监听线程和弹窗首帧渲染。
     // Only uncompressed RGBA data is written synchronously so large PNG compression cannot block the clipboard monitor or popup first paint.
-    write_raw_clipanchor_image(&path, image.width as u32, image.height as u32, &bytes)?;
+    if let Err(error) = write_raw_clipanchor_image(&path, image.width as u32, image.height as u32, &bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
 
     // 缩略图尺寸很小，可以安全用于弹窗预览；真实 Copy 仍使用上面的原始 RGBA 数据。
     // The thumbnail is small enough for popup preview while Copy still restores the original RGBA payload above.
     let dynamic = image::DynamicImage::ImageRgba8(buffer);
     let thumbnail = dynamic.thumbnail(360, 220);
-    thumbnail.save(&thumb_path).map_err(|error| error.to_string())?;
+    if let Err(error) = thumbnail.save(&thumb_path) {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&thumb_path);
+        return Err(error.to_string());
+    }
 
     Ok(ClipItem {
         id,
@@ -1536,6 +1577,12 @@ pub fn content_hash_for_bytes(prefix: &str, bytes: &[u8]) -> String {
     format!("{}:{:016x}", prefix, hash)
 }
 
+pub(crate) fn content_hash_for_image(width: usize, height: usize, bytes: &[u8]) -> String {
+    // 相同 RGBA 字节可以排列成不同尺寸；把尺寸纳入身份，才能避免去重后复制出形状错误的图片。
+    // Identical RGBA bytes may represent different dimensions; include dimensions in identity so deduplication cannot restore an incorrectly shaped image.
+    content_hash_for_bytes(&format!("image:{}x{}", width, height), bytes)
+}
+
 pub fn content_hash_for_paths(paths: &[String]) -> String {
     // 路径列表使用稳定哈希而不是数据库 id，是为了让同一批文件重复复制时能识别为同一内容。
     // File lists use a stable hash instead of the database id so repeated copies of the same files are recognized as the same content.
@@ -1619,36 +1666,65 @@ fn read_raw_clipanchor_image(path: &str) -> Result<Option<(u32, u32, Vec<u8>)>, 
     if !is_raw_clipanchor_image(path) {
         return Ok(None);
     }
-    let data = fs::read(path).map_err(|error| error.to_string())?;
+    let data = read_bounded_image_file(path)?;
     if data.len() < 16 || &data[..8] != RAW_IMAGE_MAGIC {
         return Err("Invalid ClipAnchor image payload".into());
     }
     let width = u32::from_le_bytes(data[8..12].try_into().map_err(|_| "Invalid image width".to_string())?);
     let height = u32::from_le_bytes(data[12..16].try_into().map_err(|_| "Invalid image height".to_string())?);
     let bytes = data[16..].to_vec();
-    if bytes.len() != width as usize * height as usize * 4 {
+    if bytes.len() != checked_image_bytes(width, height)? {
         return Err("Invalid ClipAnchor image byte length".into());
     }
     Ok(Some((width, height, bytes)))
 }
 
-fn read_image_rgba_for_clipboard(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn read_image_rgba_for_clipboard(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
     if let Some((width, height, bytes)) = read_raw_clipanchor_image(path)? {
         return Ok((width, height, bytes));
     }
-    let image = image::open(path).map_err(|error| error.to_string())?.to_rgba8();
+    let data = read_bounded_image_file(path)?;
+    let reader = image::ImageReader::new(Cursor::new(&data)).with_guessed_format().map_err(|error| error.to_string())?;
+    let (width, height) = reader.into_dimensions().map_err(|error| error.to_string())?;
+    checked_image_bytes(width, height)?;
+    let mut reader = image::ImageReader::new(Cursor::new(&data)).with_guessed_format().map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES as u64);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|error| error.to_string())?.to_rgba8();
     let (width, height) = image.dimensions();
     Ok((width, height, image.into_raw()))
 }
 
+pub const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_IMAGE_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) fn checked_image_bytes(width: u32, height: u32) -> Result<usize, String> {
+    // 乘法必须检查溢出并限制解码预算，避免恶意尺寸触发 panic 或超量分配。
+    // Multiplication checks overflow and the decode budget so hostile dimensions cannot panic or allocate excessive memory.
+    let bytes = (width as usize).checked_mul(height as usize).and_then(|value| value.checked_mul(4)).ok_or_else(|| "Image dimensions overflow".to_string())?;
+    if width == 0 || height == 0 || bytes > MAX_IMAGE_DECODED_BYTES { return Err("Image dimensions exceed the supported limit".into()); }
+    Ok(bytes)
+}
+
+fn read_bounded_image_file(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let limit = if is_raw_clipanchor_image(path) { MAX_IMAGE_DECODED_BYTES as u64 + 16 } else { MAX_IMAGE_FILE_BYTES };
+    let mut bytes = Vec::new();
+    fs::File::open(path).map_err(|error| error.to_string())?.take(limit + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit { return Err("Image file exceeds the supported limit".into()); }
+    Ok(bytes)
+}
+
+pub(crate) fn image_content_hash(path: &str) -> Result<String, String> {
+    let (width, height, bytes) = read_image_rgba_for_clipboard(path)?;
+    Ok(content_hash_for_image(width as usize, height as usize, &bytes))
+}
+
 pub fn thumbnail_bytes_for_path(path: &str, max_width: u32, max_height: u32) -> Result<Vec<u8>, String> {
-    let dynamic = if let Some((width, height, bytes)) = read_raw_clipanchor_image(path)? {
-        let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, bytes)
-            .ok_or_else(|| "Cannot rebuild raw ClipAnchor image".to_string())?;
-        image::DynamicImage::ImageRgba8(buffer)
-    } else {
-        image::open(path).map_err(|error| error.to_string())?
-    };
+    let (width, height, bytes) = read_image_rgba_for_clipboard(path)?;
+    let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, bytes).ok_or_else(|| "Cannot rebuild image".to_string())?;
+    let dynamic = image::DynamicImage::ImageRgba8(buffer);
     let thumbnail = dynamic.thumbnail(max_width, max_height);
     let mut cursor = Cursor::new(Vec::new());
     thumbnail.write_to(&mut cursor, image::ImageFormat::Png).map_err(|error| error.to_string())?;
@@ -1820,5 +1896,63 @@ mod linux_clipboard_tests {
         let normalized = normalize_clipboard_path(uri.as_str()).expect("file URI should normalize");
         assert_eq!(normalized, root.to_string_lossy().to_string());
         let _ = fs::remove_file(root);
+    }
+}
+
+#[cfg(test)]
+mod image_limit_tests {
+    use super::*;
+    #[test]
+    fn image_identity_distinguishes_equal_bytes_with_different_dimensions() {
+        let bytes = [0u8; 32];
+        assert_ne!(content_hash_for_image(2, 4, &bytes), content_hash_for_image(4, 2, &bytes));
+        assert_eq!(content_hash_for_image(2, 4, &bytes), content_hash_for_image(2, 4, &bytes));
+    }
+    #[test]
+    fn image_dimensions_reject_empty_overflow_and_excessive_payloads() {
+        assert!(checked_image_bytes(0, 1).is_err());
+        assert!(checked_image_bytes(u32::MAX, u32::MAX).is_err());
+        assert!(checked_image_bytes(50_000, 50_000).is_err());
+        assert_eq!(checked_image_bytes(2, 3).unwrap(), 24);
+    }
+}
+
+#[cfg(test)]
+mod capture_progress_tests {
+    use super::*;
+    #[test]
+    fn baseline_failure_keeps_resume_unconfirmed_until_read_succeeds() {
+        let mut signature = "seq:1:text:before-pause".to_string();
+        let mut epoch = Some(1);
+        assert!(refresh_capture_baseline(&mut signature, &mut epoch, 3, || Err("clipboard busy".into())).is_err());
+        assert_eq!(signature, "seq:1:text:before-pause");
+        assert_eq!(epoch, Some(1));
+        assert!(refresh_capture_baseline(&mut signature, &mut epoch, 3, || Ok("seq:2:text:paused-secret".into())).unwrap());
+        assert_eq!(epoch, Some(3));
+        process_changed_signature(&mut signature, "seq:2:text:paused-secret".into(), || panic!("paused content must not be captured")).unwrap();
+        assert!(!refresh_capture_baseline(&mut signature, &mut epoch, 3, || panic!("the current epoch already has a baseline")).unwrap());
+    }
+    #[test]
+    fn delayed_representations_of_resume_baseline_are_never_backfilled() {
+        for prefix in ["seq", "change", "linux-change"] {
+            let mut signature = format!("{}:8:empty", prefix);
+            for payload in ["text:secret", "image:secret", "file:secret"] {
+                process_changed_signature(&mut signature, format!("{}:8:{}", prefix, payload), || panic!("the baseline event is private")).unwrap();
+            }
+            let mut calls = 0;
+            process_changed_signature(&mut signature, format!("{}:9:text:next-copy", prefix), || { calls += 1; Ok(()) }).unwrap();
+            assert_eq!(calls, 1);
+        }
+    }
+    #[test]
+    fn temporary_processing_failure_retries_exactly_once_after_recovery() {
+        let mut signature = "seq:1:text:old".to_string();
+        let next = "seq:2:image:new".to_string();
+        assert!(process_changed_signature(&mut signature, next.clone(), || Err("database busy".into())).is_err());
+        assert_eq!(signature, "seq:1:text:old");
+        let mut commits = 0;
+        process_changed_signature(&mut signature, next.clone(), || { commits += 1; Ok(()) }).unwrap();
+        process_changed_signature(&mut signature, next, || { commits += 1; Ok(()) }).unwrap();
+        assert_eq!(commits, 1);
     }
 }

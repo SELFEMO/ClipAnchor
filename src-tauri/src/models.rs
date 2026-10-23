@@ -1,6 +1,6 @@
 use crate::{paths, settings};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::{atomic::{AtomicBool, AtomicI64}, Arc, Mutex}};
+use std::{collections::HashMap, sync::{atomic::{AtomicBool, AtomicI64, AtomicU64}, Arc, Mutex}};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +63,8 @@ pub struct ShortcutConflictPayload {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(skip_deserializing)]
+    pub settings_epoch: u64,
     pub pin_service_enabled: bool,
     pub history_service_enabled: bool,
     pub clipboard_paused: bool,
@@ -89,16 +91,23 @@ pub struct AppSettings {
     pub auto_update_enabled: bool,
     pub translation_api_provider: String,
     pub translation_api_url: String,
-    /// 内存中的当前服务商密钥副本；落盘只保留 `translation_api_keys`。
-    /// In-memory copy of the active provider key; disk storage keeps `translation_api_keys` only.
+    /// 凭据只驻留后端内存；旧字段可导入，但所有普通设置序列化都必须排除秘密。
+    /// Credentials stay in backend memory; legacy fields may be imported but ordinary settings serialization must exclude all secrets.
+    #[serde(skip_serializing)]
     pub translation_api_key: String,
+    #[serde(skip_serializing)]
     pub translation_api_keys: HashMap<String, String>,
+    #[serde(skip_deserializing)]
+    pub credential_providers: Vec<String>,
+    #[serde(skip_deserializing)]
+    pub credential_warning: String,
     pub shortcuts: ShortcutSettings,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            settings_epoch: 0,
             pin_service_enabled: true,
             history_service_enabled: true,
             clipboard_paused: false,
@@ -127,6 +136,8 @@ impl Default for AppSettings {
             translation_api_url: "https://uapis.cn/api/v1/translate/text".into(),
             translation_api_key: String::new(),
             translation_api_keys: HashMap::new(),
+            credential_providers: Vec::new(),
+            credential_warning: String::new(),
             shortcuts: ShortcutSettings::default(),
         }
     }
@@ -213,6 +224,8 @@ pub struct LanguagePackPayload {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub file_name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub file_hash: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub integrity: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_keys: Vec<String>,
@@ -239,6 +252,7 @@ impl Default for LanguagePackPayload {
             messages: HashMap::new(),
             message_status: HashMap::new(),
             file_name: String::new(),
+            file_hash: String::new(),
             integrity: String::new(),
             missing_keys: Vec::new(),
             outdated_keys: Vec::new(),
@@ -262,6 +276,7 @@ pub struct BootstrapPayload {
     pub paths: PathPayload,
     pub capabilities: PlatformCapabilities,
     pub app_version: String,
+    pub startup_issues: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,19 +295,38 @@ pub struct AppState {
     pub temp_items: Arc<Mutex<HashMap<String, ClipItem>>>,
     pub monitor_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub monitor_heartbeat: Arc<AtomicI64>,
+    pub storage_lock: Arc<Mutex<()>>,
+    pub capture_epoch: Arc<AtomicU64>,
+    pub popup_sources: Arc<Mutex<HashMap<String, String>>>,
+    pub startup_issues: Arc<Mutex<Vec<String>>>,
 }
 
 impl AppState {
     pub fn new() -> Result<Self, String> {
         let paths = paths::resolve()?;
         paths::ensure(&paths)?;
-        let loaded = settings::load(&paths).unwrap_or_default();
+        // 恢复错误配置时先暂停捕获，防止凭据或 JSON 故障悄悄放宽用户的隐私选择。
+        // Pause capture during settings recovery so credential or JSON failures cannot silently relax the user's privacy choices.
+        let (loaded, issues) = match settings::load(&paths) {
+            Ok(loaded) => (loaded, Vec::new()),
+            Err(error) => {
+                let mut safe = AppSettings::default();
+                safe.clipboard_paused = true;
+                safe.privacy_filter_mode = "light".into();
+                safe.privacy_mode = true;
+                (safe, vec![format!("Settings could not be loaded. Capture is paused; the original file is preserved. {}", error)])
+            }
+        };
         Ok(Self {
             paths,
             settings: Arc::new(Mutex::new(loaded)),
             temp_items: Arc::new(Mutex::new(HashMap::new())),
             monitor_stop: Arc::new(Mutex::new(None)),
             monitor_heartbeat: Arc::new(AtomicI64::new(0)),
+            storage_lock: Arc::new(Mutex::new(())),
+            capture_epoch: Arc::new(AtomicU64::new(0)),
+            popup_sources: Arc::new(Mutex::new(HashMap::new())),
+            startup_issues: Arc::new(Mutex::new(issues)),
         })
     }
 }

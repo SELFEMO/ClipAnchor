@@ -8,6 +8,7 @@ function detectPlatform() {
 }
 
 function normalizeKeyName(key) {
+  if (key === ' ') return 'Space';
   const raw = String(key || '').trim();
   const lower = raw.toLowerCase();
   if (!raw) return '';
@@ -33,13 +34,17 @@ export function normalizeShortcutForStorage(value) {
 }
 
 export function captureShortcutValue(event) {
+  // 修饰键只是录入过程，不能把未完成的组合提交给系统；重复按键也不应重复注册。
+  // Modifier presses are intermediate input, not complete system shortcuts; repeats must not register again.
+  if (event.repeat || event.isComposing) return '';
+  const key = normalizeKeyName(event.key);
+  if (!key || ['Ctrl', 'Shift', 'Alt', 'Meta', 'Dead', 'Unidentified'].includes(key)) return '';
   const parts = [];
   if (event.ctrlKey) parts.push('Ctrl');
   if (event.metaKey) parts.push('Meta');
   if (event.altKey) parts.push('Alt');
   if (event.shiftKey) parts.push('Shift');
-  const key = normalizeKeyName(event.key);
-  if (!['Ctrl', 'Shift', 'Alt', 'Meta'].includes(key)) parts.push(key);
+  parts.push(key === '+' ? 'Plus' : key);
   // 快捷键持久化使用跨平台规范名，是为了让同一份 settings.json 可以在 Windows、macOS 与 Linux 间迁移。
   // Shortcut persistence uses platform-neutral names so the same settings.json can move between Windows, macOS, and Linux.
   return parts.join('+');

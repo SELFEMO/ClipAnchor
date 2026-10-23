@@ -23,15 +23,30 @@ fn schedule_popup(app: &AppHandle, state: &AppState, item: &ClipItem, settings: 
 
     // Tauri/WebView 窗口必须回到主线程创建，否则剪贴板监听线程直接建窗在 Windows 上可能出现不弹窗或 WebView 卡死。
     // Tauri/WebView windows must be created on the main thread; building them from the clipboard monitor thread can make Windows popups fail or freeze.
-    app.run_on_main_thread(move || {
+    let scheduled = app.run_on_main_thread(move || {
         if let Err(error) = build_popup_window(&app_for_window, &state_for_window, &item_for_window, &settings_for_window, pinned) {
             app_log::error(&state_for_window.paths, "popup", format!("popup creation failed id={}: {}", item_for_window.id, error));
             let _ = app_for_window.emit("clipanchor-log", format!("Popup creation failed: {}", error));
+            if let Some(window) = app_for_window.get_webview_window(&popup_label(&item_for_window.id)) { let _ = window.close(); }
+            // 异步建窗失败也必须释放临时引用，不能让没有窗口的图片永远留在磁盘。
+            // Asynchronous window creation failures must release temporary references so windowless images cannot stay on disk forever.
+            std::thread::spawn(move || { let _ = crate::resource_store::release_popup(&state_for_window, &item_for_window.id); });
         }
-    }).map_err(|error| error.to_string())
+    }).map_err(|error| error.to_string());
+    if scheduled.is_err() {
+        // 连主线程队列都未接收时也不会触发 Destroyed，必须主动回收无窗口引用。
+        // A rejected main-thread schedule cannot emit Destroyed, so release its windowless reference explicitly.
+        let release_state = state.clone();
+        let release_id = item.id.clone();
+        std::thread::spawn(move || { let _ = crate::resource_store::release_popup(&release_state, &release_id); });
+    }
+    scheduled
 }
 
 fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settings: &AppSettings, pinned: bool) -> Result<(), String> {
+    // 排队期间卡片可能已被用户关闭或去重回收，已释放的卡片不能再次创建窗口。
+    // Cards may close or be deduplicated while queued; released cards must not recreate windows.
+    if !state.temp_items.lock().map_err(|error| error.to_string())?.contains_key(&item.id) { return Ok(()); }
     // macOS 后台弹窗先切换为辅助应用策略，是为了让提示卡跟随当前 Space 而不是被 Dock 主应用状态固定在首个桌面。
     // macOS background popups switch to the accessory app policy first so hint cards follow the current Space instead of the Dock-backed main app Space.
     crate::macos_native::prepare_background_popup(app);
@@ -86,6 +101,15 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
         .map_err(|error| error.to_string())?;
     // 关闭原生阴影后再裁剪窗口，是因为 Windows 的无边框阴影会额外画出 1px 白色直角边框。
     // Native shadow is disabled before clipping because Windows borderless shadows can draw an extra 1px white square border.
+    let release_state = state.clone();
+    let release_id = item.id.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let release_state = release_state.clone();
+            let release_id = release_id.clone();
+            std::thread::spawn(move || { let _ = crate::resource_store::release_popup(&release_state, &release_id); });
+        }
+    });
     let _ = window.set_shadow(false);
     crate::macos_native::configure_popup_for_current_space(&window);
     apply_native_popup_shape(&window);
@@ -216,12 +240,12 @@ pub fn save_position(app: &AppHandle, state: &AppState, x: f64, y: f64) -> Resul
     let settings_snapshot = state.settings.lock().map_err(|error| error.to_string())?.clone();
     let (popup_width, popup_height) = popup_size(&settings_snapshot);
     let (safe_x, safe_y) = safe_popup_position_for_app(app, x, y, popup_width, popup_height);
-    let mut settings_guard = state.settings.lock().map_err(|error| error.to_string())?;
-    // 保存前按当前主显示器裁剪坐标，是为了让设置页预览边界与真实弹窗生成边界保持一致。
-    // Coordinates are clamped against the current primary monitor so the settings preview boundary matches real popup spawning.
-    settings_guard.popup_x = safe_x;
-    settings_guard.popup_y = safe_y;
-    settings::save(&state.paths, &settings_guard)
+    let updated = settings::commit(state, |settings| {
+        settings.popup_x = safe_x;
+        settings.popup_y = safe_y;
+    })?;
+    crate::commands::emit_settings(app, &updated);
+    Ok(())
 }
 
 fn safe_popup_position_for_app(app: &AppHandle, x: f64, y: f64, popup_width: f64, popup_height: f64) -> (f64, f64) {
@@ -302,7 +326,7 @@ fn prune_transient_popups(app: &AppHandle, state: &AppState, incoming_pinned: bo
         // 未置顶弹窗过多时先回收最旧的临时窗口，是为了避免 Windows WebView 同时创建过多置顶小窗导致白屏或卡死。
         // Old transient popups are recycled when too many are open to avoid Windows WebView freezes from too many always-on-top windows.
         let _ = close_popup(app, &id);
-        state.temp_items.lock().map_err(|error| error.to_string())?.remove(&id);
+        crate::resource_store::release_popup(state, &id)?;
     }
     Ok(())
 }

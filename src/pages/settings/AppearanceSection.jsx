@@ -126,7 +126,7 @@ export function AppearanceSection({
                         aria-label={t('translationApiKeyField')}
                         value={activeTranslationProvider.supportsApiKey ? translationApiKeyDraft : ''}
                         disabled={languageGenerationState.busy || !activeTranslationProvider.supportsApiKey}
-                        placeholder={activeTranslationProvider.supportsApiKey ? t('translationApiKeyPlaceholder') : t('translationApiKeyUnavailable')}
+                        placeholder={activeTranslationProvider.supportsApiKey ? ((settings.credential_providers || []).includes(activeTranslationProvider.id) ? t('credentialConfigured') : t('translationApiKeyPlaceholder')) : t('translationApiKeyUnavailable')}
                         autoComplete="off"
                         spellCheck="false"
                         onChange={(event) => setTranslationApiKeyDraft(event.target.value)}
@@ -136,7 +136,7 @@ export function AppearanceSection({
                           event.preventDefault();
                           applyPastedTranslationApiKey(pasted);
                         }}
-                        onBlur={() => saveTranslationApiKey()}
+                        onBlur={() => saveTranslationApiKey().catch(() => {})}
                         onKeyDown={(event) => {
                           if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') {
                             event.preventDefault();
@@ -147,7 +147,7 @@ export function AppearanceSection({
                         }}
                       />
                       <button className="soft-button paste-api-key-button" type="button" disabled={languageGenerationState.busy || !activeTranslationProvider.supportsApiKey} onClick={pasteTranslationApiKey}>{t('translationApiKeyPaste')}</button>
-                      <button className="soft-button clear-api-key-button" type="button" disabled={languageGenerationState.busy || !activeTranslationProvider.supportsApiKey || !translationApiKeyDraft} onClick={clearTranslationApiKey}>{t('translationApiKeyClear')}</button>
+                      <button className="soft-button clear-api-key-button" type="button" disabled={languageGenerationState.busy || !activeTranslationProvider.supportsApiKey || (!translationApiKeyDraft && !(settings.credential_providers || []).includes(activeTranslationProvider.id))} onClick={clearTranslationApiKey}>{t('translationApiKeyClear')}</button>
                     </div>
                   </div>
                 </div>

@@ -6,11 +6,28 @@ on:
   pull_request:
 
 jobs:
+  frontend-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Install locked frontend dependencies
+        run: npm ci
+      - name: Test frontend and release helpers
+        run: node --test scripts/*.test.mjs tests/*.test.mjs
   rust-test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux native test dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
       - name: Run backend tests
-        working-directory: src-tauri
-        run: cargo test --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked

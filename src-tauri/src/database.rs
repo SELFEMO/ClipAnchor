@@ -1,19 +1,26 @@
 use crate::{clipboard_service, models::{ClipItem, ClipKind, ClipRecord, HistoryRecord}, paths::DataPaths};
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 #[derive(Clone, Debug)]
 pub struct CaptureSaveOutcome {
     pub record: ClipRecord,
     pub was_duplicate: bool,
+    pub retired: Vec<HistoryRecord>,
+    pub merged_ids: Vec<String>,
 }
 
 fn conn(paths: &DataPaths) -> Result<Connection, String> {
-    Connection::open(&paths.database).map_err(|error| error.to_string())
+    let db = Connection::open(&paths.database).map_err(|error| error.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|error| error.to_string())?;
+    Ok(db)
 }
 
 pub fn init(paths: &DataPaths) -> Result<(), String> {
-    let db = conn(paths)?;
+    let mut connection = conn(paths)?;
+    let db = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    // 先迁移列再建索引，并一次提交，避免旧库在缺列处中断而无法升级。
+    // Columns must migrate before indexes in one transaction so older databases cannot get stuck on missing columns.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS records (
             id TEXT PRIMARY KEY,
@@ -26,14 +33,12 @@ pub fn init(paths: &DataPaths) -> Result<(), String> {
             created_at TEXT NOT NULL,
             content_hash TEXT NOT NULL DEFAULT '',
             is_pinned INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS records_created_at ON records(created_at);
-        CREATE INDEX IF NOT EXISTS records_is_pinned ON records(is_pinned);
-        CREATE INDEX IF NOT EXISTS records_content_hash ON records(kind, content_hash);"
+        );"
     ).map_err(|error| error.to_string())?;
     ensure_columns(&db)?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS records_created_at ON records(created_at); CREATE INDEX IF NOT EXISTS records_is_pinned ON records(is_pinned);").map_err(|error| error.to_string())?;
     backfill_content_hash(&db)?;
-    Ok(())
+    db.commit().map_err(|error| error.to_string())
 }
 
 fn ensure_columns(db: &Connection) -> Result<(), String> {
@@ -81,8 +86,10 @@ fn string_to_kind(value: String) -> ClipKind {
 }
 
 fn backfill_content_hash(db: &Connection) -> Result<(), String> {
+    // 仅重算旧式图片指纹，避免每次启动都解码已经迁移过的大量图片。
+    // Recompute only legacy image fingerprints so startup does not repeatedly decode all migrated images.
     let mut stmt = db.prepare(
-        "SELECT id, kind, text_content, image_path, file_paths FROM records WHERE content_hash = ''"
+        "SELECT id, kind, text_content, image_path, file_paths FROM records WHERE content_hash = '' OR (kind = 'image' AND content_hash NOT GLOB 'image:[0-9]*x[0-9]*:*')"
     ).map_err(|error| error.to_string())?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -112,8 +119,7 @@ fn backfill_content_hash(db: &Connection) -> Result<(), String> {
 fn hash_existing_record(kind: &str, text_content: Option<String>, image_path: Option<String>, file_paths_raw: &str) -> Option<String> {
     match kind {
         "image" => image_path
-            .and_then(|path| image::open(path).ok())
-            .map(|image| clipboard_service::content_hash_for_bytes("image", &image.to_rgba8().into_raw())),
+            .and_then(|path| clipboard_service::image_content_hash(&path).ok()),
         "file" => serde_json::from_str::<Vec<String>>(file_paths_raw)
             .ok()
             .map(|paths| clipboard_service::content_hash_for_paths(&paths)),
@@ -121,98 +127,86 @@ fn hash_existing_record(kind: &str, text_content: Option<String>, image_path: Op
     }
 }
 
-pub fn insert(paths: &DataPaths, item: &ClipItem) -> Result<(), String> {
-    let _ = insert_or_refresh(paths, item)?;
-    Ok(())
-}
-
 pub fn insert_or_refresh(paths: &DataPaths, item: &ClipItem) -> Result<CaptureSaveOutcome, String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let outcome = save_in_transaction(&tx, item, false)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(outcome)
+}
+
+fn matching_records(db: &Connection, item: &ClipItem) -> Result<Vec<HistoryRecord>, String> {
+    if item.content_hash.is_empty() { return Ok(Vec::new()); }
+    let mut stmt = db.prepare("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE kind = ?1 AND content_hash = ?2 ORDER BY is_pinned DESC, created_at DESC").map_err(|error| error.to_string())?;
+    let rows = stmt.query_map(params![kind_to_string(&item.kind), item.content_hash], row_to_record).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+fn save_in_transaction(db: &Connection, item: &ClipItem, preserve_id: bool) -> Result<CaptureSaveOutcome, String> {
+    let duplicates = matching_records(db, item)?;
+    let mut saved = item.clone();
+    let mut retired = Vec::new();
+    let mut merged_ids = Vec::new();
+    // 编辑保留调用者正在追踪的身份；捕获则复用旧身份，收藏状态取并集以免合并丢失保护。
+    // Edits preserve the identity being tracked; captures reuse an existing identity and merge favorites so protection is never lost.
+    if !preserve_id {
+        if let Some(existing) = duplicates.first() { saved.id = existing.id.clone(); }
+    }
+    if let Some(existing) = get_on(db, &saved.id)? { retired.push(existing); }
+    for duplicate in &duplicates {
+        saved.is_pinned |= duplicate.is_pinned;
+        if saved.kind == ClipKind::Image && duplicate.image_path.as_ref().is_some_and(|path| std::path::Path::new(path).is_file()) {
+            saved.image_path = duplicate.image_path.clone();
+        }
+        if duplicate.id != saved.id {
+            db.execute("DELETE FROM records WHERE id = ?1", params![duplicate.id]).map_err(|error| error.to_string())?;
+            merged_ids.push(duplicate.id.clone());
+            retired.push(duplicate.clone());
+        }
+    }
+    let file_paths = serde_json::to_string(&saved.file_paths).map_err(|error| error.to_string())?;
+    db.execute("INSERT INTO records (id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, summary=excluded.summary, text_content=excluded.text_content, image_path=excluded.image_path, file_paths=excluded.file_paths, bytes=excluded.bytes, created_at=excluded.created_at, content_hash=excluded.content_hash, is_pinned=excluded.is_pinned",
+        params![saved.id, kind_to_string(&saved.kind), saved.summary, saved.text_content, saved.image_path, file_paths, saved.bytes, saved.created_at, saved.content_hash, saved.is_pinned as i32]).map_err(|error| error.to_string())?;
+    Ok(CaptureSaveOutcome { record: saved, was_duplicate: !duplicates.is_empty(), retired, merged_ids })
+}
+
+pub fn update_text_with_merge(paths: &DataPaths, id: &str, text: &str) -> Result<CaptureSaveOutcome, String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let mut item = get_on(&tx, id)?.ok_or_else(|| "Record not found".to_string())?;
+    if item.kind != ClipKind::Text { return Err("Only text records can be edited".into()); }
+    item.summary = text.chars().take(200).collect();
+    item.text_content = Some(text.to_string());
+    item.bytes = text.len() as i64;
+    item.created_at = Utc::now().to_rfc3339();
+    item.content_hash = clipboard_service::content_hash_for_bytes("text", text.as_bytes());
+    let outcome = save_in_transaction(&tx, &item, true)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(outcome)
+}
+
+pub fn import_batch(paths: &DataPaths, items: &[ClipItem]) -> Result<Vec<CaptureSaveOutcome>, String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let mut outcomes = Vec::new();
+    for item in items {
+        let mut incoming = item.clone();
+        // 导入的外部 ID 不是覆盖本机记录的授权；同内容合并，不同内容碰撞时分配新身份。
+        // An imported ID does not authorize overwriting local content; equal content merges and differing collisions receive a new identity.
+        if let Some(existing) = get_on(&tx, &incoming.id)? {
+            if existing.kind != incoming.kind || existing.content_hash != incoming.content_hash { incoming.id = uuid::Uuid::new_v4().to_string(); }
+        }
+        outcomes.push(save_in_transaction(&tx, &incoming, false)?);
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(outcomes)
+}
+
+pub fn image_paths(paths: &DataPaths) -> Result<Vec<String>, String> {
     let db = conn(paths)?;
-    let file_paths = serde_json::to_string(&item.file_paths).map_err(|error| error.to_string())?;
-
-    if let Some(existing) = duplicate_record_to_refresh(&db, item)? {
-        let existing_id = existing.id.clone();
-        let is_pinned = existing.is_pinned || item.is_pinned;
-        // 重复捕获时刷新旧记录而不是删除重建，是为了保留历史项身份与已收藏状态，同时让列表按最新复制时间前置。
-        // Duplicate captures refresh the existing record instead of deleting and recreating it, preserving identity/favorite state while moving it to the latest position.
-        db.execute(
-            "UPDATE records SET summary = ?1, text_content = ?2, image_path = ?3, file_paths = ?4, bytes = ?5, created_at = ?6, content_hash = ?7, is_pinned = ?8 WHERE id = ?9",
-            params![item.summary, item.text_content, item.image_path, file_paths, item.bytes, item.created_at, item.content_hash, is_pinned as i32, existing_id]
-        ).map_err(|error| error.to_string())?;
-        remove_extra_duplicate_records(&db, item, &existing_id)?;
-        let record = get(paths, &existing_id)?.ok_or_else(|| "Record not found after refresh".to_string())?;
-        return Ok(CaptureSaveOutcome { record, was_duplicate: true });
-    }
-
-    db.execute(
-        "INSERT OR REPLACE INTO records (id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![item.id, kind_to_string(&item.kind), item.summary, item.text_content, item.image_path, file_paths, item.bytes, item.created_at, item.content_hash, item.is_pinned as i32]
-    ).map_err(|error| error.to_string())?;
-    let record = get(paths, &item.id)?.ok_or_else(|| "Record not found after save".to_string())?;
-    Ok(CaptureSaveOutcome { record, was_duplicate: false })
-}
-
-pub fn upsert_text(paths: &DataPaths, item: &ClipItem) -> Result<HistoryRecord, String> {
-    Ok(insert_or_refresh(paths, item)?.record)
-}
-
-pub fn update_text(paths: &DataPaths, id: &str, text: &str) -> Result<HistoryRecord, String> {
-    let existing = get(paths, id)?.ok_or_else(|| "Record not found".to_string())?;
-    if existing.kind != ClipKind::Text {
-        return Err("Only text records can be edited".into());
-    }
-    let summary: String = text.chars().take(200).collect();
-    let item = ClipItem {
-        id: existing.id,
-        kind: ClipKind::Text,
-        summary,
-        text_content: Some(text.to_string()),
-        image_path: None,
-        file_paths: Vec::new(),
-        bytes: text.as_bytes().len() as i64,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        content_hash: clipboard_service::content_hash_for_bytes("text", text.as_bytes()),
-        is_pinned: existing.is_pinned,
-    };
-    // 编辑文本时复用刷新写入路径，是为了让“编辑后内容重复”也只保留一个可继续追踪的历史项。
-    // Text edits reuse the refresh write path so edited duplicates still keep one traceable history item.
-    upsert_text(paths, &item)
-}
-
-fn duplicate_record_to_refresh(db: &Connection, item: &ClipItem) -> Result<Option<HistoryRecord>, String> {
-    if item.content_hash.is_empty() {
-        return Ok(None);
-    }
-    let mut stmt = db.prepare(
-        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned
-         FROM records WHERE kind = ?1 AND content_hash = ?2 AND id <> ?3
-         ORDER BY is_pinned DESC, created_at DESC LIMIT 1"
-    ).map_err(|error| error.to_string())?;
-    let mut rows = stmt.query(params![kind_to_string(&item.kind), item.content_hash, item.id]).map_err(|error| error.to_string())?;
-    if let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        row_to_record(row).map(Some).map_err(|error| error.to_string())
-    } else {
-        Ok(None)
-    }
-}
-
-fn remove_extra_duplicate_records(db: &Connection, item: &ClipItem, keep_id: &str) -> Result<(), String> {
-    if item.content_hash.is_empty() {
-        return Ok(());
-    }
-    let mut stmt = db.prepare(
-        "SELECT id FROM records WHERE kind = ?1 AND content_hash = ?2 AND id <> ?3"
-    ).map_err(|error| error.to_string())?;
-    let duplicate_ids = stmt.query_map(params![kind_to_string(&item.kind), item.content_hash, keep_id], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-    for id in duplicate_ids {
-        // 只清掉异常遗留的额外重复行，是为了修复旧策略留下的数据，同时不再破坏被刷新的主记录身份。
-        // Only leftover duplicate rows are removed, repairing old data without destroying the refreshed primary record identity.
-        db.execute("DELETE FROM records WHERE id = ?1", params![id]).map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    let mut stmt = db.prepare("SELECT DISTINCT image_path FROM records WHERE image_path IS NOT NULL").map_err(|error| error.to_string())?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
 pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Vec<HistoryRecord>, String> {
@@ -241,7 +235,10 @@ pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Ve
 }
 
 pub fn get(paths: &DataPaths, id: &str) -> Result<Option<HistoryRecord>, String> {
-    let db = conn(paths)?;
+    get_on(&conn(paths)?, id)
+}
+
+fn get_on(db: &Connection, id: &str) -> Result<Option<HistoryRecord>, String> {
     let mut stmt = db.prepare(
         "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE id = ?1"
     ).map_err(|error| error.to_string())?;
@@ -273,75 +270,103 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRecord> {
 }
 
 pub fn set_pinned(paths: &DataPaths, id: &str, pinned: bool) -> Result<HistoryRecord, String> {
-    let db = conn(paths)?;
-    db.execute("UPDATE records SET is_pinned = ?1 WHERE id = ?2", params![pinned as i32, id]).map_err(|error| error.to_string())?;
-    get(paths, id)?.ok_or_else(|| "Record not found".to_string())
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    tx.execute("UPDATE records SET is_pinned = ?1 WHERE id = ?2", params![pinned as i32, id]).map_err(|error| error.to_string())?;
+    let result = get_on(&tx, id)?.ok_or_else(|| "Record not found".to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(result)
 }
 
-pub fn delete(paths: &DataPaths, ids: &[String]) -> Result<Vec<HistoryRecord>, String> {
-    let db = conn(paths)?;
-    let mut deleted = Vec::new();
-    for id in ids {
-        if let Some(record) = get(paths, id)? {
-            if record.is_pinned {
-                continue;
-            }
-            db.execute("DELETE FROM records WHERE id = ?1 AND is_pinned = 0", params![id]).map_err(|error| error.to_string())?;
-            deleted.push(record);
-        }
-    }
-    Ok(deleted)
-}
-
-pub fn delete_force(paths: &DataPaths, ids: &[String]) -> Result<Vec<HistoryRecord>, String> {
-    let db = conn(paths)?;
-    let mut deleted = Vec::new();
-    for id in ids {
-        if let Some(record) = get(paths, id)? {
-            db.execute("DELETE FROM records WHERE id = ?1", params![id]).map_err(|error| error.to_string())?;
-            deleted.push(record);
-        }
-    }
-    Ok(deleted)
-}
-
-pub fn clear(paths: &DataPaths, preserve_pinned: bool) -> Result<Vec<HistoryRecord>, String> {
-    let db = conn(paths)?;
-    let select_sql = if preserve_pinned {
-        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE is_pinned = 0 ORDER BY created_at DESC"
-    } else {
-        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records ORDER BY created_at DESC"
-    };
-    let mut stmt = db.prepare(select_sql).map_err(|error| error.to_string())?;
-    let deleted = stmt.query_map([], row_to_record).map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-    if preserve_pinned {
-        // 默认清空只移除非收藏项，避免一次误操作破坏用户长期保存的重要片段。
-        // The default clear removes only non-favorites so one mistake cannot destroy long-lived saved snippets.
-        db.execute("DELETE FROM records WHERE is_pinned = 0", []).map_err(|error| error.to_string())?;
-    } else {
-        db.execute("DELETE FROM records", []).map_err(|error| error.to_string())?;
-    }
-    Ok(deleted)
-}
-
+pub fn delete(paths: &DataPaths, ids: &[String]) -> Result<Vec<HistoryRecord>, String> { delete_selected(paths, Some(ids), None, true) }
+pub fn delete_force(paths: &DataPaths, ids: &[String]) -> Result<Vec<HistoryRecord>, String> { delete_selected(paths, Some(ids), None, false) }
+pub fn clear(paths: &DataPaths, preserve_pinned: bool) -> Result<Vec<HistoryRecord>, String> { delete_selected(paths, None, None, preserve_pinned) }
 pub fn delete_older_than(paths: &DataPaths, days: u32, preserve_pinned: bool) -> Result<Vec<HistoryRecord>, String> {
-    let db = conn(paths)?;
-    let cutoff = (Utc::now() - Duration::days(i64::from(days))).to_rfc3339();
-    let select_sql = if preserve_pinned {
-        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE created_at < ?1 AND is_pinned = 0 ORDER BY created_at DESC"
-    } else {
-        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE created_at < ?1 ORDER BY created_at DESC"
+    let duration = Duration::try_days(i64::from(days)).ok_or_else(|| "Invalid history age".to_string())?;
+    let cutoff = Utc::now().checked_sub_signed(duration).ok_or_else(|| "Invalid history age".to_string())?.to_rfc3339();
+    delete_selected(paths, None, Some(&cutoff), preserve_pinned)
+}
+
+fn delete_selected(paths: &DataPaths, ids: Option<&[String]>, cutoff: Option<&str>, preserve_pinned: bool) -> Result<Vec<HistoryRecord>, String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    // 选择和删除处于同一写事务，确保资源清理集合确实对应已删除记录而不是已被收藏的旧快照。
+    // Selection and deletion share a write transaction so resource cleanup receives deleted rows rather than stale snapshots of newly favorited records.
+    let records = {
+        let mut stmt = tx.prepare("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records").map_err(|error| error.to_string())?;
+        let rows = stmt.query_map([], row_to_record).map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
-    let mut stmt = db.prepare(select_sql).map_err(|error| error.to_string())?;
-    let deleted = stmt.query_map(params![cutoff], row_to_record).map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-    if preserve_pinned {
-        // 按天数清理默认保留收藏项，是为了让自动化维护空间时不误删用户明确保存的重要内容。
-        // Day-based cleanup keeps favorites by default so storage maintenance cannot remove content the user explicitly protected.
-        db.execute("DELETE FROM records WHERE created_at < ?1 AND is_pinned = 0", params![cutoff]).map_err(|error| error.to_string())?;
-    } else {
-        db.execute("DELETE FROM records WHERE created_at < ?1", params![cutoff]).map_err(|error| error.to_string())?;
+    let mut deleted = Vec::new();
+    for record in records {
+        if preserve_pinned && record.is_pinned { continue; }
+        if ids.is_some_and(|ids| !ids.contains(&record.id)) { continue; }
+        if cutoff.is_some_and(|cutoff| record.created_at.as_str() >= cutoff) { continue; }
+        if tx.execute("DELETE FROM records WHERE id = ?1", params![record.id]).map_err(|error| error.to_string())? == 1 { deleted.push(record); }
     }
+    tx.commit().map_err(|error| error.to_string())?;
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_store::TestStore;
+    fn text(id: &str, value: &str, pinned: bool) -> ClipItem {
+        ClipItem { id: id.into(), kind: ClipKind::Text, summary: value.into(), text_content: Some(value.into()), image_path: None, file_paths: Vec::new(), bytes: value.len() as i64, created_at: Utc::now().to_rfc3339(), content_hash: clipboard_service::content_hash_for_bytes("text", value.as_bytes()), is_pinned: pinned }
+    }
+    #[test]
+    fn legacy_columns_migrate_before_dependent_indexes() {
+        for (pin_exists, hash_exists) in [(false, false), (true, false), (false, true), (true, true)] {
+            let store = TestStore::new();
+            std::fs::remove_file(&store.state.paths.database).unwrap();
+            let db = conn(&store.state.paths).unwrap();
+            let suffix = format!("{}{}", if pin_exists { ", is_pinned INTEGER NOT NULL DEFAULT 0" } else { "" }, if hash_exists { ", content_hash TEXT NOT NULL DEFAULT ''" } else { "" });
+            db.execute_batch(&format!("CREATE TABLE records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, summary TEXT NOT NULL, text_content TEXT, image_path TEXT, file_paths TEXT NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL{suffix}); INSERT INTO records (id,kind,summary,text_content,file_paths,bytes,created_at) VALUES ('old','text','hello','hello','[]',5,'2026-10-24T00:00:00+00:00');")).unwrap();
+            drop(db);
+            init(&store.state.paths).unwrap(); init(&store.state.paths).unwrap();
+            let record = get(&store.state.paths, "old").unwrap().unwrap();
+            assert_eq!(record.text_content.as_deref(), Some("hello"));
+            assert!(!record.content_hash.is_empty());
+        }
+    }
+    #[test]
+    fn legacy_image_hash_gains_dimensions_without_changing_record_identity() {
+        let store = TestStore::new();
+        let path = store.state.paths.resources.join("legacy.png");
+        image::RgbaImage::from_pixel(2, 4, image::Rgba([0, 0, 0, 0])).save(&path).unwrap();
+        let mut record = text("legacy-image", "unused", true);
+        record.kind = ClipKind::Image; record.text_content = None; record.image_path = Some(path.to_string_lossy().to_string());
+        record.content_hash = clipboard_service::content_hash_for_bytes("image", &[0; 32]);
+        insert_or_refresh(&store.state.paths, &record).unwrap();
+        init(&store.state.paths).unwrap(); init(&store.state.paths).unwrap();
+        let migrated = get(&store.state.paths, "legacy-image").unwrap().unwrap();
+        assert!(migrated.is_pinned);
+        assert_eq!(migrated.content_hash, clipboard_service::content_hash_for_image(2, 4, &[0; 32]));
+    }
+    #[test]
+    fn editing_into_duplicate_preserves_edited_identity_and_favorite_union() {
+        let store = TestStore::new();
+        insert_or_refresh(&store.state.paths, &text("a", "alpha", false)).unwrap();
+        insert_or_refresh(&store.state.paths, &text("b", "beta", true)).unwrap();
+        let outcome = update_text_with_merge(&store.state.paths, "a", "beta").unwrap();
+        assert_eq!(outcome.record.id, "a"); assert!(outcome.record.is_pinned);
+        assert_eq!(outcome.merged_ids, vec!["b"]);
+        assert!(get(&store.state.paths, "b").unwrap().is_none());
+        assert_eq!(get(&store.state.paths, "a").unwrap().unwrap().text_content.as_deref(), Some("beta"));
+    }
+    #[test]
+    fn import_rolls_back_earlier_writes_when_later_row_fails() {
+        let store = TestStore::new();
+        conn(&store.state.paths).unwrap().execute_batch("CREATE TRIGGER reject_import BEFORE INSERT ON records WHEN NEW.text_content = 'reject' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        assert!(import_batch(&store.state.paths, &[text("a", "accepted", false), text("b", "reject", false)]).is_err());
+        assert!(list(&store.state.paths, "", "all", 0).unwrap().is_empty());
+    }
+    #[test]
+    fn protected_records_are_not_returned_for_resource_cleanup() {
+        let store = TestStore::new();
+        insert_or_refresh(&store.state.paths, &text("a", "protected", true)).unwrap();
+        assert!(delete(&store.state.paths, &["a".into()]).unwrap().is_empty());
+        assert!(get(&store.state.paths, "a").unwrap().is_some());
+    }
 }

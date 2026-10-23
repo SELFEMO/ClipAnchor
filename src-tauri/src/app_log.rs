@@ -1,4 +1,4 @@
-use crate::{paths::DataPaths, settings};
+use crate::paths::DataPaths;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use std::{fs::{self, OpenOptions}, io::Write, path::{Path, PathBuf}};
@@ -142,9 +142,12 @@ fn cleanup_archives(paths: &DataPaths, retention_days: u32) -> Result<(), String
 fn configured_retention_days(paths: &DataPaths) -> u32 {
     // 日志保留天数从用户设置读取，是为了让维护策略可控，同时避免日志在便携目录中长期堆积。
     // The log retention days come from user settings so maintenance is controllable and logs do not pile up in the portable data directory.
-    settings::load(paths)
-        .map(|value| value.log_retention_days.clamp(1, 90))
-        .unwrap_or(DEFAULT_LOG_RETENTION_DAYS)
+    // 日志轮转只读取保留策略，不触发凭据迁移或操作系统密钥访问。
+    // Log rotation reads only retention policy and never triggers credential migration or OS secret access.
+    fs::read(&paths.settings).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("log_retention_days").and_then(|days| days.as_u64()))
+        .map(|days| days.clamp(1, 90) as u32).unwrap_or(DEFAULT_LOG_RETENTION_DAYS)
 }
 
 fn list_log_files(paths: &DataPaths) -> Result<Vec<LogFileInfo>, String> {

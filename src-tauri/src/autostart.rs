@@ -2,13 +2,17 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-pub fn apply(enabled: bool, root: &Path) -> Result<(), String> {
+// 使用调用方已解析的数据目录，避免便携模式下再次解析路径导致自启动配置指向不同位置。
+// Use the caller's resolved data directory so resolving paths again cannot send portable-mode autostart configuration to a different location.
+pub fn apply_with_data(enabled: bool, root: &Path, data: &Path) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = data;
     #[cfg(target_os = "windows")]
     return apply_windows(enabled, root);
     #[cfg(target_os = "macos")]
     return apply_macos(enabled, root);
     #[cfg(all(unix, not(target_os = "macos")))]
-    return apply_linux(enabled, root);
+    return apply_linux(enabled, root, data);
     #[allow(unreachable_code)]
     Ok(())
 }
@@ -20,13 +24,17 @@ const WINDOWS_STARTUP_APPROVED_KEY_PATH: &str = "Software\\Microsoft\\Windows\\C
 #[cfg(target_os = "windows")]
 const CURRENT_RUN_VALUE: &str = "ClipAnchor";
 
-pub fn reconcile(enabled_from_settings: bool, root: &Path) -> Result<bool, String> {
+// 核验与设置变更共用同一数据目录，才能将系统实际状态同步回当前实例的设置。
+// Reconciliation and settings changes share the same data directory so OS state is synchronized back to the current instance's settings.
+pub fn reconcile_with_data(enabled_from_settings: bool, root: &Path, data: &Path) -> Result<bool, String> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = data;
     #[cfg(target_os = "windows")]
     return reconcile_windows(enabled_from_settings, root);
     #[cfg(target_os = "macos")]
     return reconcile_macos(enabled_from_settings, root);
     #[cfg(all(unix, not(target_os = "macos")))]
-    return reconcile_linux(enabled_from_settings, root);
+    return reconcile_linux(enabled_from_settings, root, data);
     #[allow(unreachable_code)]
     Ok(enabled_from_settings)
 }
@@ -728,24 +736,24 @@ struct LinuxAutostartState {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn reconcile_linux(enabled_from_settings: bool, root: &Path) -> Result<bool, String> {
+fn reconcile_linux(enabled_from_settings: bool, root: &Path, data: &Path) -> Result<bool, String> {
     let existing = linux_autostart_candidates()?
         .into_iter()
         .find(|path| path.is_file());
 
     let Some(desktop) = existing else {
         if enabled_from_settings {
-            apply_linux(true, root)?;
+            apply_linux(true, root, data)?;
             return Ok(true);
         }
         return Ok(false);
     };
 
-    let state = read_linux_autostart_state(&desktop, root)?;
+    let state = read_linux_autostart_state(&desktop, root, data)?;
     if state.enabled && !state.command_matches_current_executable {
         // 启动项存在但仍指向旧二进制或携带旧的 portable 参数时，仅修复命令而保持启用状态，避免升级后出现“开关已开但无法启动”。
         // If an existing entry points to an old binary or still carries the obsolete portable flag, only its command is repaired while preserving the enabled state so upgrades cannot leave an apparently enabled but broken item.
-        write_linux_autostart_file(&linux_autostart_path()?, root)?;
+        write_linux_autostart_file(&linux_autostart_path()?, root, data)?;
         if desktop != linux_autostart_path()? {
             let _ = std::fs::remove_file(desktop);
         }
@@ -813,19 +821,45 @@ fn desktop_exec_quote(path: &Path) -> String {
             .replace('\"', "\\\"")
             .replace('`', "\\`")
             .replace('$', "\\$")
+            .replace('%', "%%")
     )
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn stable_linux_launcher(executable: &Path) -> std::path::PathBuf {
+    for ancestor in executable.ancestors() {
+        if ancestor.file_name().and_then(|name| name.to_str()) != Some("Cellar") { continue; }
+        let relative = executable.strip_prefix(ancestor).unwrap_or(executable);
+        if relative.components().next().map(|part| part.as_os_str().to_str()) == Some(Some("clipanchor")) {
+            if let Some(prefix) = ancestor.parent() {
+                // opt 链接跨 Homebrew 升级保持稳定；不可再 canonicalize 到带版本的 Cellar 路径。
+                // The opt link survives Homebrew upgrades; do not canonicalize it back to a versioned Cellar path.
+                return prefix.join("opt/clipanchor/bin/clipanchor");
+            }
+        }
+    }
+    executable.to_path_buf()
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
-fn linux_autostart_content(root: &Path) -> String {
+fn linux_autostart_exec(root: &Path, data: &Path) -> String {
+    let executable = stable_linux_launcher(&linux_executable(root));
+    // 显式保存活动数据目录，登录环境无需继承手动启动 wrapper 的临时环境变量。
+    // Persist the active data directory explicitly so login does not depend on temporary environment exported by a manual-launch wrapper.
+    let assignment = format!("CLIPANCHOR_DATA_DIR={}", data.to_string_lossy());
+    format!("/usr/bin/env {} {} --clipanchor-startup", desktop_exec_quote(Path::new(&assignment)), desktop_exec_quote(&executable))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_autostart_content(root: &Path, data: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=ClipAnchor\nComment=Start ClipAnchor quietly in Lite mode\nExec={} --clipanchor-startup\nTerminal=false\nHidden=false\nNoDisplay=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n",
-        desktop_exec_quote(&linux_executable(root))
+        "[Desktop Entry]\nType=Application\nName=ClipAnchor\nComment=Start ClipAnchor quietly in Lite mode\nExec={}\nTerminal=false\nHidden=false\nNoDisplay=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n",
+        linux_autostart_exec(root, data)
     )
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn apply_linux(enabled: bool, root: &Path) -> Result<(), String> {
+fn apply_linux(enabled: bool, root: &Path, data: &Path) -> Result<(), String> {
     let candidates = linux_autostart_candidates()?;
     if !enabled {
         for desktop in candidates {
@@ -845,7 +879,7 @@ fn apply_linux(enabled: bool, root: &Path) -> Result<(), String> {
     }
 
     let desktop = linux_autostart_path()?;
-    write_linux_autostart_file(&desktop, root)?;
+    write_linux_autostart_file(&desktop, root, data)?;
     for legacy in candidates {
         if legacy != desktop {
             let _ = std::fs::remove_file(legacy);
@@ -855,7 +889,10 @@ fn apply_linux(enabled: bool, root: &Path) -> Result<(), String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn write_linux_autostart_file(desktop: &Path, root: &Path) -> Result<(), String> {
+fn write_linux_autostart_file(desktop: &Path, root: &Path, data: &Path) -> Result<(), String> {
+    if [root, data].iter().any(|path| path.to_string_lossy().contains(['\n', '\r'])) {
+        return Err("Autostart paths must not contain line breaks".into());
+    }
     let directory = desktop
         .parent()
         .ok_or_else(|| "Linux autostart directory is unavailable".to_string())?;
@@ -871,7 +908,7 @@ fn write_linux_autostart_file(desktop: &Path, root: &Path) -> Result<(), String>
         ".clipanchor.desktop.{}.tmp",
         std::process::id()
     ));
-    std::fs::write(&temporary, linux_autostart_content(root)).map_err(|error| {
+    std::fs::write(&temporary, linux_autostart_content(root, data)).map_err(|error| {
         format!(
             "cannot write Linux autostart entry {}: {}",
             temporary.display(),
@@ -900,6 +937,7 @@ fn write_linux_autostart_file(desktop: &Path, root: &Path) -> Result<(), String>
 fn read_linux_autostart_state(
     desktop: &Path,
     root: &Path,
+    data: &Path,
 ) -> Result<LinuxAutostartState, String> {
     let content = std::fs::read_to_string(desktop).map_err(|error| {
         format!(
@@ -912,13 +950,9 @@ fn read_linux_autostart_state(
     let gnome_enabled =
         desktop_boolean(&content, "X-GNOME-Autostart-enabled").unwrap_or(true);
     let exec = desktop_value(&content, "Exec").unwrap_or_default();
-    let configured_executable = desktop_exec_executable(exec);
-    let expected_executable = linux_executable(root);
-    let command_matches_current_executable = configured_executable
-        .map(|path| linux_paths_equal(&path, &expected_executable))
-        .unwrap_or(false)
-        && exec.split_whitespace().any(|part| part == "--clipanchor-startup")
-        && !exec.split_whitespace().any(|part| part == "--portable");
+    // 比较完整规范命令，既检测旧 Cellar 路径，也检测遗漏或错误的数据目录。
+    // Compare the full canonical command to detect both stale Cellar paths and missing or incorrect data directories.
+    let command_matches_current_executable = exec == linux_autostart_exec(root, data);
 
     Ok(LinuxAutostartState {
         enabled: !hidden && gnome_enabled,
@@ -1061,3 +1095,26 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn homebrew_launcher_uses_stable_opt_path() {
+        assert_eq!(
+            stable_linux_launcher(Path::new("/home/linuxbrew/.linuxbrew/Cellar/clipanchor/old/libexec/clipanchor")),
+            std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/opt/clipanchor/bin/clipanchor")
+        );
+        assert_eq!(stable_linux_launcher(Path::new("/usr/bin/clipanchor")), std::path::PathBuf::from("/usr/bin/clipanchor"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn login_command_persists_active_data_directory() {
+        let command = linux_autostart_exec(Path::new("/usr/bin"), Path::new("/home/user/My Data"));
+        assert!(command.contains("CLIPANCHOR_DATA_DIR=/home/user/My Data"));
+        assert!(command.starts_with("/usr/bin/env "));
+        assert!(command.ends_with("--clipanchor-startup"));
+    }
+}

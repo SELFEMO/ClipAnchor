@@ -42,6 +42,7 @@ function normalizeLanguagePack(raw, path = '') {
     source: source.source || '',
     generatedAt: source.generatedAt || source.generated_at || '',
     fileName: source.fileName || source.file_name || '',
+    fileHash: source.fileHash || source.file_hash || '',
     integrity,
     missingKeys: source.missingKeys || source.missing_keys || [],
     integrityError: source.integrityError || source.integrity_error || '',
