@@ -1,0 +1,19 @@
+cask "clipanchor" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "@URL@"
+  name "ClipAnchor"
+  desc "Portable clipboard pinning tool"
+  homepage "https://selfemo.github.io/ClipAnchor/"
+
+  depends_on arch: :arm64
+  depends_on :macos
+
+  app "ClipAnchor.app"
+
+  zap trash: [
+    "~/Library/Application Support/ClipAnchor",
+    "~/Library/LaunchAgents/com.clipanchor.desktop.plist",
+  ]
+end

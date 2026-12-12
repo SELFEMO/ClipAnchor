@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { readCargoPackageVersion } from './app-version.mjs';
 import { writeChecksumManifest } from './release-checksums.mjs';
 
 const root = process.cwd();
@@ -12,7 +13,7 @@ const arch = targetTriple ? archFromTriple(targetTriple) : (archMap[process.arch
 const bundleRoot = targetTriple
   ? path.join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle')
   : path.join(root, 'src-tauri', 'target', 'release', 'bundle');
-const wanted = new Set(['.exe', '.msi', '.dmg', '.deb', '.rpm']);
+const wanted = new Set(['.exe', '.msi', '.deb', '.rpm']);
 
 function readTargetTriple() {
   const targetIndex = process.argv.indexOf('--target');
@@ -65,7 +66,18 @@ function languageSuffix(file) {
 }
 
 fs.mkdirSync(releaseDir, { recursive: true });
-const artifacts = walk(bundleRoot).filter((file) => wanted.has(path.extname(file).toLowerCase()));
+let artifacts;
+if (platform === 'macOS') {
+  const dmgArch = arch === 'arm64' ? 'aarch64' : arch;
+  const app = path.join(bundleRoot, 'macos', 'ClipAnchor.app');
+  const dmg = path.join(bundleRoot, 'dmg', `ClipAnchor_${readCargoPackageVersion()}_${dmgArch}.dmg`);
+  if (!fs.statSync(app).isDirectory() || !fs.statSync(dmg).isFile()) {
+    throw new Error(`Expected both a macOS app bundle and a DMG under ${bundleRoot}`);
+  }
+  artifacts = [app, dmg];
+} else {
+  artifacts = walk(bundleRoot).filter((file) => wanted.has(path.extname(file).toLowerCase()));
+}
 if (!artifacts.length) {
   // 构建成功后却找不到安装包属于发布失败而不是可忽略警告，返回非零状态可避免 CI 误报成功。
   // Missing installers after a successful build is a release failure rather than an ignorable warning, so a nonzero status prevents false-positive CI success.
@@ -79,7 +91,12 @@ for (const artifact of artifacts) {
   // English: Cross builds write artifacts under target/<triple>/release/bundle, so naming must prefer the target triple rather than the host architecture.
   const suffix = ext.toLowerCase() === '.msi' ? languageSuffix(artifact) : '';
   const target = path.join(releaseDir, `ClipAnchor_${platform}_${arch}${suffix}${ext}`);
-  fs.copyFileSync(artifact, target);
+  if (ext === '.app') {
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.cpSync(artifact, target, { recursive: true, verbatimSymlinks: true });
+  } else {
+    fs.copyFileSync(artifact, target);
+  }
   console.log(`Copied ${path.relative(root, artifact)} -> ${path.relative(root, target)}`);
 }
 

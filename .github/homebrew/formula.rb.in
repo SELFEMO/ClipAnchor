@@ -1,0 +1,47 @@
+class Clipanchor < Formula
+  desc "Portable clipboard pinning tool"
+  homepage "https://selfemo.github.io/ClipAnchor/"
+  url "@URL@"
+  version "@VERSION@"
+  sha256 "@SHA256@"@REVISION@
+
+  depends_on arch: :x86_64
+  depends_on :linux
+
+  def install
+    system "ar", "x", cached_download
+    system "tar", "xf", "data.tar.gz"
+
+    libexec.install "usr/bin/clipanchor"
+    share.install "usr/share/icons"
+
+    (share/"applications/ClipAnchor.desktop").write <<~EOS
+      [Desktop Entry]
+      Categories=Utility;
+      Comment=Portable clipboard pinning tool
+      Exec=#{opt_bin}/clipanchor
+      StartupWMClass=clipanchor
+      Icon=clipanchor
+      Name=ClipAnchor
+      Terminal=false
+      Type=Application
+    EOS
+
+    (bin/"clipanchor").write <<~SH
+      #!/bin/bash
+      # 保留自启动记录的显式数据目录，避免登录时重新选择另一个数据库。
+      # Preserve the explicit data directory from autostart so login cannot select another database.
+      export CLIPANCHOR_DATA_DIR="${CLIPANCHOR_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data}"
+      exec "#{libexec}/clipanchor" "$@"
+    SH
+    chmod 0755, bin/"clipanchor"
+  end
+
+  def caveats
+    <<~EOS
+      ClipAnchor is linked against the distribution's GTK and WebKitGTK libraries.
+      Install webkit2gtk-4.1, gtk-3, and libayatana-appindicator3 (or the equivalent packages) before launching.
+      CLIPANCHOR_DATA_DIR defaults to ${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data.
+    EOS
+  end
+end

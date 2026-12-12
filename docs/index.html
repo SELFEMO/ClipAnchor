@@ -133,8 +133,8 @@
     }
     .nav-inner { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 14px 0; }
     .brand { display: flex; align-items: center; gap: 11px; font-weight: 950; letter-spacing: -.045em; }
-    .logo-mark { width: 38px; height: 38px; border-radius: 13px; overflow: hidden; box-shadow: 0 12px 28px rgba(49,159,255,.25); }
-    .logo-mark img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .logo-mark { width: 38px; height: 38px; }
+    .logo-mark img { width: 100%; height: 100%; display: block; }
     .brand small { display: block; color: var(--subtle); font-size: 12px; font-weight: 800; letter-spacing: 0; margin-top: -2px; }
     .actions { display: flex; align-items: center; gap: 9px; }
     .nav-link { color: var(--muted); font-size: 13px; font-weight: 800; }
@@ -193,7 +193,12 @@
     .download-head { max-width: 920px; min-width: 0; }
     .download-body { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 18px; align-items: stretch; }
     .artifact-list { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 0; min-width: 0; }
-    .brew-install { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+    .brew-install { min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+    .brew-platforms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; margin-top: 14px; }
+    .brew-platforms code { display: block; margin: 6px 0; }
+    .brew-install code { user-select: all; }
+    .brew-install details { margin: 14px 0 0; padding: 0; }
+    .brew-install a { text-decoration: underline; }
     .download-side { display: flex; flex-direction: column; gap: 12px; align-items: stretch; align-self: stretch; min-width: 0; }
     .download-side .btn { width: 100%; min-height: 48px; }
     .download-status { display: inline-flex; align-items: center; gap: 9px; margin-top: 18px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 999px; background: color-mix(in srgb, var(--card-strong), transparent 8%); color: var(--muted); font-size: 13px; font-weight: 850; }
@@ -272,7 +277,7 @@
       <div>
         <span class="kicker" data-i18n="kicker">Portable clipboard pinning</span>
         <h1 data-i18n="heroTitle">Anchor the clips you need right now.</h1>
-        <p class="lead" data-i18n="heroBody">ClipAnchor turns copied text, images, and files into calm desktop cards. Pin a snippet above your work, recall local history, protect favorites, and keep runtime data beside the app.</p>
+        <p class="lead" data-i18n="heroBody">ClipAnchor turns copied text, images, and files into calm desktop cards. Pin a snippet above your work, recall local history, protect favorites, and keep your data on this device.</p>
         <div class="hero-actions">
           <a class="btn primary" href="#download" data-i18n="heroPrimary">Get ClipAnchor</a>
           <a class="btn ghost" href="#workflow" data-i18n="heroSecondary">See the workflow</a>
@@ -312,7 +317,7 @@
         <article class="feature glass"><div class="feature-title"><span class="feature-icon">⌘</span><h3 data-i18n="f2Title">History to desktop</h3></div><p class="muted" data-i18n="f2Body">Search local history by text or type, then pin any record back to the desktop without copying it again.</p></article>
         <article class="feature glass"><div class="feature-title"><span class="feature-icon">★</span><h3 data-i18n="f3Title">Favorites stay protected</h3></div><p class="muted" data-i18n="f3Body">Favorite records remain visible in normal history, appear in their own view, and are kept during regular cleanup.</p></article>
         <article class="feature glass"><div class="feature-title"><span class="feature-icon">◒</span><h3 data-i18n="f4Title">Quiet Lite mode</h3></div><p class="muted" data-i18n="f4Body">Launch at startup without showing the main window. Tray, clipboard monitoring, and storage continue silently in the background.</p></article>
-        <article class="feature glass"><div class="feature-title"><span class="feature-icon">◈</span><h3 data-i18n="f5Title">Portable data</h3></div><p class="muted" data-i18n="f5Body">History, settings, resources, exports, and rotated logs stay in the app-local data folder for simple backup and migration.</p></article>
+        <article class="feature glass"><div class="feature-title"><span class="feature-icon">◈</span><h3 data-i18n="f5Title">Portable data</h3></div><p class="muted" data-i18n="f5Body">History, settings, resources, exports, and rotated logs share a local data folder for simple backup and migration.</p></article>
         <article class="feature glass"><div class="feature-title"><span class="feature-icon">⌁</span><h3 data-i18n="f6Title">System-matched UI</h3></div><p class="muted" data-i18n="f6Body">Dark, light, and system themes sync across the main window and popup windows, with scale and animation controls.</p></article>
       </div>
     </section>
@@ -374,13 +379,42 @@
           <span class="pill">Linux · DEB / RPM</span>
           <span class="pill" data-i18n="cliVersion">CLI: --version / -V</span>
         </div>
-        <p class="muted brew-install" data-i18n="homebrewInstall">Homebrew — Apple Silicon: brew tap SELFEMO/clipanchor https://github.com/SELFEMO/ClipAnchor.git &amp;&amp; brew install --cask clipanchor. Linux x86_64: brew install clipanchor.</p>
+        <div class="brew-install">
+          <strong data-i18n="homebrewInstall">Homebrew · Stable releases only. Use these commands once the shared tap publishes ClipAnchor.</strong>
+          <div class="brew-platforms">
+            <div>
+              <strong>macOS · Apple Silicon</strong>
+              <code>brew install --cask selfemo/tap/clipanchor</code>
+              <span class="muted" data-i18n="brewMac">The app lacks Developer ID signing and notarization. Gatekeeper may block the first launch.</span>
+              <a href="https://support.apple.com/102445" data-i18n="brewApple">Apple’s safety guide</a>
+            </div>
+            <div>
+              <strong>Linux · x86_64</strong>
+              <code>brew install selfemo/tap/clipanchor</code>
+              <span class="muted" data-i18n="brewLinux">Requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator from your distribution.</span>
+            </div>
+          </div>
+          <details>
+            <summary data-i18n="brewManage">Upgrade, uninstall or switch taps</summary>
+            <p data-i18n="brewTrust">The full install command trusts only the selected item. To register the tap separately, use brew tap selfemo/tap.</p>
+            <strong data-i18n="brewUpgrade">Upgrade</strong>
+            <div>macOS · <code>brew upgrade --cask selfemo/tap/clipanchor</code></div>
+            <div>Linux · <code>brew upgrade --formula selfemo/tap/clipanchor</code></div>
+            <p data-i18n="brewUpdateNote">Use Homebrew to keep the macOS installation record current. Linux Homebrew installations prompt for manual updates.</p>
+            <strong data-i18n="brewRemove">Uninstall</strong>
+            <div>macOS · <code>brew uninstall --cask selfemo/tap/clipanchor</code></div>
+            <div>Linux · <code>brew uninstall --formula selfemo/tap/clipanchor</code></div>
+            <p data-i18n="brewMove">Moving from selfemo/clipanchor? Wait for the first verified tap release. Quit ClipAnchor and back up your data. Uninstall the old copy with brew uninstall --cask clipanchor on macOS or brew uninstall --formula clipanchor on Linux. Avoid --zap. Run brew untap selfemo/clipanchor, then install from the shared tap above.</p>
+            <span data-i18n="brewPublish">The release workflow checks both packages against SHA256SUMS and GitHub digests. Maintainers set HOMEBREW_TAP_TOKEN in ClipAnchor’s Actions secrets.</span>
+            <a id="brewGuide" href="https://github.com/SELFEMO/ClipAnchor/blob/main/README.md#publishing-to-homebrew" data-i18n="brewGuide">Release instructions</a>
+          </details>
+        </div>
       </div>
     </section>
 
     <section id="faq" class="wrap section">
       <h2 data-i18n="faqTitle">FAQ</h2>
-      <details class="glass"><summary data-i18n="q1">Where is my data stored?</summary><p class="muted" data-i18n="a1">All runtime data is stored under the app-local data folder, including clipanchor.db, settings, resources, exports, and logs.</p></details>
+      <details class="glass"><summary data-i18n="q1">Where is my data stored?</summary><p class="muted" data-i18n="a1">macOS uses ~/Library/Application Support/ClipAnchor. On Linux, Homebrew uses CLIPANCHOR_DATA_DIR, defaulting to ${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data. Portable layouts keep data/ beside the executable.</p></details>
       <details class="glass"><summary data-i18n="q2">What happens at system startup?</summary><p class="muted" data-i18n="a2">ClipAnchor starts in Lite mode by default. The main window stays hidden while tray, monitoring, and storage services keep running.</p></details>
       <details class="glass"><summary data-i18n="q3">Can I export history?</summary><p class="muted" data-i18n="a3">Yes. JSON export keeps full data, and CSV export includes record metadata such as type, paths, timestamps, size, hash, and favorite state.</p></details>
       <details class="glass"><summary data-i18n="q4">How do language and color mode work?</summary><p class="muted" data-i18n="a4">The page follows your system language and color mode on first visit. Manual choices are remembered locally in your browser.</p></details>
@@ -392,7 +426,7 @@
       en: {
         navFeatures: 'Features', navWorkflow: 'Workflow', navPrivacy: 'Privacy', navDownload: 'Download', navFaq: 'FAQ', langButton: '中文',
         kicker: 'Portable clipboard pinning', heroTitle: 'Anchor the clips you need right now.',
-        heroBody: 'ClipAnchor turns copied text, images, and files into calm desktop cards. Pin a snippet above your work, recall local history, protect favorites, and keep runtime data beside the app.',
+        heroBody: 'ClipAnchor turns copied text, images, and files into calm desktop cards. Pin a snippet above your work, recall local history, protect favorites, and keep your data on this device.',
         heroPrimary: 'Get ClipAnchor', heroSecondary: 'See the workflow', pillLite: 'Silent startup Lite mode', pillLocal: 'Local SQLite history', pillCsv: 'JSON and CSV export',
         popupTextTitle: 'Pinned text', popupTextBody: 'Keep a useful snippet visible while the current app keeps focus.', popupImageTitle: 'Image or file captured',
         featuresTitle: 'Designed around the real clipboard loop.', featuresBody: 'Copying is fast, but finding, keeping, and reusing copied content is usually not. ClipAnchor adds a small desktop layer for the content that matters.',
@@ -400,7 +434,7 @@
         f2Title: 'History to desktop', f2Body: 'Search local history by text or type, then pin any record back to the desktop without copying it again.',
         f3Title: 'Favorites stay protected', f3Body: 'Favorite records remain visible in normal history, appear in their own view, and are kept during regular cleanup.',
         f4Title: 'Quiet Lite mode', f4Body: 'Launch at startup without showing the main window. Tray, clipboard monitoring, and storage continue silently in the background.',
-        f5Title: 'Portable data', f5Body: 'History, settings, resources, exports, and rotated logs stay in the app-local data folder for simple backup and migration.',
+        f5Title: 'Portable data', f5Body: 'History, settings, resources, exports, and rotated logs share a local data folder for simple backup and migration.',
         f6Title: 'System-matched UI', f6Body: 'Dark, light, and system themes sync across the main window and popup windows, with scale and animation controls.',
         workflowTitle: 'From copy to pinned workspace in four steps.', workflowBody: 'ClipAnchor stays out of the way until copied content needs to stay visible, be found again, or be protected from cleanup.',
         s1Title: 'Copy normally', s1Body: 'Text, images, files, folders, and mixed file selections are captured by the local clipboard service.',
@@ -412,13 +446,24 @@
         p2Title: 'Rotated runtime logs', p2Body: 'Logs record service, tray, popup, shortcut, data, and error events. Clipboard body text is not written to logs.',
         p3Title: 'One running instance', p3Body: 'Starting ClipAnchor again activates the existing main window instead of leaving another long-running process.',
         downloadTitle: 'Download the right package automatically.', downloadBody: 'The page detects your desktop platform and selects the most suitable package from the official GitHub Releases. You can still choose another installer from the release list below.',
-        homebrewInstall: 'Homebrew — Apple Silicon: brew tap SELFEMO/clipanchor https://github.com/SELFEMO/ClipAnchor.git && brew install --cask clipanchor. Linux x86_64: brew install clipanchor.',
+        homebrewInstall: 'Homebrew · Stable releases only. Use these commands once the shared tap publishes ClipAnchor.',
+        brewMac: 'The app lacks Developer ID signing and notarization. Gatekeeper may block the first launch.',
+        brewApple: 'Apple’s safety guide',
+        brewLinux: 'Requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator from your distribution.',
+        brewManage: 'Upgrade, uninstall or switch taps',
+        brewTrust: 'The full install command trusts only the selected item. To register the tap separately, use brew tap selfemo/tap.',
+        brewUpgrade: 'Upgrade',
+        brewUpdateNote: 'Use Homebrew to keep the macOS installation record current. Linux Homebrew installations prompt for manual updates.',
+        brewRemove: 'Uninstall',
+        brewMove: 'Moving from selfemo/clipanchor? Wait for the first verified tap release. Quit ClipAnchor and back up your data. Uninstall the old copy with brew uninstall --cask clipanchor on macOS or brew uninstall --formula clipanchor on Linux. Avoid --zap. Run brew untap selfemo/clipanchor, then install from the shared tap above.',
+        brewPublish: 'The release workflow checks both packages against SHA256SUMS and GitHub digests. Maintainers set HOMEBREW_TAP_TOKEN in ClipAnchor’s Actions secrets.',
+        brewGuide: 'Release instructions',
         downloadStatusLoading: 'Finding the latest package…', downloadStatusReady: 'Recommended package is ready', downloadStatusFallback: 'Open GitHub Releases to choose a package',
         recommendedLabel: 'Recommended download', recommendedPending: 'Preparing download options', recommendedMetaPending: 'Release information will appear here automatically.',
         downloadRecommended: 'Download package', downloadOpenReleases: 'Open releases', allDownloads: 'All downloads', sourceCode: 'Source code',
         noCompatiblePackage: 'No matching package was found for this device.', latestReleaseLabel: 'Latest release', platformLabel: 'Detected platform',
         downloadCta: 'Download', cliVersion: 'CLI: --version / -V', faqTitle: 'FAQ',
-        q1: 'Where is my data stored?', a1: 'All runtime data is stored under the app-local data folder, including clipanchor.db, settings, resources, exports, and logs.',
+        q1: 'Where is my data stored?', a1: 'macOS uses ~/Library/Application Support/ClipAnchor. On Linux, Homebrew uses CLIPANCHOR_DATA_DIR, defaulting to ${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data. Portable layouts keep data/ beside the executable.',
         q2: 'What happens at system startup?', a2: 'ClipAnchor starts in Lite mode by default. The main window stays hidden while tray, monitoring, and storage services keep running.',
         q3: 'Can I export history?', a3: 'Yes. JSON export keeps full data, and CSV export includes record metadata such as type, paths, timestamps, size, hash, and favorite state.',
         q4: 'How do language and color mode work?', a4: 'Language-specific links and domains take priority, then the page uses your saved choice or browser system language. Manual choices are remembered locally in your browser.',
@@ -427,7 +472,7 @@
       zh: {
         navFeatures: '功能', navWorkflow: '流程', navPrivacy: '隐私', navDownload: '下载', navFaq: '常见问题', langButton: 'EN',
         kicker: '便携式剪贴板置顶工具', heroTitle: '把正在用的剪贴内容锚定在桌面。',
-        heroBody: 'ClipAnchor（剪贴锚）会把复制的文本、图片和文件转成安静的桌面卡片。需要时置顶，稍后从本地历史复用，收藏重要内容，并把运行数据保存在软件同级目录。',
+        heroBody: 'ClipAnchor（剪贴锚）会把复制的文本、图片和文件转成安静的桌面卡片。需要时置顶，稍后从本地历史复用，收藏重要内容，并将数据保存在本机。',
         heroPrimary: '获取 ClipAnchor', heroSecondary: '查看使用流程', pillLite: '开机静默轻量模式', pillLocal: '本地 SQLite 历史', pillCsv: 'JSON 与 CSV 导出',
         popupTextTitle: '文本已置顶', popupTextBody: '让常用片段保持可见，同时不抢走当前应用焦点。', popupImageTitle: '图片或文件已捕获',
         featuresTitle: '围绕真实复制流程设计。', featuresBody: '复制本身很快，但找回、保留和再次使用复制内容并不总是顺手。ClipAnchor 为重要内容增加一层轻量桌面工作区。',
@@ -435,7 +480,7 @@
         f2Title: '从历史回到桌面', f2Body: '按文本或类型搜索本地历史，并把任意记录直接重新生成桌面置顶弹窗。',
         f3Title: '收藏内容受保护', f3Body: '收藏记录会保留在普通历史中，也会显示在收藏视图，常规清理默认不会删除。',
         f4Title: '安静的轻量模式', f4Body: '开机自启动时不显示主窗口，托盘、剪贴板监听和存储服务在后台静默运行。',
-        f5Title: '便携数据', f5Body: '历史、设置、资源、导出文件和轮转日志都保存在软件同级 data 文件夹，便于备份和迁移。',
+        f5Title: '便携数据', f5Body: '历史、设置、资源、导出文件和轮转日志都保存在同一个本地数据目录，便于备份和迁移。',
         f6Title: '跟随系统的界面', f6Body: '深色、浅色和跟随系统主题会同步到主界面和弹窗，同时支持缩放和动画模式设置。',
         workflowTitle: '从复制到桌面置顶，只需四步。', workflowBody: 'ClipAnchor 平时尽量不打扰。只有当内容需要保持可见、稍后找回或避免被清理时，它才提供额外操作。',
         s1Title: '正常复制', s1Body: '文本、图片、文件、文件夹和多文件选择会被本地剪贴板服务捕获。',
@@ -447,13 +492,24 @@
         p2Title: '轮转运行日志', p2Body: '日志记录服务、托盘、弹窗、快捷键、数据和错误事件，不写入剪贴板正文。',
         p3Title: '单实例运行', p3Body: '再次启动 ClipAnchor 会激活已有主窗口，不会留下第二个长期运行进程。',
         downloadTitle: '自动选择适合你的安装包。', downloadBody: '网页会识别当前桌面平台，并从官方 GitHub Releases 中选择最合适的安装包。你也可以在下方列表中手动选择其他安装包。',
-        homebrewInstall: 'Homebrew — Apple Silicon：brew tap SELFEMO/clipanchor https://github.com/SELFEMO/ClipAnchor.git && brew install --cask clipanchor。Linux x86_64：brew install clipanchor。',
+        homebrewInstall: 'Homebrew · 仅分发正式版。统一 Tap 首次发布 ClipAnchor 后，可使用以下命令安装。',
+        brewMac: '应用尚未使用 Developer ID 签名，也未公证。Gatekeeper 可能阻止首次打开。',
+        brewApple: 'Apple 安全指引',
+        brewLinux: '需要发行版提供的 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。',
+        brewManage: '升级、卸载或切换 Tap',
+        brewTrust: '完整安装命令仅信任所选安装项。也可使用 brew tap selfemo/tap 单独注册仓库。',
+        brewUpgrade: '升级',
+        brewUpdateNote: '建议通过 Homebrew 升级 macOS 应用，保持安装记录同步。Linux Homebrew 安装会提示手动更新。',
+        brewRemove: '卸载',
+        brewMove: '从 selfemo/clipanchor 切换时，请等待统一 Tap 首次发布通过验收。完全退出 ClipAnchor 并备份数据。macOS 使用 brew uninstall --cask clipanchor，Linux 使用 brew uninstall --formula clipanchor 卸载旧版。请勿使用 --zap。执行 brew untap selfemo/clipanchor 后，再用上方命令从统一 Tap 安装。',
+        brewPublish: '发布工作流会将两个安装包的 GitHub 摘要与 SHA256SUMS 核对。维护者需在 ClipAnchor 的 Actions Secrets 中设置 HOMEBREW_TAP_TOKEN。',
+        brewGuide: '发布说明',
         downloadStatusLoading: '正在查找最新安装包…', downloadStatusReady: '推荐安装包已准备好', downloadStatusFallback: '请打开 GitHub Releases 选择安装包',
         recommendedLabel: '推荐下载', recommendedPending: '正在准备下载选项', recommendedMetaPending: '发布信息会自动显示在这里。',
         downloadRecommended: '下载安装包', downloadOpenReleases: '打开发布页', allDownloads: '全部下载', sourceCode: '源代码',
         noCompatiblePackage: '未找到适合当前设备的安装包。', latestReleaseLabel: '最新版本', platformLabel: '识别平台',
         downloadCta: '下载', cliVersion: '命令行：--version / -V', faqTitle: '常见问题',
-        q1: '我的数据存在哪里？', a1: '所有运行数据都保存在软件同级 data 文件夹，包括 clipanchor.db、设置、资源、导出文件和日志。',
+        q1: '我的数据存在哪里？', a1: '所有运行数据都保存在同一个本地数据目录，包括 clipanchor.db、设置、资源、导出文件和日志。',
         q2: '开机自启动时会发生什么？', a2: 'ClipAnchor 默认进入轻量模式。主窗口保持隐藏，托盘、监听和存储服务继续在后台运行。',
         q3: '可以导出历史记录吗？', a3: '可以。JSON 导出保留完整数据，CSV 导出包含类型、路径、时间、大小、哈希和收藏状态等记录属性。',
         q4: '语言和深浅模式如何工作？', a4: '带语言标识的链接和网域优先生效，随后使用浏览器本地保存的选择或系统语言。手动切换后，偏好会保存在浏览器本地。',
@@ -542,6 +598,8 @@
         const key = node.getAttribute('data-i18n');
         if (dict[key]) node.textContent = dict[key];
       });
+      document.getElementById('brewGuide').href = 'https://github.com/SELFEMO/ClipAnchor/blob/main/' +
+        (normalizedLang === 'zh' ? 'README.zh-CN.md#发布到-homebrew' : 'README.md#publishing-to-homebrew');
       if (window.__CLIPANCHOR_DOCS_LANGUAGE__) {
         // 调试状态同步记录最终应用语言，是为了区分“检测正确但渲染未执行”和“检测本身选择了另一种语言”。
         // The debug state records the final applied language so we can distinguish correct detection with failed rendering from a different detection decision.

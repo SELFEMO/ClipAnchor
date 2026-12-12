@@ -3,6 +3,14 @@
     "targets": [
       "app",
       "dmg"
-    ]
+    ],
+    "macOS": {
+      "dmg": {
+        "background": "macos/dmg-background.png",
+        "windowSize": { "width": 640, "height": 400 },
+        "appPosition": { "x": 158, "y": 125 },
+        "applicationFolderPosition": { "x": 482, "y": 125 }
+      }
+    }
   }
 }

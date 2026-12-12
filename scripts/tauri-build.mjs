@@ -54,6 +54,7 @@ function main() {
   }
 
   const result = spawnSync(process.execPath, tauriArgs, {
+    env: isMacTarget ? { ...process.env, TAURI_BUNDLER_DMG_IGNORE_CI: 'true' } : process.env,
     stdio: 'inherit',
     windowsHide: true
   });

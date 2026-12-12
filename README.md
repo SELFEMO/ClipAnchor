@@ -17,7 +17,7 @@
 
 ClipAnchor is a cross-platform clipboard pinning tool built with Rust, Tauri, and React. It monitors copied text, images, and files in the background, turns them into compact desktop popups, and saves non-sensitive content into local history. Important items can be favorited, pinned again, copied back to the clipboard, searched, and managed from the history list.
 
-ClipAnchor is designed to stay **portable** and **quiet**. Runtime data is stored beside the application under `data/`, which makes backup and migration straightforward. When launched at system startup, ClipAnchor enters Lite mode by default: no main window is shown, while the tray icon, clipboard monitor, and database service keep running silently.
+ClipAnchor is designed to stay **portable** and **quiet**. Portable layouts keep a `data/` folder beside the executable. Homebrew installations use a separate [user data folder](#data-location). When launched at system startup, ClipAnchor enters Lite mode by default: no main window is shown, while the tray icon, clipboard monitor, and database service keep running silently.
 
 > This project is still undergoing continuous development. Before downloading, installing, or upgrading, we recommend that you read the release notes and back up your important data.
 
@@ -55,7 +55,7 @@ This table is a compact release checklist. Re-test long-running background behav
 | Data tools | Import/export JSON or metadata-complete CSV history, clean records by age, show the database location, and manage rotated runtime logs. |
 | Appearance | Dark, light, and system themes, UI scale, popup scale, transient scrollbars, and animation controls. |
 | Localization | Built-in English and Simplified Chinese, plus local extension language packs with incremental updates. |
-| Portable data | History, settings, resources, exports, language packs, updates, and logs stay inside `data/`. |
+| Local data | History, settings, resources, exports, language packs, updates, and logs share one data directory. |
 
 ## Download and installation
 
@@ -63,34 +63,33 @@ Published installers and portable archives are available on the [Releases](https
 
 1. Open the latest release.
 2. Download an asset that matches the operating system and CPU architecture.
-3. Install the package or extract the portable archive.
+3. Install the package or extract the portable archive. On macOS, open the DMG and follow the bilingual arrow from **ClipAnchor** on the left to **Applications** on the right. Drag the app there, wait for the copy to finish, eject the disk image, then open ClipAnchor from Applications.
 4. Start ClipAnchor and configure privacy filtering, appearance, language, cleanup behavior, and shortcuts where supported.
 
-Apple Silicon and 64-bit Linux can install the published packages with Homebrew:
+### Homebrew
 
-Apple Silicon:
+Once the [shared tap](https://github.com/SELFEMO/homebrew-tap) publishes its first ClipAnchor release, use the command for your platform and task. The tap tracks stable releases only.
 
-```bash
-brew tap SELFEMO/clipanchor https://github.com/SELFEMO/ClipAnchor.git
-brew trust selfemo/clipanchor
-brew install --cask clipanchor
-```
+| Task | macOS · Apple Silicon | Linux · x86_64 |
+|---|---|---|
+| Install | `brew install --cask selfemo/tap/clipanchor` | `brew install selfemo/tap/clipanchor` |
+| Upgrade | `brew upgrade --cask selfemo/tap/clipanchor` | `brew upgrade --formula selfemo/tap/clipanchor` |
+| Uninstall | `brew uninstall --cask selfemo/tap/clipanchor` | `brew uninstall --formula selfemo/tap/clipanchor` |
 
-Linux x86_64:
+You can register the tap first with `brew tap selfemo/tap`. Installing by full name trusts just that item. To grant [explicit trust](https://docs.brew.sh/Tap-Trust), use `brew trust --cask selfemo/tap/clipanchor` on macOS or `brew trust --formula selfemo/tap/clipanchor` on Linux.
 
-```bash
-brew tap SELFEMO/clipanchor https://github.com/SELFEMO/ClipAnchor.git
-brew trust selfemo/clipanchor
-brew install clipanchor
-```
+- **macOS** — The app lacks Developer ID signing and notarization. The new cask preserves quarantine, so Gatekeeper may block the first launch. Verify the source and follow [Apple’s guidance](https://support.apple.com/en-us/102445).
+- **Linux** — Install `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `libayatana-appindicator3-1` or their distribution equivalents before launching.
 
-The Linux package needs the distribution libraries `libwebkit2gtk-4.1-0`, `libgtk-3-0`, and `libayatana-appindicator3-1`, or their equivalents. Intel Mac and Linux arm64 packages are not published.
+#### Moving from selfemo/clipanchor
 
-The published macOS package is not notarized. The cask removes the download quarantine attribute after installation. If macOS still reports that ClipAnchor.app is damaged, run:
+Wait until the new tap’s first ClipAnchor release has been verified. Quit ClipAnchor completely and back up the active data folder. On macOS this is `~/Library/Application Support/ClipAnchor`. On Linux keep the same `CLIPANCHOR_DATA_DIR` or its default `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`.
 
-```bash
-xattr -dr com.apple.quarantine /Applications/ClipAnchor.app
-```
+1. Run `brew uninstall --cask selfemo/clipanchor/clipanchor` on macOS or `brew uninstall --formula selfemo/clipanchor/clipanchor` on Linux. **Do not use `--zap`**. It removes macOS data and login helper files.
+2. Run `brew untap selfemo/clipanchor`, then use the install command above.
+3. Open ClipAnchor and check history, settings, language packs, resources and launch at login.
+
+### Windows
 
 Windows can install the NSIS package with one command. The package name stays `ClipAnchor_Windows_x64.exe`. The command selects the `pre-release-v` or `release-v` tag with the highest version number and installs silently into the directory you choose. If the release lookup fails, it downloads that same file name from the latest release.
 
@@ -186,7 +185,9 @@ npm run desktop:build:macos-arm64
 
 Tauri writes installers to `src-tauri/target/release/bundle/` or `src-tauri/target/<target-triple>/release/bundle/` for target-specific builds. Project scripts then collect distributable artifacts into the root `release/` folder.
 
-Linux targets include DEB and RPM. Windows targets include NSIS and MSI. macOS targets include APP and DMG. Create macOS DMG files on macOS, then sign and notarize them with the maintainer's own Apple Developer credentials before public distribution.
+Linux targets include DEB and RPM. Windows targets include NSIS and MSI. On macOS, run `npm run desktop:build` in a logged-in desktop session. Allow Finder automation if prompted so Tauri can position the draggable app and Applications shortcut over the bilingual background. The build does not include Developer ID signing or notarization.
+
+The standalone app and DMG in `release/` carry the target architecture (`arm64` or `x64`). The app inside the DMG keeps the name `ClipAnchor.app`. Use the DMG for distribution. `SHA256SUMS` covers the DMG and other installer files, excluding the unpacked app directory.
 
 ## Linux desktop notes
 
@@ -323,7 +324,12 @@ The incremental-update policy is:
 
 ## Data location
 
-ClipAnchor stores runtime data beside the application:
+Back up the entire active data directory with ClipAnchor closed. Portable layouts use `data/` beside the executable. Homebrew keeps these files outside the installed package.
+
+- macOS uses `~/Library/Application Support/ClipAnchor`.
+- Linux Homebrew uses `CLIPANCHOR_DATA_DIR`, which defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`.
+
+The following tree shows the contents of that directory.
 
 ```text
 data/
@@ -340,7 +346,7 @@ data/
 
 Logs rotate automatically when the active file grows too large. Settings → Log management provides log-size information, configurable retention, access to the log directory, refresh, and cleanup controls.
 
-Move the whole installation folder to migrate history and settings together. Back up important data before deleting or replacing `data/`.
+For a portable installation, move the application and its `data/` directory together. Keep a backup before replacing either.
 
 ## Privacy and data safety
 
@@ -363,8 +369,10 @@ The manual **Check update** button opens an in-app status card immediately and c
 Asset selection is automatic:
 
 - Windows in-app updates use the NSIS installer `ClipAnchor_Windows_x64.exe` (`/S`; portable layouts also pass `/D=` to the current directory). Silent MSI is not used: a leftover WiX product plus a cache SourceList makes unattended `msiexec` fail with 1603. MSI may still be built for manual install. The `release-v0.7.5` GitHub Release must not attach `.msi`, so 0.7.3/0.7.4 clients (which still prefer MSI) will download the EXE instead. After a successful NSIS update, do not uninstall a leftover ClipAnchor entry in Windows Apps if the app still lives in a portable folder; that old WiX product can delete those files.
-- macOS uses DMG and filters architecture-specific filenames so Apple Silicon selects ARM64 or universal packages rather than Intel-only packages.
-- Linux selects DEB or RPM according to the distribution family.
+- macOS selects a compatible DMG. For a Homebrew installation, use `brew upgrade --cask selfemo/tap/clipanchor`. The in-app DMG installer can replace the app without updating Homebrew’s version record.
+- Linux system installations select DEB or RPM by distribution. Homebrew and unpacked copies prompt for a manual update to avoid installing a second system package. For the shared tap, use `brew upgrade --formula selfemo/tap/clipanchor`.
+
+The app compares numeric versions across both release channels and ignores `-rebuild`. The shared tap only distributes stable releases and treats a rebuild as an upgrade.
 
 A complete package under `data/updates/` is reused only when its release-asset fingerprint, expected size, and SHA-256 hash match. Downloads use HTTPS GitHub hosts only and are written to a temporary sibling file before rename. **Install now** refuses paths outside `data/updates/` or status metadata that does not match the downloaded file, then uses a detached platform handoff and restarts ClipAnchor after a successful replacement when supported.
 
@@ -389,12 +397,28 @@ Release scripts try to organize installers with names such as:
 ```text
 ClipAnchor_Windows_x64.msi
 ClipAnchor_Windows_x64.exe
+ClipAnchor_macOS_arm64.app
 ClipAnchor_macOS_arm64.dmg
 ClipAnchor_Linux_x64.deb
 ClipAnchor_Linux_x64.rpm
 ```
 
 Actual output depends on the host operating system, CPU architecture, and installed Tauri bundling toolchain.
+
+### Publishing to Homebrew
+
+**One-time setup.** In [ClipAnchor’s Actions secrets](https://github.com/SELFEMO/ClipAnchor/settings/secrets/actions), create the repository secret `HOMEBREW_TAP_TOKEN`. Use a fine-grained PAT scoped to `SELFEMO/homebrew-tap` alone, with **Contents → Read and write**. The token owner must be able to push to the tap’s default branch. Repository secrets from other projects are separate.
+
+1. Build from the commit containing the [Homebrew workflow](.github/workflows/homebrew.yml) and the matching Cargo version. Collect only this release’s installers from all platforms in `release/`. Each build generates a local manifest. From the repository root, regenerate one manifest for the complete set.
+
+```bash
+node --input-type=module -e "import { writeChecksumManifest } from './scripts/release-checksums.mjs'; writeChecksumManifest('release')"
+```
+
+2. Attach the installers and `SHA256SUMS` to the same draft GitHub Release. Homebrew requires both `ClipAnchor_macOS_arm64.dmg` and `ClipAnchor_Linux_x64.deb`. Publish with a tag such as `release-v1.0.1` for Cargo version `1.0.1`, leaving **Set as a pre-release** unchecked.
+3. On publication, the workflow skips GitHub prereleases and `pre-release-v…` tags. It checks each required installer’s GitHub SHA-256 digest against its unique manifest entry before updating `Casks/clipanchor.rb` and `Formula/clipanchor.rb` in one commit. A missing asset or conflicting digest stops both updates. Check the Actions run and the tap diff before announcing availability.
+
+Older versions are skipped. Rerunning an unchanged release creates no commit. If a push conflicts with another project’s update, rerun the job against the latest tap. Never replace packages under the same tag. Use `release-v1.0.1-rebuild` for a rebuild of `1.0.1` (cask `1.0.1,1`, formula `revision 1`), then bump the product version for the next release. Maintain the [templates](.github/homebrew/) here. The old root recipes remain frozen until the shared tap passes its first installation and migration checks.
 
 ## Reporting issues
 

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2560" viewBox="0 0 640 400">
+  <title>ClipAnchor · 安装 / Installation</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#e5f4ff"/>
+      <stop offset=".42" stop-color="#fbfdff"/>
+      <stop offset="1" stop-color="#ebf5ff"/>
+    </linearGradient>
+    <linearGradient id="current">
+      <stop stop-color="#4fb9fc"/>
+      <stop offset="1" stop-color="#1463de"/>
+    </linearGradient>
+    <linearGradient id="tide">
+      <stop stop-color="#b6ddff"/>
+      <stop offset=".55" stop-color="#ccecff"/>
+      <stop offset="1" stop-color="#9fd2ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="400" fill="url(#sky)"/>
+  <g fill="url(#tide)">
+    <path opacity=".45" d="M0 275C182 285 236 371 435 312S594 280 640 266V400H0Z"/>
+    <path opacity=".65" d="M0 309C165 241 333 383 640 294V400H0Z"/>
+    <path opacity=".85" d="M0 326Q76 292 226 325T485 327T640 307V400H0Z"/>
+  </g>
+  <g text-anchor="middle" fill="#11335c" font-family="Helvetica Neue, Arial, sans-serif">
+    <text x="320" y="43" font-size="26" font-weight="700" letter-spacing="-.8">ClipAnchor</text>
+    <text x="320" y="247" font-family="Hiragino Sans GB, PingFang SC, sans-serif" font-size="18" font-weight="600">将 ClipAnchor 拖入“应用程序”文件夹</text>
+    <text x="320" y="273" fill="#3d6087" font-size="16" font-weight="500">Drag ClipAnchor to Applications</text>
+  </g>
+  <g transform="translate(320 125)">
+    <circle cx="-65" r="3" fill="#ff786b"/>
+    <circle cx="-50" r="4" fill="#67c2ff"/>
+    <path d="M-32 0H60M37-24L61 0 37 24" stroke="url(#current)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>
