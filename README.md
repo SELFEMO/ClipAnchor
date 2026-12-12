@@ -181,7 +181,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run desktop:build:macos:all
 ```
 
-The script builds and collects ARM64 first. Only after that succeeds does it build x64, without cleaning between targets. Each architecture gets its own APP and DMG in `release/`. The final `SHA256SUMS` includes both DMGs. Use `npm run desktop:build` for the host architecture alone.
+The script builds and collects ARM64 first. Only after that succeeds does it build x64, without cleaning between targets. Each architecture gets its own APP and DMG in `release/`. Use `npm run desktop:build` for the host architecture alone.
 
 #### Build output and package formats
 
@@ -189,7 +189,7 @@ Tauri writes installers to `src-tauri/target/release/bundle/` or `src-tauri/targ
 
 Linux targets include DEB and RPM. Windows targets include NSIS and MSI. On macOS, run `npm run desktop:build` in a logged-in desktop session. Allow Finder automation if prompted so Tauri can position the draggable app and Applications shortcut over the bilingual background. The build does not include Developer ID signing or notarization.
 
-The standalone app and DMG in `release/` carry the target architecture (`arm64` or `x64`). The app inside the DMG keeps the name `ClipAnchor.app`. Use the DMG for distribution. `SHA256SUMS` covers the DMG and other installer files, excluding the unpacked app directory.
+The standalone app and DMG in `release/` carry the target architecture (`arm64` or `x64`). The app inside the DMG keeps the name `ClipAnchor.app`. Use the DMG for distribution. Builds do not generate or refresh `SHA256SUMS`.
 
 ## Linux desktop notes
 
@@ -413,16 +413,16 @@ Actual output depends on the host operating system, CPU architecture, and instal
 
 **One-time setup.** In [ClipAnchor’s Actions secrets](https://github.com/SELFEMO/ClipAnchor/settings/secrets/actions), create the repository secret `HOMEBREW_TAP_TOKEN`. Use a fine-grained PAT scoped to `SELFEMO/homebrew-tap` alone, with **Contents → Read and write**. The token owner must be able to push to the tap’s default branch. Repository secrets from other projects are separate.
 
-1. Build from the commit containing the [Homebrew workflow](.github/workflows/homebrew.yml) and the matching Cargo version. Collect only this release’s installers from all platforms in `release/`. Each build generates a local manifest. From the repository root, regenerate one manifest for the complete set.
+1. Build from the commit containing the [Homebrew workflow](.github/workflows/homebrew.yml) and the matching Cargo version. Collect only this release’s installers from all platforms in `release/`. Skip the following command for Homebrew alone. For in-app automatic installation or the Windows installer script, generate the manifest manually from the repository root after collecting the installers.
 
 ```bash
 node --input-type=module -e "import { writeChecksumManifest } from './scripts/release-checksums.mjs'; writeChecksumManifest('release')"
 ```
 
-2. Publish a stable tag matching Cargo (e.g. `release-v1.0.2`), leaving **Set as a pre-release** off. Include `SHA256SUMS` for in-app automatic installation and the Windows installer script. Homebrew can use GitHub digests alone when the manifest is absent.
-3. Homebrew handles `ClipAnchor_macOS_arm64.dmg` and `ClipAnchor_Linux_x64.deb` independently. Each uploaded package needs a valid GitHub SHA-256 digest. If `SHA256SUMS` exists, each eligible package must have exactly one matching entry. Missing platforms stay untouched. An invalid digest or conflicting manifest stops the entire write. Only changed ClipAnchor recipes are committed together. Check the Actions run and tap diff.
+2. Publish a stable tag matching Cargo (e.g. `release-v1.0.2`), leaving **Set as a pre-release** off. Include `SHA256SUMS` for in-app automatic installation and the Windows installer script.
+3. Homebrew handles `ClipAnchor_macOS_arm64.dmg` and `ClipAnchor_Linux_x64.deb` independently. Each uploaded package needs a valid GitHub SHA-256 digest. Homebrew ignores `SHA256SUMS`. Missing platforms stay untouched. An invalid digest stops the entire write. Only changed ClipAnchor recipes are committed together. Check the Actions run and tap diff.
 
-To sync an existing release or add a platform later, open [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original tag (e.g. `release-v1.0.2`). This uses the current workflow and the tagged Cargo version. Refresh any existing manifest before syncing.
+To sync an existing release or add a platform later, open [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original tag (e.g. `release-v1.0.2`). This uses the current workflow and the tagged Cargo version.
 
 Older versions are skipped per platform. Rerunning an unchanged release creates no commit. If a push conflicts with another project’s update, rerun the job against the latest tap. Never replace packages under the same tag. Use `release-v1.0.1-rebuild` for a rebuild of `1.0.1` (cask `1.0.1,1`, formula `revision 1`), then bump the product version for the next release. Maintain the [templates](.github/homebrew/) here. The old root recipes remain frozen until the shared tap passes its first installation and migration checks.
 

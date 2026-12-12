@@ -49,21 +49,12 @@ export function selectRelease(release, cargoVersion, current) {
     packages.push({ path, template, name, sha });
   }
   if (!packages.length) return null;
-  const manifest = release.assets.find(asset => asset.name === 'SHA256SUMS');
-  if (manifest && manifest.state !== 'uploaded') throw new Error('SHA256SUMS upload incomplete.');
-  return { tag, version, rebuild, packages, manifestId: manifest?.id };
+  return { tag, version, rebuild, packages };
 }
 
-export function renderRecipes({ tag, version, rebuild, packages }, manifest) {
-  const entries = manifest?.trim().split(/\r?\n/).map(line => line.trim().split(/\s+/));
+export function renderRecipes({ tag, version, rebuild, packages }) {
   const recipes = {};
   for (const { path, template, name, sha } of packages) {
-    if (entries) {
-      const matches = entries.filter(([, file]) => file === name || file === '*' + name);
-      if (matches.length !== 1 || matches[0].length !== 2 || matches[0][0].toLowerCase() !== sha) {
-        throw new Error('Missing, duplicate or mismatched SHA256SUMS entry for ' + name);
-      }
-    }
     recipes[path] = readFileSync('.github/homebrew/' + template + '.rb.in', 'utf8')
       .replace('@URL@', downloadBase + tag + '/' + name)
       .replace('@SHA256@', sha)
@@ -87,10 +78,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const selected = selectRelease(release, readCargoPackageVersion(RELEASE_ID ? '.' : 'release-source'), current);
   if (selected) {
-    const manifest = selected.manifestId === undefined ? undefined : execFileSync('gh', [
-      'api', api + 'assets/' + selected.manifestId, '-H', 'Accept: application/octet-stream'
-    ], { encoding: 'utf8' });
-    const recipes = renderRecipes(selected, manifest);
+    const recipes = renderRecipes(selected);
     for (const [path, contents] of Object.entries(recipes)) {
       const file = join('tap', path);
       mkdirSync(dirname(file), { recursive: true });

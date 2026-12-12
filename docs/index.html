@@ -539,7 +539,7 @@
               <code>brew uninstall --formula selfemo/tap/clipanchor</code>
               <p data-zh="建议通过 Homebrew 升级以同步安装记录。旧用户请等统一 Tap 首次验收后再切换。完全退出、备份数据，普通卸载旧版，勿用 --zap。执行 brew untap selfemo/clipanchor 后再从统一 Tap 安装。">Use Homebrew to keep its version records current. Moving from selfemo/clipanchor? Wait for the new tap to be verified. Quit the app and back up your data. Remove the old copy without --zap, run brew untap selfemo/clipanchor and install from the shared tap.</p>
               <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Download"><span data-zh="安装与迁移说明">Installation and migration guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
-              <p data-zh="维护者需在 ClipAnchor 的 Actions Secrets 设置 HOMEBREW_TAP_TOKEN。各平台可独立发布，必须有 GitHub SHA-256 摘要，提供 SHA256SUMS 时还会核对清单。">Maintainers configure HOMEBREW_TAP_TOKEN in ClipAnchor Actions secrets. Platforms publish independently using GitHub SHA-256 digests, cross-checked against SHA256SUMS when present.</p>
+              <p data-zh="维护者需在 ClipAnchor 的 Actions Secrets 设置 HOMEBREW_TAP_TOKEN。各平台可独立发布，Homebrew 配方只使用 GitHub 提供的安装包 SHA-256 摘要。">Maintainers configure HOMEBREW_TAP_TOKEN in ClipAnchor Actions secrets. Platforms publish independently. Homebrew recipes use only GitHub’s SHA-256 digest for each installer.</p>
               <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Publishing"><span data-zh="发布流程">Publishing guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
             </details>
           </div>

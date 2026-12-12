@@ -181,7 +181,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run desktop:build:macos:all
 ```
 
-脚本先构建并收集 ARM64 产物，成功后再构建 x64，中途不清理。`release/` 会分别保留两个架构的 APP 和 DMG，最终的 `SHA256SUMS` 包含两份 DMG。只构建本机架构时使用 `npm run desktop:build`。
+脚本先构建并收集 ARM64 产物，成功后再构建 x64，中途不清理。`release/` 会分别保留两个架构的 APP 和 DMG。只构建本机架构时使用 `npm run desktop:build`。
 
 #### 构建输出与安装包格式
 
@@ -189,7 +189,7 @@ Tauri 会把安装包输出到 `src-tauri/target/release/bundle/`；指定 targe
 
 Linux 构建目标包含 DEB 和 RPM，Windows 包含 NSIS 和 MSI。macOS 请在已登录的图形桌面会话中执行 `npm run desktop:build`。如系统提示，请允许自动化控制 Finder，以便 Tauri 在双语背景上放置可拖动的应用和“应用程序”快捷入口。当前构建流程未包含 Developer ID 签名和公证。
 
-`release/` 中的独立应用和 DMG 名称均带目标架构（`arm64` 或 `x64`）。DMG 内的应用保留名称 `ClipAnchor.app`。对外分发请使用 DMG。`SHA256SUMS` 包含 DMG 等安装包文件，不包含解包后的应用目录。
+`release/` 中的独立应用和 DMG 名称均带目标架构（`arm64` 或 `x64`）。DMG 内的应用保留名称 `ClipAnchor.app`。对外分发请使用 DMG。构建不会生成或更新 `SHA256SUMS`。
 
 ## Linux 桌面说明
 
@@ -413,16 +413,16 @@ ClipAnchor_Linux_x64.rpm
 
 **首次配置。** 在 [ClipAnchor 的 Actions Secrets](https://github.com/SELFEMO/ClipAnchor/settings/secrets/actions) 中创建仓库密钥 `HOMEBREW_TAP_TOKEN`。使用仅授权 `SELFEMO/homebrew-tap` 的细粒度 PAT，授予 **Contents → Read and write** 权限。令牌所属账号须能直接推送到 Tap 默认分支。其他项目的仓库密钥不会共享给 ClipAnchor。
 
-1. 使用包含 [Homebrew 工作流](.github/workflows/homebrew.yml) 且 Cargo 版本正确的提交构建。将各平台安装包汇总到 `release/`，该目录只保留本次发布的安装包。各平台构建时会生成局部清单，汇总后在仓库根目录重新生成一份完整清单。
+1. 使用包含 [Homebrew 工作流](.github/workflows/homebrew.yml) 且 Cargo 版本正确的提交构建。将各平台安装包汇总到 `release/`，该目录只保留本次发布的安装包。仅发布 Homebrew 时可跳过下方命令。若需支持应用内自动安装或 Windows 安装脚本，汇总后在仓库根目录手动生成清单。
 
 ```bash
 node --input-type=module -e "import { writeChecksumManifest } from './scripts/release-checksums.mjs'; writeChecksumManifest('release')"
 ```
 
-2. 使用与 Cargo 匹配的正式标签（如 `release-v1.0.2`），勿勾选预发布。应用内自动安装和 Windows 安装脚本需要发布 `SHA256SUMS`。清单缺失时，Homebrew 可单独使用 GitHub 摘要。
-3. Homebrew 分别处理 `ClipAnchor_macOS_arm64.dmg` 和 `ClipAnchor_Linux_x64.deb`。每个待更新包必须具有有效的 GitHub SHA-256 摘要。若存在 `SHA256SUMS`，每个待更新包必须有唯一且匹配的条目。缺包的平台保持原样，摘要无效或清单冲突时整次停止写入。 仅将有变更的 ClipAnchor 配方合为一次提交。发布后检查 Actions 结果和 Tap 差异。
+2. 使用与 Cargo 匹配的正式标签（如 `release-v1.0.2`），勿勾选预发布。应用内自动安装和 Windows 安装脚本需要发布 `SHA256SUMS`。
+3. Homebrew 分别处理 `ClipAnchor_macOS_arm64.dmg` 和 `ClipAnchor_Linux_x64.deb`。每个待更新包必须具有有效的 GitHub SHA-256 摘要。Homebrew 不读取 `SHA256SUMS`。缺包的平台保持原样，摘要无效时整次停止写入。 仅将有变更的 ClipAnchor 配方合为一次提交。发布后检查 Actions 结果和 Tap 差异。
 
-同步既有版本或后补平台时，在 [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) 中选择 **Run workflow**，分支选 `main`，填写原标签（如 `release-v1.0.2`）。工作流使用当前脚本和原标签的 Cargo 版本。若已有清单，请先更新它。
+同步既有版本或后补平台时，在 [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) 中选择 **Run workflow**，分支选 `main`，填写原标签（如 `release-v1.0.2`）。工作流使用当前脚本和原标签的 Cargo 版本。
 
 旧版本按平台独立跳过，内容不变时重跑不会产生提交。若其他项目同时更新导致推送冲突，请基于最新 Tap 重新执行该任务。禁止在同一标签下替换安装包。重建 `1.0.1` 时使用 `release-v1.0.1-rebuild`（Cask 版本 `1.0.1,1`，Formula 使用 `revision 1`），下次发布再提升产品版本。配方逻辑统一在本仓库的[模板](.github/homebrew/)中维护。根目录旧配方冻结至统一 Tap 首次安装和迁移验收通过。
 
