@@ -68,7 +68,9 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ### Homebrew
 
-[统一 Tap](https://github.com/SELFEMO/homebrew-tap) 首次发布 ClipAnchor 后，按平台和操作选择下表中的命令。该 Tap 仅跟踪正式版。
+<a href="https://github.com/SELFEMO/homebrew-tap"><img src="docs/assets/selfemo-brew-tap.svg" width="56" height="56" alt="SELFEMO Homebrew Tap"></a>
+
+[SELFEMO Homebrew Tap](https://github.com/SELFEMO/homebrew-tap) 提供 ClipAnchor 正式版。安装前可查看对应的 [macOS Cask](https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb) 或 [Linux Formula](https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb)。
 
 | 操作 | macOS · Apple Silicon | Linux · x86_64 |
 |---|---|---|
@@ -83,7 +85,7 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 #### 从 selfemo/clipanchor 切换
 
-请等统一 Tap 的 ClipAnchor 首次发布通过验收后再切换。完全退出 ClipAnchor，备份实际使用的数据目录。macOS 目录为 `~/Library/Application Support/ClipAnchor`。Linux 请保持原有 `CLIPANCHOR_DATA_DIR` 或其默认路径 `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`。
+完全退出 ClipAnchor，备份实际使用的数据目录。macOS 目录为 `~/Library/Application Support/ClipAnchor`。Linux 请保持原有 `CLIPANCHOR_DATA_DIR` 或其默认路径 `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`。
 
 1. macOS 执行 `brew uninstall --cask selfemo/clipanchor/clipanchor`，Linux 执行 `brew uninstall --formula selfemo/clipanchor/clipanchor`。**不要使用 `--zap`**，它会移除 macOS 用户数据和登录辅助程序文件。
 2. 执行 `brew untap selfemo/clipanchor`，再使用上表中的安装命令。

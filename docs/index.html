@@ -223,6 +223,8 @@
     .release-links { margin-top: 21px; gap: 20px; flex-wrap: wrap; }
     #packages a { display: flex; gap: 14px; padding: 12px 15px; border-radius: 12px; align-items: center; margin-top: 10px; justify-content: space-between; font-weight: 600; font-size: 15px; border: 1px solid var(--line); }
     #packages a:first-child { border-color: transparent; }
+    .brew h3 { display: flex; align-items: center; gap: 10px; }
+    .brew h3 img { display: block; }
     .brew strong,.brew details code { margin-top: 16px; display: block; }
     .terminal { display: flex; align-items: center; gap: 8px; border-radius: 10px; padding: 7px 7px 7px 15px; color: #eef6ff; background: #10213d; margin-top: 5px; }
     code { font: 14px/1.6 ui-monospace, Menlo, monospace; user-select: all; }
@@ -521,8 +523,9 @@
             <p data-zh="Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。" id="linuxNote" hidden>Linux requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator.</p>
           </div>
           <div class="brew">
-            <h3 data-zh="通过 Homebrew 安装">Install with Homebrew</h3>
-            <p data-zh="统一 Tap 首次发布 ClipAnchor 后即可使用以下命令。仅跟踪正式版。">Use these commands once the shared tap publishes ClipAnchor. It tracks stable releases only.</p>
+            <h3><a href="https://github.com/SELFEMO/homebrew-tap"><img src="assets/selfemo-brew-tap.svg" width="40" height="40" alt="SELFEMO Homebrew Tap"></a><span data-zh="通过 Homebrew 安装">Install with Homebrew</span></h3>
+            <p><a class="link" href="https://github.com/SELFEMO/homebrew-tap">SELFEMO Homebrew Tap</a> · <span data-zh="仅分发正式版">Stable releases only</span></p>
+            <p><a class="link" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb">macOS Cask</a> · <a class="link" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb">Linux Formula</a></p>
             <strong>macOS · Apple Silicon</strong>
             <div class="terminal"><code>brew install --cask selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <strong>Linux · x86_64</strong>
@@ -537,7 +540,7 @@
               <strong>Linux</strong>
               <code>brew upgrade --formula selfemo/tap/clipanchor</code>
               <code>brew uninstall --formula selfemo/tap/clipanchor</code>
-              <p data-zh="建议通过 Homebrew 升级以同步安装记录。旧用户请等统一 Tap 首次验收后再切换。完全退出、备份数据，普通卸载旧版，勿用 --zap。执行 brew untap selfemo/clipanchor 后再从统一 Tap 安装。">Use Homebrew to keep its version records current. Moving from selfemo/clipanchor? Wait for the new tap to be verified. Quit the app and back up your data. Remove the old copy without --zap, run brew untap selfemo/clipanchor and install from the shared tap.</p>
+              <p data-zh="建议通过 Homebrew 升级以同步安装记录。从旧 Tap 切换时，请完全退出、备份数据，普通卸载旧版，勿用 --zap。执行 brew untap selfemo/clipanchor 后再从统一 Tap 安装。">Use Homebrew to keep its version records current. Moving from selfemo/clipanchor? Quit the app and back up your data. Remove the old copy without --zap, run brew untap selfemo/clipanchor and install from the shared tap.</p>
               <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Download"><span data-zh="安装与迁移说明">Installation and migration guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
               <p data-zh="维护者需在 ClipAnchor 的 Actions Secrets 设置 HOMEBREW_TAP_TOKEN。各平台可独立发布，Homebrew 配方只使用 GitHub 提供的安装包 SHA-256 摘要。">Maintainers configure HOMEBREW_TAP_TOKEN in ClipAnchor Actions secrets. Platforms publish independently. Homebrew recipes use only GitHub’s SHA-256 digest for each installer.</p>
               <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Publishing"><span data-zh="发布流程">Publishing guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>

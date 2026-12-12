@@ -68,7 +68,9 @@ Published installers and portable archives are available on the [Releases](https
 
 ### Homebrew
 
-Once the [shared tap](https://github.com/SELFEMO/homebrew-tap) publishes its first ClipAnchor release, use the command for your platform and task. The tap tracks stable releases only.
+<a href="https://github.com/SELFEMO/homebrew-tap"><img src="docs/assets/selfemo-brew-tap.svg" width="56" height="56" alt="SELFEMO Homebrew Tap"></a>
+
+[SELFEMO Homebrew Tap](https://github.com/SELFEMO/homebrew-tap) distributes stable ClipAnchor releases. Review the [macOS Cask](https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb) or [Linux Formula](https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb) before installing.
 
 | Task | macOS · Apple Silicon | Linux · x86_64 |
 |---|---|---|
@@ -83,7 +85,7 @@ You can register the tap first with `brew tap selfemo/tap`. Installing by full n
 
 #### Moving from selfemo/clipanchor
 
-Wait until the new tap’s first ClipAnchor release has been verified. Quit ClipAnchor completely and back up the active data folder. On macOS this is `~/Library/Application Support/ClipAnchor`. On Linux keep the same `CLIPANCHOR_DATA_DIR` or its default `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`.
+Quit ClipAnchor completely and back up the active data folder. On macOS this is `~/Library/Application Support/ClipAnchor`. On Linux keep the same `CLIPANCHOR_DATA_DIR` or its default `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`.
 
 1. Run `brew uninstall --cask selfemo/clipanchor/clipanchor` on macOS or `brew uninstall --formula selfemo/clipanchor/clipanchor` on Linux. **Do not use `--zap`**. It removes macOS data and login helper files.
 2. Run `brew untap selfemo/clipanchor`, then use the install command above.
