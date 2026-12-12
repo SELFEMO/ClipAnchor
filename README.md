@@ -419,10 +419,12 @@ Actual output depends on the host operating system, CPU architecture, and instal
 node --input-type=module -e "import { writeChecksumManifest } from './scripts/release-checksums.mjs'; writeChecksumManifest('release')"
 ```
 
-2. Attach the installers and `SHA256SUMS` to the same draft GitHub Release. Homebrew requires both `ClipAnchor_macOS_arm64.dmg` and `ClipAnchor_Linux_x64.deb`. Publish with a tag such as `release-v1.0.1` for Cargo version `1.0.1`, leaving **Set as a pre-release** unchecked.
-3. On publication, the workflow skips GitHub prereleases and `pre-release-v…` tags. It checks each required installer’s GitHub SHA-256 digest against its unique manifest entry before updating `Casks/clipanchor.rb` and `Formula/clipanchor.rb` in one commit. A missing asset or conflicting digest stops both updates. Check the Actions run and the tap diff before announcing availability.
+2. Publish a stable tag matching Cargo (e.g. `release-v1.0.2`), leaving **Set as a pre-release** off. Include `SHA256SUMS` for in-app automatic installation and the Windows installer script. Homebrew can use GitHub digests alone when the manifest is absent.
+3. Homebrew handles `ClipAnchor_macOS_arm64.dmg` and `ClipAnchor_Linux_x64.deb` independently. Each uploaded package needs a valid GitHub SHA-256 digest. If `SHA256SUMS` exists, each eligible package must have exactly one matching entry. Missing platforms stay untouched. An invalid digest or conflicting manifest stops the entire write. Only changed ClipAnchor recipes are committed together. Check the Actions run and tap diff.
 
-Older versions are skipped. Rerunning an unchanged release creates no commit. If a push conflicts with another project’s update, rerun the job against the latest tap. Never replace packages under the same tag. Use `release-v1.0.1-rebuild` for a rebuild of `1.0.1` (cask `1.0.1,1`, formula `revision 1`), then bump the product version for the next release. Maintain the [templates](.github/homebrew/) here. The old root recipes remain frozen until the shared tap passes its first installation and migration checks.
+To sync an existing release or add a platform later, open [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original tag (e.g. `release-v1.0.2`). This uses the current workflow and the tagged Cargo version. Refresh any existing manifest before syncing.
+
+Older versions are skipped per platform. Rerunning an unchanged release creates no commit. If a push conflicts with another project’s update, rerun the job against the latest tap. Never replace packages under the same tag. Use `release-v1.0.1-rebuild` for a rebuild of `1.0.1` (cask `1.0.1,1`, formula `revision 1`), then bump the product version for the next release. Maintain the [templates](.github/homebrew/) here. The old root recipes remain frozen until the shared tap passes its first installation and migration checks.
 
 ## Reporting issues
 

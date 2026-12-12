@@ -419,10 +419,12 @@ ClipAnchor_Linux_x64.rpm
 node --input-type=module -e "import { writeChecksumManifest } from './scripts/release-checksums.mjs'; writeChecksumManifest('release')"
 ```
 
-2. 将安装包和 `SHA256SUMS` 一并上传到同一份 GitHub Release 草稿。Homebrew 要求同时提供 `ClipAnchor_macOS_arm64.dmg` 和 `ClipAnchor_Linux_x64.deb`。例如 Cargo 版本为 `1.0.1` 时，使用 `release-v1.0.1` 标签发布，勿勾选 **Set as a pre-release**。
-3. 发布事件触发工作流，跳过 GitHub 预发布版和 `pre-release-v…` 标签。工作流将两个安装包在 GitHub 上的 SHA-256 摘要分别与清单中的唯一对应条目核对，通过后一次提交 `Casks/clipanchor.rb` 和 `Formula/clipanchor.rb`。缺少资产或摘要不符时，两端都不更新。对外宣布可用前，检查 Actions 结果和 Tap 变更。
+2. 使用与 Cargo 匹配的正式标签（如 `release-v1.0.2`），勿勾选预发布。应用内自动安装和 Windows 安装脚本需要发布 `SHA256SUMS`。清单缺失时，Homebrew 可单独使用 GitHub 摘要。
+3. Homebrew 分别处理 `ClipAnchor_macOS_arm64.dmg` 和 `ClipAnchor_Linux_x64.deb`。每个待更新包必须具有有效的 GitHub SHA-256 摘要。若存在 `SHA256SUMS`，每个待更新包必须有唯一且匹配的条目。缺包的平台保持原样，摘要无效或清单冲突时整次停止写入。 仅将有变更的 ClipAnchor 配方合为一次提交。发布后检查 Actions 结果和 Tap 差异。
 
-旧版本自动跳过，内容不变时重跑不会产生提交。若其他项目同时更新导致推送冲突，请基于最新 Tap 重新执行该任务。禁止在同一标签下替换安装包。重建 `1.0.1` 时使用 `release-v1.0.1-rebuild`（Cask 版本 `1.0.1,1`，Formula 使用 `revision 1`），下次发布再提升产品版本。配方逻辑统一在本仓库的[模板](.github/homebrew/)中维护。根目录旧配方冻结至统一 Tap 首次安装和迁移验收通过。
+同步既有版本或后补平台时，在 [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) 中选择 **Run workflow**，分支选 `main`，填写原标签（如 `release-v1.0.2`）。工作流使用当前脚本和原标签的 Cargo 版本。若已有清单，请先更新它。
+
+旧版本按平台独立跳过，内容不变时重跑不会产生提交。若其他项目同时更新导致推送冲突，请基于最新 Tap 重新执行该任务。禁止在同一标签下替换安装包。重建 `1.0.1` 时使用 `release-v1.0.1-rebuild`（Cask 版本 `1.0.1,1`，Formula 使用 `revision 1`），下次发布再提升产品版本。配方逻辑统一在本仓库的[模板](.github/homebrew/)中维护。根目录旧配方冻结至统一 Tap 首次安装和迁移验收通过。
 
 ## 提交问题
 
