@@ -172,14 +172,16 @@ rustup target add x86_64-unknown-linux-gnu
 npm run desktop:build:linux-x64
 ```
 
-#### macOS Apple Silicon 构建
+#### macOS 双架构构建
 
-在 macOS 主机上首次构建 Apple Silicon 包前，先添加 Rust ARM64 目标：
+首次在 macOS 上构建两个架构时，先添加两个 Rust 目标，再从仓库根目录执行双架构构建。
 
 ```bash
-rustup target add aarch64-apple-darwin
-npm run desktop:build:macos-arm64
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run desktop:build:macos:all
 ```
+
+脚本先构建并收集 ARM64 产物，成功后再构建 x64，中途不清理。`release/` 会分别保留两个架构的 APP 和 DMG，最终的 `SHA256SUMS` 包含两份 DMG。只构建本机架构时使用 `npm run desktop:build`。
 
 #### 构建输出与安装包格式
 
@@ -399,6 +401,8 @@ ClipAnchor_Windows_x64.msi
 ClipAnchor_Windows_x64.exe
 ClipAnchor_macOS_arm64.app
 ClipAnchor_macOS_arm64.dmg
+ClipAnchor_macOS_x64.app
+ClipAnchor_macOS_x64.dmg
 ClipAnchor_Linux_x64.deb
 ClipAnchor_Linux_x64.rpm
 ```

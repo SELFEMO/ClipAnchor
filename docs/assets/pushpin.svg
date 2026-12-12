@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="512 100 336 336">
+  <title>ClipAnchor</title>
+  <defs>
+    <linearGradient id="metal">
+      <stop stop-color="#414d64"/><stop offset=".24" stop-color="#95afcf"/><stop offset=".43" stop-color="white"/><stop offset=".75" stop-color="#697a9b"/><stop offset="1" stop-color="#293b61"/>
+    </linearGradient>
+    <linearGradient id="plastic" x2="1" y2=".15">
+      <stop stop-color="#eb4546"/><stop offset=".17" stop-color="#ff826b"/><stop offset=".39" stop-color="#ff6352"/><stop offset=".76" stop-color="#ea3039"/><stop offset="1" stop-color="#b91c35"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".2" y2="1">
+      <stop stop-color="#ffba99"/><stop offset=".55" stop-color="#ff7257"/><stop offset="1" stop-color="#ff4d47"/>
+    </linearGradient>
+    <radialGradient id="cap" cx=".24" cy=".12" r=".92">
+      <stop stop-color="#ffb690"/><stop offset=".6" stop-color="#ff785d"/><stop offset="1" stop-color="#ff5146"/>
+    </radialGradient>
+    <filter id="soft" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="21"/></filter>
+    <filter id="tight" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="7"/></filter>
+  </defs>
+  <g transform="translate(586 428) rotate(32)">
+    <ellipse cy="3" rx="17" ry="10" fill="#465677" opacity=".58" filter="url(#tight)"/>
+    <path d="M0 0L-80-55Q-124-185-3-182Q58-194 81-129Q83-82 0 0Z" fill="#402349" opacity=".28" filter="url(#soft)"/>
+    <path d="M-15-134H15L9-14L2 1Q0 5-3 1L-10-14Z" fill="url(#metal)"/>
+    <path fill="url(#plastic)" d="M-128-167Q-128-178-116-175L-64-156Q-54-152-61-142L-74-131Q-33-114 0-115Q33-114 74-131L61-142Q54-152 64-156L116-175Q128-178 128-167Q127-85 15-62Q0-58-15-62Q-127-85-128-167Z"/>
+    <path fill="url(#rim)" d="M-128-169Q-129-180-116-176L-64-157Q-55-153-62-146L-80-134Q-36-116 0-119Q36-116 80-134L62-146Q55-153 64-157L116-176Q129-180 128-169Q101-92 0-93Q-101-92-128-169Z"/>
+    <path fill="url(#plastic)" d="M-55-242Q-33-169-54-131C-64-111-52-87 0-83C52-87 64-111 54-131Q33-169 55-242Z"/>
+    <ellipse cy="-226" rx="56" ry="25" fill="#87122e" opacity=".42" filter="url(#tight)"/>
+    <path d="M-89-258V-228C-89-169 89-169 89-228V-258Z" fill="url(#plastic)"/>
+    <ellipse cy="-258" rx="89" ry="48" fill="url(#cap)" stroke="#ff957b" stroke-width="4"/>
+    <ellipse cy="-258" rx="36" ry="21" fill="#ffb093"/>
+    <ellipse cy="-260" rx="36" ry="19" fill="#af2134"/>
+    <ellipse cy="-255" rx="31" ry="13" fill="#d93239"/>
+    <path d="M-74-267Q-61-290-14-295" stroke="#ffdcba" stroke-width="7" stroke-linecap="round" opacity=".8" fill="none"/>
+  </g>
+</svg>

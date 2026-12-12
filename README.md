@@ -172,14 +172,16 @@ rustup target add x86_64-unknown-linux-gnu
 npm run desktop:build:linux-x64
 ```
 
-#### macOS Apple Silicon builds
+#### Build both macOS architectures
 
-For Apple Silicon on a macOS host, add the Rust target before the first ARM64 build:
+On macOS, add both Rust targets once, then run the combined build from the repository root.
 
 ```bash
-rustup target add aarch64-apple-darwin
-npm run desktop:build:macos-arm64
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run desktop:build:macos:all
 ```
+
+The script builds and collects ARM64 first. Only after that succeeds does it build x64, without cleaning between targets. Each architecture gets its own APP and DMG in `release/`. The final `SHA256SUMS` includes both DMGs. Use `npm run desktop:build` for the host architecture alone.
 
 #### Build output and package formats
 
@@ -399,6 +401,8 @@ ClipAnchor_Windows_x64.msi
 ClipAnchor_Windows_x64.exe
 ClipAnchor_macOS_arm64.app
 ClipAnchor_macOS_arm64.dmg
+ClipAnchor_macOS_x64.app
+ClipAnchor_macOS_x64.dmg
 ClipAnchor_Linux_x64.deb
 ClipAnchor_Linux_x64.rpm
 ```
