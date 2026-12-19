@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { readCargoPackageVersion } from './app-version.mjs';
 
 const root = process.cwd();
@@ -9,6 +11,7 @@ const archMap = { x64: 'x64', arm64: 'arm64', ia32: 'x86' };
 const targetTriple = readTargetTriple();
 const platform = targetTriple ? platformFromTriple(targetTriple) : (platformMap[process.platform] || process.platform);
 const arch = targetTriple ? archFromTriple(targetTriple) : (archMap[process.arch] || process.arch);
+const macVersion = platform === 'macOS' ? readCargoPackageVersion() : null;
 const bundleRoot = targetTriple
   ? path.join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle')
   : path.join(root, 'src-tauri', 'target', 'release', 'bundle');
@@ -64,14 +67,45 @@ function languageSuffix(file) {
   return '';
 }
 
+function verifyMacApp(app) {
+  execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', app], { stdio: 'inherit' });
+  const details = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', app], { encoding: 'utf8' });
+  if (details.error) throw details.error;
+  const info = details.stderr;
+  process.stderr.write(info);
+  if (details.status !== 0 || !/^Signature=adhoc$/m.test(info) || info.includes('linker-signed') ||
+      !/^Identifier=com\.clipanchor\.desktop$/m.test(info) || !/^Info\.plist entries=[1-9]/m.test(info) ||
+      !/^Sealed Resources version=2 .*files=[1-9]/m.test(info)) {
+    throw new Error('Expected a fully sealed Ad-hoc ClipAnchor application: ' + app);
+  }
+  const plist = path.join(app, 'Contents', 'Info.plist');
+  const version = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plist], { encoding: 'utf8' }).trim();
+  const executable = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleExecutable', plist], { encoding: 'utf8' }).trim();
+  const cpu = execFileSync('/usr/bin/lipo', ['-archs', path.join(app, 'Contents', 'MacOS', executable)], { encoding: 'utf8' }).trim();
+  if (version !== macVersion || cpu !== (arch === 'x64' ? 'x86_64' : arch)) {
+    throw new Error('Unexpected ClipAnchor version or CPU in ' + app + ': ' + version + ' / ' + cpu);
+  }
+}
+
 fs.mkdirSync(releaseDir, { recursive: true });
 let artifacts;
 if (platform === 'macOS') {
   const dmgArch = arch === 'arm64' ? 'aarch64' : arch;
   const app = path.join(bundleRoot, 'macos', 'ClipAnchor.app');
-  const dmg = path.join(bundleRoot, 'dmg', `ClipAnchor_${readCargoPackageVersion()}_${dmgArch}.dmg`);
+  const dmg = path.join(bundleRoot, 'dmg', `ClipAnchor_${macVersion}_${dmgArch}.dmg`);
   if (!fs.statSync(app).isDirectory() || !fs.statSync(dmg).isFile()) {
     throw new Error(`Expected both a macOS app bundle and a DMG under ${bundleRoot}`);
+  }
+  verifyMacApp(app);
+  const mount = fs.mkdtempSync(path.join(tmpdir(), 'clipanchor-dmg-'));
+  let mounted = false;
+  try {
+    execFileSync('/usr/bin/hdiutil', ['attach', dmg, '-verify', '-readonly', '-nobrowse', '-mountpoint', mount], { stdio: 'inherit' });
+    mounted = true;
+    verifyMacApp(path.join(mount, 'ClipAnchor.app'));
+  } finally {
+    if (mounted) execFileSync('/usr/bin/hdiutil', ['detach', mount], { stdio: 'inherit' });
+    if (fs.existsSync(mount)) fs.rmdirSync(mount);
   }
   artifacts = [app, dmg];
 } else {
@@ -93,6 +127,7 @@ for (const artifact of artifacts) {
   if (ext === '.app') {
     fs.rmSync(target, { recursive: true, force: true });
     fs.cpSync(artifact, target, { recursive: true, verbatimSymlinks: true });
+    verifyMacApp(target);
   } else {
     fs.copyFileSync(artifact, target);
   }

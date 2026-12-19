@@ -222,7 +222,9 @@
     .packages p { margin-top: 20px; }
     .release-links { margin-top: 21px; gap: 20px; flex-wrap: wrap; }
     #packages a { display: flex; gap: 14px; padding: 12px 15px; border-radius: 12px; align-items: center; margin-top: 10px; justify-content: space-between; font-weight: 600; font-size: 15px; border: 1px solid var(--line); }
-    #packages a:first-child { border-color: transparent; }
+    #packages a.primary { border-color: transparent; }
+    #packages small { display: block; margin: 6px 0 14px; color: var(--body); }
+    #packages code { font-size: 12px; }
     .brew h3 { display: flex; align-items: center; gap: 10px; }
     .brew h3 img { display: block; }
     .brew strong,.brew details code { margin-top: 16px; display: block; }
@@ -517,19 +519,19 @@
             <div id="packages"></div>
             <div class="release-links">
               <a class="link" href="https://github.com/SELFEMO/ClipAnchor/releases"><span data-zh="全部版本">All releases</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
-              <a class="link" id="sums" hidden>SHA256SUMS <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></a>
             </div>
-            <p id="macNote" hidden><span data-zh="应用未进行 Developer ID 签名和公证，Gatekeeper 可能阻止首次打开。">No Developer ID signing or notarization. Gatekeeper may block first launch.</span> <a class="link" id="apple" href="https://support.apple.com/en-us/102445"><span data-zh="Apple 指引">Apple guidance</span></a></p>
+            <p id="macNote" hidden><span data-zh="新构建采用 Ad-hoc 签名，尚无 Developer ID 签名和 Apple 公证。如提示无法验证开发者，确认来源和完整性后可按 Apple 指引单独允许打开。若提示应用已损坏，请先核对架构、DMG 摘要和应用签名。">New builds use Ad-hoc signing without Developer ID or Apple notarization. If macOS cannot verify the developer, check the source and integrity before following Apple’s instructions. For a damaged-app alert, check the CPU, DMG digest and app signature first.</span> <a class="link" id="apple" href="https://support.apple.com/en-us/102445"><span data-zh="Apple 指引">Apple guidance</span></a></p>
             <p data-zh="Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。" id="linuxNote" hidden>Linux requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator.</p>
           </div>
           <div class="brew">
             <h3><a href="https://github.com/SELFEMO/homebrew-tap"><img src="assets/selfemo-brew-tap.svg" width="40" height="40" alt="SELFEMO Homebrew Tap"></a><span data-zh="通过 Homebrew 安装">Install with Homebrew</span></h3>
             <p><a class="link" href="https://github.com/SELFEMO/homebrew-tap">SELFEMO Homebrew Tap</a> · <span data-zh="仅分发正式版">Stable releases only</span></p>
             <p><a class="link" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb">macOS Cask</a> · <a class="link" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb">Linux Formula</a></p>
-            <strong>macOS · Apple Silicon</strong>
+            <strong>macOS · Apple Silicon / Intel</strong>
+            <p data-zh="Intel 需要双架构 Cask。若配方仅列出 ARM64，请下载 Intel DMG。">Intel requires the dual-architecture Cask. If the Cask lists only ARM64, download the Intel DMG.</p>
             <div class="terminal"><code>brew install --cask selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <strong>Linux · x86_64</strong>
-            <div class="terminal"><code>brew install selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
+            <div class="terminal"><code>brew install --formula selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <span id="copyResult" role="status"></span>
             <details>
               <summary><span data-zh="升级、卸载与切换 Tap">Upgrade, uninstall and migrate</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary>
@@ -541,9 +543,8 @@
               <code>brew upgrade --formula selfemo/tap/clipanchor</code>
               <code>brew uninstall --formula selfemo/tap/clipanchor</code>
               <p data-zh="建议通过 Homebrew 升级以同步安装记录。从旧 Tap 切换时，请完全退出、备份数据，普通卸载旧版，勿用 --zap。执行 brew untap selfemo/clipanchor 后再从统一 Tap 安装。">Use Homebrew to keep its version records current. Moving from selfemo/clipanchor? Quit the app and back up your data. Remove the old copy without --zap, run brew untap selfemo/clipanchor and install from the shared tap.</p>
-              <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Download"><span data-zh="安装与迁移说明">Installation and migration guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
-              <p data-zh="维护者需在 ClipAnchor 的 Actions Secrets 设置 HOMEBREW_TAP_TOKEN。各平台可独立发布，Homebrew 配方只使用 GitHub 提供的安装包 SHA-256 摘要。">Maintainers configure HOMEBREW_TAP_TOKEN in ClipAnchor Actions secrets. Platforms publish independently. Homebrew recipes use only GitHub’s SHA-256 digest for each installer.</p>
-              <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Publishing"><span data-zh="发布流程">Publishing guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+              <p data-zh="从 1.0.2 首次升级到仅使用 GitHub 摘要的新版本时，请用 Homebrew 或手动下载安装包。">When upgrading from 1.0.2 to the first version that relies solely on GitHub digests, use Homebrew or install the package manually.</p>
+              <a class="link" id="installGuide" href="https://github.com/SELFEMO/ClipAnchor/blob/main/README.md#homebrew"><span data-zh="安装与迁移说明">Installation and migration guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
             </details>
           </div>
         </div>
@@ -716,31 +717,22 @@
       } catch {}
     }
 
-    function releaseVersionParts(tagName) {
-      const match = String(tagName || '').match(/(?:pre-release|release)-v(\d+(?:\.\d+){0,3})/i);
-      return match ? match[1].split('.').map((part) => Number(part) || 0) : [0];
-    }
-
-    function compareVersions(left, right) {
-      const maxLength = Math.max(left.length, right.length);
-      for (let index = 0; index < maxLength; index += 1) {
-        const diff = (left[index] || 0) - (right[index] || 0);
-        if (diff !== 0) return diff;
-      }
-      return 0;
-    }
-
     function pickDisplayRelease(releases) {
-      const candidates = releases.filter((release) => !release.draft && /^(?:pre-release|release)-v/i.test(release.tag_name || ''));
-      const stable = candidates.filter((release) => !release.prerelease && /^release-v/i.test(release.tag_name || ''));
-      const pool = stable.length ? stable : candidates;
-      return pool.sort((left, right) => {
-        const versionDiff = compareVersions(releaseVersionParts(right.tag_name), releaseVersionParts(left.tag_name));
-        if (versionDiff !== 0) return versionDiff;
-        return new Date(right.published_at || right.created_at || 0) - new Date(left.published_at || left.created_at || 0);
-      })[0] || releases.find((release) => !release.draft);
+      let best;
+      let latest;
+      for (const candidate of releases) {
+        if (candidate.draft || candidate.prerelease) continue;
+        const match = /^release-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(candidate.tag_name);
+        if (!match) continue;
+        const parts = match.slice(1).map(Number);
+        const index = latest ? parts.findIndex((part, i) => part !== latest[i]) : -1;
+        if (!latest || (index !== -1 && parts[index] > latest[index])) {
+          best = candidate;
+          latest = parts;
+        }
+      }
+      return best;
     }
-
 
     const platformButtons = document.querySelectorAll('[data-os]');
     const chipButtons = document.querySelectorAll('[data-arch]');
@@ -759,14 +751,6 @@
       for (const button of chipButtons) press(button, macChip === button.dataset.arch);
       $('chips').hidden = $('macNote').hidden = os !== 'macos';
       $('linuxNote').hidden = os !== 'linux';
-      const assets = (release?.assets || []).filter(asset =>
-        asset.state === 'uploaded' && asset.browser_download_url?.startsWith(releasesPageUrl + '/download/')
-      );
-      const sums = assets.find(asset => asset.name === 'SHA256SUMS');
-      $('sums').hidden = !sums;
-      if (sums) $('sums').href = sums.browser_download_url;
-      else $('sums').removeAttribute('href');
-
       const list = $('packages');
       list.replaceChildren();
       const status = $('releaseStatus');
@@ -778,29 +762,39 @@
         status.textContent = tr('Release details are unavailable. Check all releases on GitHub.','暂时无法获取发布信息，请前往 GitHub 查看全部版本。');
         return;
       }
-      const preview = release.prerelease || /^pre-release-v/i.test(release.tag_name);
-      const version = (preview ? tr('Preview · ','预发布版 · ') : '') + release.tag_name;
+      const version = release.tag_name;
       if (!os || (os === 'macos' && !macChip)) {
         const prompt = !os ? tr('Select a desktop platform.','请选择桌面平台。') : tr('Choose the chip in About This Mac.','请按「关于本机」中显示的芯片选择。');
         status.textContent = version + ' · ' + prompt;
         return;
       }
-      const matches = assets.filter(({name}) => {
-        if (os === 'macos') return name.toLowerCase() === 'clipanchor_macos_' + macChip + '.dmg';
-        if (!manualPlatform && arch === 'arm64') return false;
-        if (os === 'windows') return /^clipanchor_windows_x64(?:_[\w-]+)?\.(exe|msi)$/i.test(name);
-        return /^clipanchor_linux_x64\.(deb|rpm)$/i.test(name);
-      });
-      const preferred = os === 'windows' ? '.exe' : '.deb';
-      matches.sort((a,b) => Number(b.name.endsWith(preferred)) - Number(a.name.endsWith(preferred)));
+      const names = {
+        macos: ['ClipAnchor_macOS_' + macChip + '.dmg'],
+        windows: ['ClipAnchor_Windows_x64.exe', 'ClipAnchor_Windows_x64_en-US.msi', 'ClipAnchor_Windows_x64_zh-CN.msi'],
+        linux: ['ClipAnchor_Linux_x64.deb', 'ClipAnchor_Linux_x64.rpm']
+      };
+      const matches = !manualPlatform && arch === 'arm64' && os !== 'macos' ? [] : names[os]
+        .map(name => release.assets.find(asset => asset.name === name))
+        .filter(asset => asset?.state === 'uploaded' &&
+          asset.browser_download_url === releasesPageUrl + '/download/' + version + '/' + asset.name);
       status.textContent = version + (matches.length ? '' : tr(' · No matching installer in this release.',' · 此版本没有匹配的安装包。'));
       for (const asset of matches) {
+        const digest = /^sha256:([0-9a-fA-F]{64})$/.exec(asset.digest);
+        const note = document.createElement('small');
+        if (!digest) {
+          note.textContent = asset.name + tr(' · Missing or invalid GitHub SHA-256 digest.',' · GitHub SHA-256 摘要缺失或无效。');
+          list.append(note);
+          continue;
+        }
         const link = document.createElement('a');
         link.href = asset.browser_download_url;
         link.textContent = asset.name;
         link.append(document.querySelector('.cta .icon').cloneNode(true));
-        if (!list.childElementCount) link.className = 'primary';
-        list.append(link);
+        if (!list.querySelector('a')) link.className = 'primary';
+        const hash = document.createElement('code');
+        hash.textContent = digest[1].toLowerCase();
+        note.append('GitHub SHA-256 · ', hash);
+        list.append(link, note);
       }
     }
 
@@ -874,6 +868,7 @@
       description.content = tr(englishDescription,'把复制的文字、图片和文件钉在桌面，从本地历史随时找回。适用于 macOS、Windows 和 Linux。');
       for (const a of wikiLinks) a.hash = tr('english','简体中文');
       $('apple').href = 'https://support.apple.com/' + tr('en-us','zh-cn') + '/102445';
+      $('installGuide').href = 'https://github.com/SELFEMO/ClipAnchor/blob/main/' + tr('README.md','README.zh-CN.md') + '#homebrew';
       $('demo').setAttribute('aria-label',tr('Interactive example','产品互动演示'));
       document.querySelector('.sample img').alt = tr('Lighthouse by the sea','海边的灯塔');
       nameButton($('langButton'),tr('简体中文','English'));

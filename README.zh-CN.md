@@ -34,7 +34,7 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 | Windows x64 | 已验证 | 已通过桌面启动、托盘、剪贴板、历史记录、更新和命令行基础冒烟测试。 |
 | Windows ARM64 | 待验证 | 仍需真实设备安装包与运行验证。 |
 | macOS ARM64 | 已验证 | 已通过 Apple Silicon APP/DMG 基础运行验证。 |
-| macOS x64 | 待验证 | 仍需 Intel macOS 安装包与运行验证。 |
+| macOS x64 | 待验证 | release-v1.0.2 已发布 Intel DMG，仍需在 Intel Mac 上验证运行情况。 |
 | Linux x64 | 已验证 | Ubuntu x64 编译、桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置均已验证。由于 Linux 桌面与 Wayland 接口无法保证跨环境一致性，全局快捷键和弹窗位置设置会在 Linux 中主动隐藏。 |
 | Linux ARM64 | 待验证 | 仍需 ARM64 Linux 安装包与运行验证。 |
 
@@ -59,12 +59,19 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ## 下载与安装
 
-已发布的安装包和便携包可在 [Releases](https://github.com/SELFEMO/ClipAnchor/releases) 页面下载。
+请从 [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases) 下载安装包。Windows 和 Linux 提供 x64 包，macOS 分别提供 Apple Silicon 和 Intel 版 DMG。
 
-1. 打开最新 Release。
+1. 打开最新的 `release-vX.Y.Z` 正式版。
 2. 下载与操作系统和 CPU 架构匹配的文件。
-3. 安装软件或解压便携包。macOS 用户请打开 DMG，按中英文提示和箭头，将左侧的 **ClipAnchor** 拖到右侧的 **Applications（应用程序）** 文件夹。复制完成后推出磁盘映像，再从“应用程序”打开 ClipAnchor。
+3. 安装软件。macOS 用户请打开 DMG，将左侧的 **ClipAnchor** 拖到右侧的 **Applications（应用程序）** 文件夹。复制完成后推出磁盘映像，再从“应用程序”打开 ClipAnchor。
 4. 启动 ClipAnchor，并在设置中配置隐私过滤、外观、语言、数据清理策略，以及受支持平台的快捷键。
+
+### macOS 首次启动
+
+新构建采用 Ad-hoc 签名，尚无 Developer ID 签名及 Apple 官方公证。Cask 会保留系统隔离属性。
+
+- **无法验证开发者**。确认来源可信且下载完整后，先尝试打开 ClipAnchor，再到“系统设置 → 隐私与安全性”中为该应用选择“仍要打开”。详见 [Apple 官方指引](https://support.apple.com/zh-cn/102445)。
+- **应用已损坏**。请先停止安装，核对 CPU 架构和该版本对应 DMG 的 GitHub SHA-256 摘要。可用 `codesign --verify --deep --strict --verbose=2 "/Applications/ClipAnchor.app"` 检查已安装应用。资源被修改或内嵌代码签名无效都可能导致该提示。验签失败时，请重新下载或反馈该版本的问题。
 
 ### Homebrew
 
@@ -72,15 +79,15 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 [SELFEMO Homebrew Tap](https://github.com/SELFEMO/homebrew-tap) 提供 ClipAnchor 正式版。安装前可查看对应的 [macOS Cask](https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb) 或 [Linux Formula](https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb)。
 
-| 操作 | macOS · Apple Silicon | Linux · x86_64 |
+| 操作 | macOS · Apple Silicon / Intel | Linux · x86_64 |
 |---|---|---|
-| 安装 | `brew install --cask selfemo/tap/clipanchor` | `brew install selfemo/tap/clipanchor` |
+| 安装 | `brew install --cask selfemo/tap/clipanchor` | `brew install --formula selfemo/tap/clipanchor` |
 | 升级 | `brew upgrade --cask selfemo/tap/clipanchor` | `brew upgrade --formula selfemo/tap/clipanchor` |
 | 卸载 | `brew uninstall --cask selfemo/tap/clipanchor` | `brew uninstall --formula selfemo/tap/clipanchor` |
 
 也可先执行 `brew tap selfemo/tap` 注册仓库。使用完整名称安装时，Homebrew 只信任该安装项。如需[显式授予信任](https://docs.brew.sh/Tap-Trust)，macOS 使用 `brew trust --cask selfemo/tap/clipanchor`，Linux 使用 `brew trust --formula selfemo/tap/clipanchor`。
 
-- **macOS** — 应用尚未使用 Developer ID 签名，也未公证。新 Cask 保留隔离属性，Gatekeeper 可能阻止首次打开。请核实来源并参阅 [Apple 官方指引](https://support.apple.com/zh-cn/102445)。
+- **macOS** — Intel 安装需要统一 Tap 中的双架构 Cask。如果配方仍仅列出 ARM64，请先使用 Intel DMG。普通卸载会保留用户数据，使用 `--zap` 则会清理应用数据和登录相关文件。
 - **Linux** — 启动前请安装 `libwebkit2gtk-4.1-0`、`libgtk-3-0` 和 `libayatana-appindicator3-1` 或发行版对应的等价库。
 
 #### 从 selfemo/clipanchor 切换
@@ -93,7 +100,7 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ### Windows
 
-Windows 可以用一条命令安装 NSIS 安装包。安装包文件名保持 `ClipAnchor_Windows_x64.exe`。命令会在 `pre-release-v` 和 `release-v` 标签里选择版本号最高的发布，并静默安装到指定目录。如果版本查询失败，则用同一个文件名从最新发布下载。
+[Windows x64 安装脚本](scripts/install-windows.ps1) 选择版本号最高的正式版，下载 NSIS EXE 并与该资产的 GitHub SHA-256 摘要比对。校验通过后才会静默安装到指定目录。查询或校验失败时停止安装。
 
 PowerShell：
 
@@ -104,10 +111,10 @@ PowerShell：
 命令提示符：
 
 ```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SELFEMO/ClipAnchor/main/scripts/install-windows.ps1))) -Destination 'D:\ClipAnchor' -Package 'ClipAnchor_Windows_x64.exe'"
+powershell -NoProfile -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SELFEMO/ClipAnchor/main/scripts/install-windows.ps1))) -Destination 'D:\ClipAnchor' -Package 'ClipAnchor_Windows_x64.exe'"
 ```
 
-`-Package` 可以省略，默认就是 `ClipAnchor_Windows_x64.exe`。换成其他已发布的文件名时，仍会在同一个最新 Release 里查找。这条命令要等脚本进入 `main` 分支后才能从上面的地址运行。
+`-Package` 可以省略。脚本仅接受 `ClipAnchor_Windows_x64.exe`。不同语言的 MSI 可供手动安装。
 
 若当前平台没有可用安装包，请从源码构建。升级或替换便携版前，建议先备份 `data/` 目录中的重要文件。
 
@@ -191,7 +198,7 @@ Tauri 会把安装包输出到 `src-tauri/target/release/bundle/`；指定 targe
 
 Linux 构建目标包含 DEB 和 RPM，Windows 包含 NSIS 和 MSI。macOS 请在已登录的图形桌面会话中执行 `npm run desktop:build`。如系统提示，请允许自动化控制 Finder，以便 Tauri 在双语背景上放置可拖动的应用和“应用程序”快捷入口。当前构建流程未包含 Developer ID 签名和公证。
 
-`release/` 中的独立应用和 DMG 名称均带目标架构（`arm64` 或 `x64`）。DMG 内的应用保留名称 `ClipAnchor.app`。对外分发请使用 DMG。构建不会生成或更新 `SHA256SUMS`。
+Tauri 通过 `bundle.macOS.signingIdentity = "-"` 为完整应用签名后生成 DMG。收集脚本会核对原始应用、只读挂载的 DMG 内 `ClipAnchor.app` 和 `release/` 中独立副本的签名、资源封装、应用标识、版本与 CPU 架构。任一检查失败都会终止构建。对外分发请使用对应架构的 DMG。
 
 ## Linux 桌面说明
 
@@ -368,15 +375,14 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 
 只有兼容安装包已经准备完成时才会主动提示。网络或下载失败只在手动检查窗口中展示，不会留下反复触发的启动提示。
 
-用户点击 **检查更新** 后，会立即进入应用内状态卡片，并展示正在检查、正在下载、准备安装、已是最新、没有兼容安装包或失败等状态。发布标签建议使用 `pre-release-v...` 或 `release-v...`。
+点击 **检查更新** 可查看进度和结果。应用仅选择 `release-vX.Y.Z` 正式版。预发布版可从 [Releases](https://github.com/SELFEMO/ClipAnchor/releases) 手动下载。
 
-更新包会自动选择：
+- Windows x64 使用 NSIS 安装包 `ClipAnchor_Windows_x64.exe`，传入 `/S`，便携布局再传入 `/D=` 指定当前目录。NSIS 升级后如果仍有旧 WiX 安装项，请勿直接卸载该项，以免删除便携目录内的文件。
+- macOS 选择对应架构的 DMG，替换前验证暂存应用的完整签名。旧应用包内遗留的数据会备份到 `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<本次安装编号>`。
+- Linux 系统包根据发行版选择对应的 DEB 或 RPM。解压版请通过原渠道手动更新。
+- Homebrew 用户请使用上表的升级命令。应用通过 Caskroom 中的应用链接或 Linux Cellar 路径识别受管理的副本，识别后会跳过安装包下载。
 
-- Windows 应用内更新使用 NSIS 安装包 `ClipAnchor_Windows_x64.exe`（`/S`；便携布局再加 `/D=` 装到当前目录）。不再走静默 MSI：残留的 WiX 产品加上缓存 SourceList 会让无人值守 `msiexec` 以 1603 失败。本地仍可打 MSI 供手动安装。`release-v0.7.5` 的 GitHub Release **不要上传 `.msi`**，这样仍偏好 MSI 的 0.7.3/0.7.4 客户端才会改下 EXE。NSIS 更新成功后，若「已安装的应用」里还留着旧的 ClipAnchor 项，不要点卸载——那个 WiX 产品可能会删掉便携目录里的文件。
-- macOS 会选择适配当前架构的 DMG。通过统一 Tap 安装时，建议使用 `brew upgrade --cask selfemo/tap/clipanchor`。应用内 DMG 安装程序可能替换应用，却不会同步 Homebrew 的版本记录。
-- Linux 系统包安装根据发行版选择 DEB 或 RPM。Homebrew 和解压版会提示手动更新，避免混装系统包。统一 Tap 用户请使用 `brew upgrade --formula selfemo/tap/clipanchor`。
-
-应用会跨正式版和预发布版比较数字版本，忽略 `-rebuild`。统一 Tap 只分发正式版，并将同号重建视为可升级版本。
+**从 1.0.2 升级**。该版本客户端仍依赖独立校验文件。首次升级到不附带该文件的版本时，请使用 Homebrew 或手动安装对应安装包。此后新客户端会直接使用 GitHub 提供的摘要。
 
 若 `data/updates/` 中已有资产 URL 指纹、服务端预期大小和 SHA-256 均一致的完整安装包，才会直接复用。下载只允许 HTTPS GitHub 主机，并先写入同目录临时文件再重命名。用户点击 **立即更新** 时，安装路径必须位于 `data/updates/` 且与下载元数据一致；后端再通过独立平台脚本交接安装，并在支持的平台上于覆盖成功后重启 ClipAnchor。
 
@@ -392,14 +398,15 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 | `docs/index.html` | 独立官网页面，用于 GitHub Pages 或静态托管，不参与桌面应用运行。 |
 | `docs/i18n/` | 可公开发布的扩展语言包说明与 JSON 模板。 |
 | `scripts/` | 开发、校验、清理、构建产物收集和便携包打包脚本。 |
-| `release/` | 构建完成后存放安装包与便携包的分发目录。 |
+| `release/` | 构建收集的安装包及 macOS 独立应用副本。 |
 
 ## 构建产物命名
 
-发布脚本会尽量把安装包整理为以下格式：
+收集脚本为安装包和本地应用副本使用以下固定名称。
 
 ```text
-ClipAnchor_Windows_x64.msi
+ClipAnchor_Windows_x64_en-US.msi
+ClipAnchor_Windows_x64_zh-CN.msi
 ClipAnchor_Windows_x64.exe
 ClipAnchor_macOS_arm64.app
 ClipAnchor_macOS_arm64.dmg
@@ -413,20 +420,16 @@ ClipAnchor_Linux_x64.rpm
 
 ### 发布到 Homebrew
 
-**首次配置。** 在 [ClipAnchor 的 Actions Secrets](https://github.com/SELFEMO/ClipAnchor/settings/secrets/actions) 中创建仓库密钥 `HOMEBREW_TAP_TOKEN`。使用仅授权 `SELFEMO/homebrew-tap` 的细粒度 PAT，授予 **Contents → Read and write** 权限。令牌所属账号须能直接推送到 Tap 默认分支。其他项目的仓库密钥不会共享给 ClipAnchor。
+1. 确认 `src-tauri/Cargo.toml` 的 `[package].version`，从同一提交构建各平台安装包，检查 macOS 签名结果。清理脚本保留 `release/`，请只选取本次构建的安装包。
+2. 创建与 Cargo 版本一致的 `release-vX.Y.Z` 草稿。按实际产物上传两个架构的 DMG、NSIS EXE、两个语言版本的 MSI、DEB 和 RPM。独立应用副本留在本地，无需生成或上传独立校验文件。
+3. 确认每个 [GitHub 发布资产](https://docs.github.com/en/rest/releases/assets) 的状态为 `uploaded`，摘要为 `sha256:` 加 64 位十六进制值。正式版不要勾选 **Set as a pre-release**。预发布版使用 `pre-release-vX.Y.Z` 并勾选该选项。
+4. 发布后查看 [Homebrew 工作流](.github/workflows/homebrew.yml)。工作流通过 Release ID 读取资产并核对标签与 Cargo 版本。两个 DMG 齐备才能更新 Cask，Linux Formula 单独使用 x64 DEB。缺包或上传未完成时保留对应配方。已上传的目标资产摘要无效时，整次停止写入。
 
-1. 使用包含 [Homebrew 工作流](.github/workflows/homebrew.yml) 且 Cargo 版本正确的提交构建。将各平台安装包汇总到 `release/`，该目录只保留本次发布的安装包。仅发布 Homebrew 时可跳过下方命令。若需支持应用内自动安装或 Windows 安装脚本，汇总后在仓库根目录手动生成清单。
+工作流以 `contents: read` 读取 ClipAnchor。现有 `HOMEBREW_TAP_TOKEN` 仅需对 `SELFEMO/homebrew-tap` 具有 **Contents → Read and write** 权限。工作流使用本仓库的[模板](.github/homebrew/)，只向 Tap 的 `main` 推送有变化的 ClipAnchor 配方。根目录旧配方继续冻结，等待安装与迁移验收。
 
-```bash
-node --input-type=module -e "import { writeChecksumManifest } from './scripts/release-checksums.mjs'; writeChecksumManifest('release')"
-```
+**手动补同步**。补齐资产或处理推送冲突后，打开 [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml)，选择 **Run workflow** 和 `main` 分支，在 `release_tag` 填写原标签，例如 `release-v1.0.2`。工作流使用当前同步逻辑和原标签的 Cargo 版本。各配方分别跳过历史版本，内容不变时不提交。
 
-2. 使用与 Cargo 匹配的正式标签（如 `release-v1.0.2`），勿勾选预发布。应用内自动安装和 Windows 安装脚本需要发布 `SHA256SUMS`。
-3. Homebrew 分别处理 `ClipAnchor_macOS_arm64.dmg` 和 `ClipAnchor_Linux_x64.deb`。每个待更新包必须具有有效的 GitHub SHA-256 摘要。Homebrew 不读取 `SHA256SUMS`。缺包的平台保持原样，摘要无效时整次停止写入。 仅将有变更的 ClipAnchor 配方合为一次提交。发布后检查 Actions 结果和 Tap 差异。
-
-同步既有版本或后补平台时，在 [Actions → Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) 中选择 **Run workflow**，分支选 `main`，填写原标签（如 `release-v1.0.2`）。工作流使用当前脚本和原标签的 Cargo 版本。
-
-旧版本按平台独立跳过，内容不变时重跑不会产生提交。若其他项目同时更新导致推送冲突，请基于最新 Tap 重新执行该任务。禁止在同一标签下替换安装包。重建 `1.0.1` 时使用 `release-v1.0.1-rebuild`（Cask 版本 `1.0.1,1`，Formula 使用 `revision 1`），下次发布再提升产品版本。配方逻辑统一在本仓库的[模板](.github/homebrew/)中维护。根目录旧配方冻结至统一 Tap 首次安装和迁移验收通过。
+禁止替换正式标签下的同名安装包。修复时请提升补丁版本号。同一标签已写入配方的摘要发生变化时，同步会失败。GitHub 摘要用于验证下载内容与上传资产一致，无法证明开发者身份，也无法单独防范发布账号失陷。
 
 ## 提交问题
 
@@ -471,4 +474,4 @@ ClipAnchor 使用 Apache License 2.0 许可证。完整许可证正文见根目�
 - 图片及缩略图在历史或活动弹窗仍引用时保留；最后一个引用移除后一起释放，清理失败会在维护或启动时重试。
 - 翻译凭据分别使用 Windows DPAPI、macOS Keychain、Linux Secret Service（需要 `secret-tool`）。安全存储不可用时，界面明确提示仅会话有效；普通设置和弹窗事件不包含密钥。
 - JSON/CSV 历史导出保存元数据与资源路径，不内嵌跨设备图片备份。导入先验证全部记录及资源，再提交整个批次。
-- 自动安装更新必须匹配发布的 SHA-256 校验清单。缺少清单时保留手动下载；Linux Homebrew 和解压安装提供手动更新指引，避免混装另一个系统包。
+- 自动安装前必须核对目标安装包的 GitHub SHA-256 摘要。摘要缺失、无效或下载内容不匹配时停止安装，并提供该版本的发布页。

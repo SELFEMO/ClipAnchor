@@ -1,13 +1,15 @@
 cask "clipanchor" do
+  arch arm: "arm64", intel: "x64"
+
   version "@VERSION@"
-  sha256 "@SHA256@"
+  sha256 arm:   "@ARM_SHA256@",
+         intel: "@INTEL_SHA256@"
 
   url "@URL@"
   name "ClipAnchor"
   desc "Portable clipboard pinning tool"
   homepage "https://selfemo.github.io/ClipAnchor/"
 
-  depends_on arch: :arm64
   depends_on :macos
 
   app "ClipAnchor.app"

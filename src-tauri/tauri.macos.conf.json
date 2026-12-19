@@ -5,6 +5,7 @@
       "dmg"
     ],
     "macOS": {
+      "signingIdentity": "-",
       "dmg": {
         "background": "macos/dmg-background.png",
         "windowSize": { "width": 640, "height": 400 },

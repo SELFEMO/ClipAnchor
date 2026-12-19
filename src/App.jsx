@@ -67,6 +67,12 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
   const copy = updateDialogCopy(t, status);
   const updateMessageKeys = {
     release_checksum_unavailable: 'updateChecksumUnavailable',
+    download_digest_mismatch: 'updateDigestMismatch',
+    asset_ambiguous: 'updateDuplicateAsset',
+    asset_not_uploaded: 'updateUploadPending',
+    asset_url_invalid: 'updateInvalidAssetUrl',
+    homebrew_cask_update: 'updateHomebrewCask',
+    homebrew_formula_update: 'updateHomebrewFormula',
     manual_update_required: 'updateManualChannel',
     update_install_failed: 'updateInstallFailed',
     update_install_succeeded: 'updateInstallSucceeded'
@@ -97,7 +103,7 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
           <strong>{copy.title}</strong>
           <p>{copy.message}</p>
           {resultMessage ? <p role="status">{resultMessage}</p> : null}
-          {copy.detail ? <p className="update-placeholder-note">{copy.detail}</p> : null}
+          {copy.detail && !resultMessage ? <p className="update-placeholder-note">{copy.detail}</p> : null}
           {showProgress ? (
             <div className={`update-progress ${total > 0 ? 'is-determinate' : 'is-indeterminate'}`}>
               <span style={{ width: total > 0 ? `${progress}%` : undefined }} />

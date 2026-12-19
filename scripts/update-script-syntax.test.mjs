@@ -39,10 +39,13 @@ test('macOS transactional copy preserves original on failure and supports rollba
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const commands = join(root, 'commands');
   mkdirSync(commands);
-  writeFileSync(join(commands, 'ditto'), '#!/bin/sh\nmkdir -p "$2"\n[ "${TEST_COPY_FAIL:-}" != yes ] || exit 1\ncase "$1" in */Contents/MacOS/data) [ "${TEST_DATA_COPY_FAIL:-}" != yes ] || exit 1;; esac\ncp -R "$1"/. "$2"/\n', { mode: 0o755 });
+  writeFileSync(join(commands, 'ditto'), '#!/bin/sh\nmkdir -p "$2"\n[ "$TEST_COPY_FAIL" != yes ] || exit 1\ncp -R "$1"/. "$2"/\n', { mode: 0o755 });
+  writeFileSync(join(commands, 'fixture-codesign'), '#!/bin/sh\n[ "$TEST_SIGN_FAIL" != yes ] && [ -d "$5/Contents" ]\n', { mode: 0o755 });
   writeFileSync(join(commands, 'fixture-plist'), '#!/bin/sh\ncase "$2" in *Identifier) printf "%s" "${TEST_BUNDLE_ID:-com.clipanchor.desktop}";; *) printf clipanchor;; esac\n', { mode: 0o755 });
   const helper = join(root, 'copy helper.sh');
-  writeFileSync(helper, script('macos_copy_helper_script', 'r#').replaceAll('/usr/libexec/PlistBuddy', shellPath(join(commands, 'fixture-plist')).replaceAll(' ', '\\ ')), { mode: 0o755 });
+  writeFileSync(helper, script('macos_copy_helper_script', 'r#')
+    .replaceAll('/usr/libexec/PlistBuddy', 'fixture-plist')
+    .replaceAll('/usr/bin/codesign', 'fixture-codesign'), { mode: 0o755 });
   const original = join(root, 'ClipAnchor.app');
   const incoming = join(root, 'incoming.app');
   const appContent = (label) => `#!/bin/sh\n# ${label}\nexit 0\n`;
@@ -54,7 +57,7 @@ test('macOS transactional copy preserves original on failure and supports rollba
   // 隔离命令替身使复制故障可复现，测试只操作夹具目录，中文与空格路径也必须原样传递。
   // Isolated command doubles reproduce copy failures using only fixture directories and preserve Chinese characters and spaces in paths.
   const invoke = (action, overrides = {}) => spawnSync(unixShell, ['-c', 'PATH="$1:$PATH"; export PATH; shift; exec /bin/sh "$@"', 'fixture', shellPath(commands), shellPath(helper), action, shellPath(incoming), shellPath(original), '1-1'], {
-    encoding: 'utf8', windowsHide: true, env: { ...process.env, TEST_COPY_FAIL: '', TEST_DATA_COPY_FAIL: '', TEST_BUNDLE_ID: '', ...overrides }
+    encoding: 'utf8', windowsHide: true, env: { ...process.env, TEST_COPY_FAIL: '', TEST_SIGN_FAIL: '', TEST_BUNDLE_ID: '', ...overrides }
   });
   assert.notEqual(invoke('replace', { TEST_COPY_FAIL: 'yes' }).status, 0);
   assert.equal(readFileSync(join(original, 'Contents', 'MacOS', 'clipanchor'), 'utf8'), appContent('original'));
@@ -63,14 +66,16 @@ test('macOS transactional copy preserves original on failure and supports rollba
   assert.equal(readFileSync(join(original, 'Contents', 'MacOS', 'clipanchor'), 'utf8'), appContent('original'));
   mkdirSync(join(original, 'Contents', 'MacOS', 'data'));
   writeFileSync(join(original, 'Contents', 'MacOS', 'data', 'history.db'), 'original user data');
-  assert.notEqual(invoke('replace', { TEST_DATA_COPY_FAIL: 'yes' }).status, 0);
+  assert.equal(invoke('replace', { TEST_SIGN_FAIL: 'yes' }).status, 65);
   assert.equal(readFileSync(join(original, 'Contents', 'MacOS', 'data', 'history.db'), 'utf8'), 'original user data');
   assert.equal(existsSync(`${original}.clipanchor-backup-1-1`), false);
   const copied = invoke('replace');
   assert.equal(copied.status, 0, copied.stderr);
   assert.equal(readFileSync(join(original, 'Contents', 'MacOS', 'clipanchor'), 'utf8'), appContent('incoming'));
-  assert.equal(readFileSync(join(original, 'Contents', 'MacOS', 'data', 'history.db'), 'utf8'), 'original user data');
-  assert.equal(readFileSync(join(`${original}.clipanchor-backup-1-1`, 'Contents', 'MacOS', 'clipanchor'), 'utf8'), appContent('original'));
+  assert.equal(existsSync(join(original, 'Contents', 'MacOS', 'data')), false);
+  const backup = `${original}.clipanchor-backup-1-1`;
+  assert.equal(readFileSync(join(backup, 'Contents', 'MacOS', 'data', 'history.db'), 'utf8'), 'original user data');
+  assert.equal(readFileSync(join(backup, 'Contents', 'MacOS', 'clipanchor'), 'utf8'), appContent('original'));
   const restored = invoke('rollback');
   assert.equal(restored.status, 0, restored.stderr);
   assert.equal(readFileSync(join(original, 'Contents', 'MacOS', 'clipanchor'), 'utf8'), appContent('original'));

@@ -9,7 +9,6 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Stdio;
 use std::{
-    cmp::Ordering,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -45,43 +44,23 @@ struct VerifiedDownload {
     sha256: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     name: Option<String>,
     body: Option<String>,
     draft: bool,
+    prerelease: bool,
     assets: Vec<GitHubAsset>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
     size: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-struct SelectedRelease {
-    latest_version: String,
-    release_tag: String,
-    release_name: String,
-    release_notes: String,
-    asset: Option<GitHubAsset>,
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PlatformKind {
-    Windows,
-    Macos,
-    Linux,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum LinuxPackageKind {
-    Deb,
-    Rpm,
+    state: String,
+    digest: Option<String>,
 }
 
 static UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -146,7 +125,7 @@ pub fn startup_background_check(app: &AppHandle, paths: &DataPaths, started_in_l
     let paths_for_thread = paths.clone();
     thread::spawn(move || {
         let _check_guard = check_guard;
-        let status = perform_update_check(&paths_for_thread, "startup_background", true, false);
+        let status = perform_update_check(&paths_for_thread, "startup_background", false);
         let _ = save_status(&paths_for_thread, &status);
 
         // 后台检查只负责准备安装包并提醒，安装必须由用户确认，是为了避免启动时反复提权或失败后循环安装。
@@ -170,7 +149,7 @@ fn reconcile_installing_status(
     if status.status != "installing" { return status; }
     status.current_version = Some(current.to_string());
     let replaced = target_process && status.latest_version.as_deref()
-        .map(|latest| compare_versions(current, latest) != Ordering::Less).unwrap_or(false);
+        .is_some_and(|latest| reached_version(current, latest));
     if replaced && result.map(|result| result.success).unwrap_or(true) {
         status.status = "idle".into();
         status.update_available = false;
@@ -201,7 +180,7 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
         let target_process = std::env::current_exe().ok().is_some_and(|executable| attempt.as_ref().is_some_and(|attempt| attempt_targets_executable(attempt, &executable)));
         if let Some(attempt) = attempt.as_ref() {
             if target_process && !attempt.id.is_empty() && attempt.id.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
-                && compare_versions(&current_version(), &attempt.target_version) != Ordering::Less
+                && reached_version(&current_version(), &attempt.target_version)
             {
                 // 新进程确认目标版本已经启动，避免安装助手靠进程名误认另一个旧副本。
                 // The new process acknowledges its target version so helpers cannot mistake another old copy for a successful restart.
@@ -287,7 +266,7 @@ pub fn manual_check(paths: &DataPaths, source: &str) -> UpdateStatusPayload {
     let source_for_thread = source.to_string();
     thread::spawn(move || {
         let _check_guard = check_guard;
-        let status = perform_update_check(&paths_for_thread, &source_for_thread, true, true);
+        let status = perform_update_check(&paths_for_thread, &source_for_thread, true);
         let _ = save_status(&paths_for_thread, &status);
     });
 
@@ -377,7 +356,11 @@ fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<
         return Err("No trusted installer package is available".into());
     }
     if !recorded_url.trim().is_empty() {
-        update_trust::assert_release_asset_url(&recorded_url)?;
+        update_trust::assert_release_asset_url(
+            &recorded_url,
+            status.release_tag.as_deref().ok_or("Missing update release tag")?,
+            status.asset_name.as_deref().ok_or("Missing update asset name")?,
+        )?;
         let actual_fingerprint = update_trust::hex_sha256(recorded_url.as_bytes());
         if expected_url_fingerprint.trim().is_empty() || actual_fingerprint != expected_url_fingerprint {
             return Err("Update URL fingerprint does not match the download record".into());
@@ -424,7 +407,7 @@ fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<
     Ok((status, quit_after_launch))
 }
 
-fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, interactive: bool) -> UpdateStatusPayload {
+fn perform_update_check(paths: &DataPaths, source: &str, interactive: bool) -> UpdateStatusPayload {
     let current_version = current_version();
     let releases_text = match fetch_url_text(RELEASE_API_URL) {
         Ok(text) => text,
@@ -446,8 +429,7 @@ fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, in
         }
     };
 
-    let selected = select_newer_release(&releases, &current_version);
-    let Some(selected) = selected else {
+    let Some((release, version)) = select_newer_release(&releases, &current_version) else {
         app_log::info(paths, "update", format!("no update found; current={}", current_version));
         let mut status = base_status("no_update", source);
         status.service_enabled = true;
@@ -462,59 +444,62 @@ fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, in
     status.update_available = true;
     status.prompt_on_main_open = false;
     status.attention_required = false;
-    status.current_version = Some(current_version.clone());
-    status.latest_version = Some(selected.latest_version.clone());
-    status.release_tag = Some(selected.release_tag.clone());
-    status.release_name = Some(selected.release_name.clone());
-    status.release_notes = Some(selected.release_notes.clone());
+    status.current_version = Some(current_version);
+    status.latest_version = Some(version.into());
+    status.release_tag = Some(release.tag_name.clone());
+    status.release_name = Some(release.name.clone().unwrap_or_else(|| release.tag_name.clone()));
+    status.release_notes = release.body.clone();
 
-    #[cfg(target_os = "linux")]
-    if !std::env::current_exe().map(|path| linux_system_package_layout(&path)).unwrap_or(false) {
-        // Homebrew 和解压版保留原渠道更新，不能先下载系统安装包再提示用户混用安装方式。
-        // Homebrew and unpacked copies keep their original update channel rather than downloading a system package and inviting a mixed installation.
+    #[cfg(target_os = "macos")]
+    if current_macos_app_bundle().is_some_and(|app| macos_homebrew_managed(&macos_install_target_app_bundle(&app))) {
         status.status = "manual_update".into();
-        status.message = Some("manual_update_required".into());
-        status.asset_url = Some("https://github.com/SELFEMO/ClipAnchor/releases".into());
+        status.message = Some("homebrew_cask_update".into());
         return status;
     }
 
-    let Some(asset) = selected.asset.clone() else {
-        app_log::warn(paths, "update", format!("no compatible release asset found for tag {}", selected.release_tag));
-        // 新 tag 没有当前系统安装包时不能进入可安装状态，是为了防止“发现更新”后按钮没有有效更新包可打开。
-        // A new tag without a package for the current system must not become installable, preventing update prompts with no valid installer to open.
+    let release_page = format!("{}/tag/{}", update_trust::RELEASES_URL, release.tag_name);
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe().ok();
+        if !exe.as_deref().is_some_and(linux_system_package_layout) {
+            status.status = "manual_update".into();
+            if exe.as_deref().is_some_and(|path| path.ends_with("libexec/clipanchor")
+                && path.ancestors().nth(3).is_some_and(|root| root.ends_with("Cellar/clipanchor"))) {
+                status.message = Some("homebrew_formula_update".into());
+            } else {
+                status.message = Some("manual_update_required".into());
+                status.asset_url = Some(release_page);
+            }
+            return status;
+        }
+    }
+
+    let Some(name) = installer_name(std::env::consts::OS, std::env::consts::ARCH) else {
         status.status = "asset_unavailable".into();
         status.update_failed = true;
-        status.prompt_on_main_open = false;
-        status.attention_required = false;
         status.message = Some("asset_unavailable".into());
         return status;
     };
-
-    status.asset_name = Some(asset.name.clone());
+    status.asset_name = Some(name.into());
+    let (asset, published_hash) = match select_installer(release, name) {
+        Ok(package) => package,
+        Err(reason) => {
+            app_log::warn(paths, "update", format!("{} / {name}: {reason}", release.tag_name));
+            status.status = if reason == "asset_unavailable" { "asset_unavailable" } else { "update_failed" }.into();
+            status.update_failed = true;
+            status.message = Some(reason.into());
+            status.asset_url = Some(release_page);
+            return status;
+        }
+    };
     status.asset_url = Some(asset.browser_download_url.clone());
     status.asset_url_fingerprint = Some(update_trust::hex_sha256(asset.browser_download_url.as_bytes()));
     status.total_bytes = asset.size;
-
-    if !auto_download {
-        return status;
-    }
-
     status.status = "downloading".into();
     status.message = Some("downloading_package".into());
     let _ = save_status(paths, &status);
 
-    let published_hash = match published_checksum_for_asset(&selected.assets, &asset) {
-        Ok(value) => value,
-        Err(error) => {
-            app_log::warn(paths, "update", format!("release checksum lookup failed: {}", error));
-            status.status = "update_failed".into();
-            status.update_failed = true;
-            status.message = Some("release_checksum_unavailable".into());
-            return status;
-        }
-    };
-
-    match download_asset(paths, &asset, &published_hash) {
+    match download_asset(paths, asset, published_hash) {
         Ok((path, sha256)) => {
             app_log::info(paths, "update", format!("update package downloaded: {}", path.to_string_lossy()));
             status.status = "downloaded".into();
@@ -528,7 +513,8 @@ fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, in
             status
         }
         Err(error) => {
-            app_log::warn(paths, "update", format!("update package download failed: {}", error));
+            app_log::warn(paths, "update", format!("download failed for {name}: {error}"));
+            status.asset_url = Some(release_page);
             status.status = "update_failed".into();
             status.update_failed = true;
             status.install_ready = false;
@@ -536,106 +522,57 @@ fn perform_update_check(paths: &DataPaths, source: &str, auto_download: bool, in
             // Download failures stay silent and leave no prompt bit so offline startup cannot retrigger the same failure notification on every main-window open.
             status.prompt_on_main_open = false;
             status.attention_required = false;
-            status.message = Some("download_failed".into());
+            status.message = Some(if error == "download_digest_mismatch" { error } else { "download_failed".into() });
             status
         }
     }
 }
 
-fn select_newer_release(releases: &[GitHubRelease], current_version: &str) -> Option<SelectedRelease> {
-    // 发布标签只按 release-v / pre-release-v 中的语义版本比较，是为了兼容当前仓库的发布命名规则且不依赖额外配置文件。
-    // Release tags are compared only by the semantic value inside release-v / pre-release-v so the current repository convention works without extra manifests.
-    let mut candidates = releases
-        .iter()
-        .filter(|release| !release.draft)
+fn select_newer_release<'a>(releases: &'a [GitHubRelease], current: &str) -> Option<(&'a GitHubRelease, &'a str)> {
+    let installed = version_parts(current)?;
+    releases.iter()
+        .filter(|release| !release.draft && !release.prerelease)
         .filter_map(|release| {
-            let latest_version = version_from_tag(&release.tag_name)?;
-            if compare_versions(&latest_version, current_version) != Ordering::Greater {
-                return None;
-            }
-            Some((release, latest_version))
+            let version = release.tag_name.strip_prefix("release-v")?;
+            let parts = version_parts(version)?;
+            (parts > installed).then_some((release, version, parts))
         })
-        .collect::<Vec<_>>();
-
-    candidates.sort_by(|(_, left), (_, right)| compare_versions(right, left));
-    let (release, latest_version) = candidates.into_iter().next()?;
-    Some(SelectedRelease {
-        latest_version,
-        release_tag: release.tag_name.clone(),
-        release_name: release.name.clone().unwrap_or_else(|| release.tag_name.clone()),
-        release_notes: release.body.clone().unwrap_or_default(),
-        asset: select_asset_for_current_system(&release.assets),
-        assets: release.assets.clone(),
-    })
+        .max_by_key(|(_, _, parts)| *parts)
+        .map(|(release, version, _)| (release, version))
 }
 
-fn select_asset_for_current_system(assets: &[GitHubAsset]) -> Option<GitHubAsset> {
-    // 资产选择集中在后端评分，是为了让 Windows、macOS、Linux 共用一套规则，前端无需维护平台分支。
-    // Asset selection is scored in the backend so Windows, macOS, and Linux share one rule set and the frontend needs no platform branches.
-    let platform = current_platform();
-    let arch = current_arch();
-    let lang = system_language();
-    let linux_package = preferred_linux_package();
-
-    let mut ranked = assets
-        .iter()
-        .filter_map(|asset| asset_score(asset, &platform, &arch, &lang, &linux_package).map(|score| (score, asset.clone())))
-        .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| right.0.cmp(&left.0));
-    ranked.into_iter().next().map(|(_, asset)| asset)
+fn installer_name(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("ClipAnchor_Windows_x64.exe"),
+        ("macos", "aarch64") => Some("ClipAnchor_macOS_arm64.dmg"),
+        ("macos", "x86_64") => Some("ClipAnchor_macOS_x64.dmg"),
+        ("linux", "x86_64") => {
+            let distro = fs::read_to_string("/etc/os-release").ok()?.to_lowercase();
+            if ["fedora", "rhel", "centos", "suse", "rpm"].iter().any(|id| distro.contains(*id)) {
+                Some("ClipAnchor_Linux_x64.rpm")
+            } else if distro.contains("debian") || distro.contains("ubuntu") {
+                Some("ClipAnchor_Linux_x64.deb")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
-fn asset_score(asset: &GitHubAsset, platform: &PlatformKind, arch: &str, _lang: &str, linux_package: &LinuxPackageKind) -> Option<i32> {
-    let name = asset.name.to_lowercase();
-    let extension = Path::new(&asset.name).extension()?.to_string_lossy().to_lowercase();
-    let mut score = 0i32;
-
-    match platform {
-        PlatformKind::Windows => {
-            if extension != "exe" {
-                // 应用内更新只选 NSIS EXE。静默 MSI 大升级在便携目录会因坏 SourceList 变成 1603。
-                // In-app updates select NSIS EXE only. Silent MSI major upgrades hit 1603 on portable layouts via a broken SourceList.
-                return None;
-            }
-            score += 760;
-            if contains_any(&name, &["windows", "win"]) {
-                score += 120;
-            }
-        }
-        PlatformKind::Macos => {
-            if extension != "dmg" {
-                return None;
-            }
-            score += 650;
-            if contains_any(&name, &["macos", "darwin", "osx", "mac"]) {
-                score += 120;
-            }
-        }
-        PlatformKind::Linux => {
-            match (linux_package, extension.as_str()) {
-                (LinuxPackageKind::Deb, "deb") => score += 650,
-                (LinuxPackageKind::Rpm, "rpm") => score += 650,
-                (_, "deb") | (_, "rpm") => score += 420,
-                _ => return None,
-            }
-            if name.contains("linux") {
-                score += 120;
-            }
-        }
+fn select_installer<'a>(release: &'a GitHubRelease, name: &str) -> Result<(&'a GitHubAsset, &'a str), &'static str> {
+    let mut matches = release.assets.iter().filter(|asset| asset.name == name);
+    let asset = matches.next().ok_or("asset_unavailable")?;
+    if matches.next().is_some() {
+        return Err("asset_ambiguous");
     }
-
-    if !asset.name.to_lowercase().contains("clipanchor") {
-        score -= 30;
+    if asset.state != "uploaded" {
+        return Err("asset_not_uploaded");
     }
-    if !asset_arch_compatible(&name, arch) {
-        return None;
-    }
-    if arch_matches(&name, arch) {
-        score += 110;
-    } else if platform == &PlatformKind::Macos && name.contains("universal") {
-        score += 70;
-    }
-    Some(score)
+    update_trust::assert_release_asset_url(&asset.browser_download_url, &release.tag_name, name)
+        .map_err(|_| "asset_url_invalid")?;
+    let sha = update_trust::release_sha256(asset.digest.as_deref()).ok_or("release_checksum_unavailable")?;
+    Ok((asset, sha))
 }
 
 fn prune_update_packages(paths: &DataPaths, keep: &Path) -> Result<(), String> {
@@ -667,7 +604,7 @@ fn update_asset_cache_name(asset: &GitHubAsset) -> String {
     }
     // GitHub 不同 Release 可能复用同一个安装包文件名；把资产 URL 指纹写入缓存名可防止同名同体积旧包被下一版本误复用。
     // Different GitHub Releases may reuse one installer filename; adding the asset URL fingerprint prevents an older same-name, same-size package from being reused for a newer release.
-    format!("{:016x}-{}", hash, safe_asset_name(&asset.name))
+    format!("{:016x}-{}", hash, asset.name)
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -698,7 +635,6 @@ fn published_installer_file_name(path: &Path) -> String {
 fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str) -> Result<(PathBuf, String), String> {
     // 缓存按资产 URL 指纹、服务端大小和 SHA-256 共同验证，是为了复用完整包，同时避免零字节、中断文件或被替换的安装包被当成可安装更新。
     // Cache reuse validates the asset URL fingerprint, server size, and SHA-256 so complete packages are reused while empty, interrupted, or swapped files cannot be treated as installable.
-    update_trust::assert_release_asset_url(&asset.browser_download_url)?;
     let dir = paths.data.join(UPDATE_DIR);
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let target = dir.join(update_asset_cache_name(asset));
@@ -735,10 +671,10 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str)
         }
     }
     let sha256 = update_trust::hex_sha256_file(&partial)?;
-        if !expected_sha256.eq_ignore_ascii_case(&sha256) {
-            let _ = fs::remove_file(&partial);
-            return Err("Downloaded package hash does not match the published checksum".into());
-        }
+    if !expected_sha256.eq_ignore_ascii_case(&sha256) {
+        let _ = fs::remove_file(&partial);
+        return Err("download_digest_mismatch".into());
+    }
 
     if target.exists() {
         fs::remove_file(&target).map_err(|error| error.to_string())?;
@@ -755,15 +691,6 @@ fn save_verified_download(target: &Path, asset: &GitHubAsset, sha256: &str) -> R
     let receipt = VerifiedDownload { asset_url: asset.browser_download_url.clone(), sha256: sha256.into() };
     fs::write(target.with_extension("verified.json"), serde_json::to_vec(&receipt).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())
-}
-
-fn published_checksum_for_asset(assets: &[GitHubAsset], asset: &GitHubAsset) -> Result<String, String> {
-    let Some(checksum_asset) = assets.iter().find(|candidate| update_trust::is_checksum_asset_name(&candidate.name)) else {
-        return Err("Release does not include a SHA-256 checksum manifest".into());
-    };
-    update_trust::assert_release_asset_url(&checksum_asset.browser_download_url)?;
-    let text = fetch_url_text(&checksum_asset.browser_download_url)?;
-    update_trust::require_published_sha256(&text, &asset.name)
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
@@ -1316,6 +1243,9 @@ fn install_macos_dmg_update(app: &AppHandle, paths: &DataPaths, dmg_path: &Path,
     let _ = app;
     let running_app = current_macos_app_bundle().ok_or_else(|| "Cannot locate the running ClipAnchor.app bundle for automatic DMG installation".to_string())?;
     let target_app = macos_install_target_app_bundle(&running_app);
+    if macos_homebrew_managed(&target_app) {
+        return Err("Use brew upgrade --cask selfemo/tap/clipanchor to update this installation".into());
+    }
     let update_dir = paths.data.join(UPDATE_DIR);
     fs::create_dir_all(&update_dir).map_err(|error| error.to_string())?;
     let helper_path = update_dir.join("copy_macos_update.sh");
@@ -1362,6 +1292,24 @@ fn macos_install_target_app_bundle(running_app: &Path) -> PathBuf {
     running_app.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
+fn macos_homebrew_managed(target: &Path) -> bool {
+    let Ok(target) = target.canonicalize() else { return false };
+    let prefixes = std::env::var_os("HOMEBREW_PREFIX").map(PathBuf::from).into_iter()
+        .chain([PathBuf::from("/opt/homebrew"), PathBuf::from("/usr/local")]);
+    // Homebrew leaves a symlink to the installed app in each cask's version directory.
+    for prefix in prefixes {
+        let Ok(versions) = fs::read_dir(prefix.join("Caskroom/clipanchor")) else { continue };
+        for version in versions.flatten() {
+            let link = version.path().join("ClipAnchor.app");
+            if link.is_symlink() && link.canonicalize().is_ok_and(|app| app == target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(any(test, target_os = "macos"))]
 fn macos_copy_helper_script() -> &'static str {
     r#"#!/bin/sh
@@ -1372,7 +1320,7 @@ TARGET_APP="$3"
 ATTEMPT_ID="$4"
 case "$TARGET_APP" in /*.app) ;; *) exit 1 ;; esac
 case "$ATTEMPT_ID" in ''|*[!0-9-]*) exit 1 ;; esac
-STAGING="$TARGET_APP.clipanchor-new-$ATTEMPT_ID"
+STAGING="$TARGET_APP.clipanchor-new-$ATTEMPT_ID.app"
 BACKUP="$TARGET_APP.clipanchor-backup-$ATTEMPT_ID"
 case "$ACTION" in
   replace)
@@ -1386,9 +1334,7 @@ case "$ACTION" in
     EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$STAGING/Contents/Info.plist")"
     case "$EXECUTABLE" in ''|*/*) exit 1 ;; esac
     [ -x "$STAGING/Contents/MacOS/$EXECUTABLE" ]
-    if [ -d "$TARGET_APP/Contents/MacOS/data" ]; then
-      ditto "$TARGET_APP/Contents/MacOS/data" "$STAGING/Contents/MacOS/data"
-    fi
+    /usr/bin/codesign --verify --deep --strict --verbose=2 "$STAGING" || exit 65
     if [ -e "$TARGET_APP" ]; then mv "$TARGET_APP" "$BACKUP"; fi
     if ! mv "$STAGING" "$TARGET_APP"; then
       [ ! -e "$BACKUP" ] || mv "$BACKUP" "$TARGET_APP"
@@ -1442,7 +1388,11 @@ applescript_quote() {{
 }}
 run_helper() {{
   ACTION="$1"
-  if "$HELPER_SCRIPT" "$ACTION" "$SOURCE_APP" "$TARGET_APP" "$ATTEMPT_ID" >> "$LOG_FILE" 2>&1; then return 0; fi
+  if "$HELPER_SCRIPT" "$ACTION" "$SOURCE_APP" "$TARGET_APP" "$ATTEMPT_ID" >> "$LOG_FILE" 2>&1; then
+    return 0
+  elif [ "$?" -eq 65 ]; then
+    return 1
+  fi
   # Application Support 自带空格，脚本路径与参数必须使用同一套 shell 引号。
   # Application Support contains spaces, so the script path needs the same shell quoting as every argument.
   HELPER_CMD="$(shell_quote "$HELPER_SCRIPT") $(shell_quote "$ACTION") $(shell_quote "$SOURCE_APP") $(shell_quote "$TARGET_APP") $(shell_quote "$ATTEMPT_ID")"
@@ -1475,9 +1425,14 @@ done
 ACTUAL_HASH="$(shasum -a 256 "$DMG_PATH" | cut -d ' ' -f 1)"
 [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || exit 1
 MOUNT_POINT="$(mktemp -d /tmp/clipanchor-update.XXXXXX)" || exit 1
-hdiutil attach "$DMG_PATH" -nobrowse -quiet -mountpoint "$MOUNT_POINT" || exit 1
-SOURCE_APP="$(find "$MOUNT_POINT" -maxdepth 2 -name 'ClipAnchor.app' -type d | head -n 1)"
-[ -n "$SOURCE_APP" ] || exit 1
+hdiutil attach "$DMG_PATH" -readonly -nobrowse -quiet -mountpoint "$MOUNT_POINT" || exit 1
+SOURCE_APP="$MOUNT_POINT/ClipAnchor.app"
+[ -d "$SOURCE_APP" ] || exit 1
+# Preserve any remaining legacy files outside the signed app, as the current user.
+if [ -d "$TARGET_APP/Contents/MacOS/data" ]; then
+  LEGACY_BACKUP="$(dirname "$HELPER_SCRIPT")/../legacy-bundle-data-$ATTEMPT_ID"
+  /usr/bin/ditto "$TARGET_APP/Contents/MacOS/data" "$LEGACY_BACKUP" >> "$LOG_FILE" 2>&1 || exit 1
+fi
 run_helper replace || exit 1
 APPLIED=true
 EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET_APP/Contents/Info.plist")" || exit 1
@@ -1514,127 +1469,21 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", escaped)
 }
 
-fn current_platform() -> PlatformKind {
-    if cfg!(target_os = "windows") {
-        PlatformKind::Windows
-    } else if cfg!(target_os = "macos") {
-        PlatformKind::Macos
-    } else {
-        PlatformKind::Linux
-    }
-}
-
-fn current_arch() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "x64".into(),
-        "aarch64" => "arm64".into(),
-        "x86" => "x86".into(),
-        value => value.to_lowercase(),
-    }
-}
-
-fn preferred_linux_package() -> LinuxPackageKind {
-    let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default().to_lowercase();
-    if contains_any(&os_release, &["fedora", "rhel", "centos", "suse", "rpm"]) {
-        LinuxPackageKind::Rpm
-    } else {
-        LinuxPackageKind::Deb
-    }
-}
-
-fn system_language() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(value) = windows_locale_name() {
-            return value.to_lowercase();
+fn version_parts(value: &str) -> Option<[u64; 3]> {
+    let mut parts = value.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        if (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
         }
+        *number = part.parse().ok()?;
     }
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                return value.to_lowercase();
-            }
-        }
-    }
-    "en-us".into()
+    parts.next().is_none().then_some(numbers)
 }
 
-#[cfg(target_os = "windows")]
-fn windows_locale_name() -> Option<String> {
-    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-    let mut buffer = [0u16; 85];
-    let len = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
-    if len <= 1 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buffer[..(len as usize - 1)]))
-}
-
-fn contains_any(value: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| value.contains(needle))
-}
-
-fn arch_matches(name: &str, arch: &str) -> bool {
-    match arch {
-        "x64" => contains_any(name, &["x64", "x86_64", "amd64"]),
-        "arm64" => contains_any(name, &["arm64", "aarch64"]),
-        "x86" => contains_any(name, &["x86", "ia32", "i386"]),
-        other => name.contains(other),
-    }
-}
-
-fn asset_arch_compatible(name: &str, arch: &str) -> bool {
-    let has_known_arch = contains_any(name, &["arm64", "aarch64", "x64", "x86_64", "amd64", "ia32", "i386"]);
-    if !has_known_arch || name.contains("universal") {
-        return true;
-    }
-    // 带架构后缀的安装包必须严格匹配当前架构，是为了避免 Apple Silicon 误下载 Intel 包或反过来造成更新失败。
-    // Installers with architecture suffixes must match the current architecture so Apple Silicon never downloads an Intel package, or vice versa.
-    arch_matches(name, arch)
-}
-
-fn version_from_tag(tag: &str) -> Option<String> {
-    for prefix in ["pre-release-v", "release-v", "v"] {
-        if let Some(value) = tag.strip_prefix(prefix) {
-            return Some(clean_version(value));
-        }
-    }
-    tag.rsplit_once('v').map(|(_, value)| clean_version(value))
-}
-
-fn clean_version(value: &str) -> String {
-    value
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
-        .collect::<String>()
-}
-
-fn compare_versions(left: &str, right: &str) -> Ordering {
-    let left_parts = version_parts(left);
-    let right_parts = version_parts(right);
-    let length = left_parts.len().max(right_parts.len()).max(3);
-    for index in 0..length {
-        let left_value = left_parts.get(index).copied().unwrap_or(0);
-        let right_value = right_parts.get(index).copied().unwrap_or(0);
-        match left_value.cmp(&right_value) {
-            Ordering::Equal => continue,
-            order => return order,
-        }
-    }
-    Ordering::Equal
-}
-
-fn version_parts(value: &str) -> Vec<u64> {
-    value
-        .split('.')
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
-}
-
-fn safe_asset_name(name: &str) -> String {
-    name.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') { ch } else { '_' })
-        .collect()
+fn reached_version(current: &str, target: &str) -> bool {
+    version_parts(current).zip(version_parts(target)).is_some_and(|(installed, expected)| installed >= expected)
 }
 
 #[cfg(target_os = "windows")]
@@ -1801,53 +1650,46 @@ mod tests {
         assert!(script.contains(r#"HELPER_CMD="$(shell_quote "$HELPER_SCRIPT")"#));
         assert!(script.contains("$RESULT_FILE.started-$ATTEMPT_ID"));
         let helper = macos_copy_helper_script();
+        assert!(script.find("legacy-bundle-data-$ATTEMPT_ID").unwrap() < script.find("run_helper replace").unwrap());
+        assert!(!helper.contains("$STAGING/Contents/MacOS/data"));
         assert!(helper.find("ditto \"$SOURCE_APP\" \"$STAGING\"").unwrap() < helper.find("mv \"$TARGET_APP\" \"$BACKUP\"").unwrap());
         assert!(!helper.contains("rm -rf \"$TARGET_APP\""));
     }
 
-    fn github_asset(name: &str) -> GitHubAsset {
-        GitHubAsset {
+    #[test]
+    fn updates_select_only_newer_stable_versions_in_numeric_order() {
+        let releases = ["release-v1.0.9", "release-v1.0.10", "pre-release-v2.0.0", "release-v3.0.0-rebuild", "release-v4.0.0"]
+            .map(|tag| GitHubRelease {
+                tag_name: tag.into(), name: None, body: None, draft: false,
+                prerelease: tag == "release-v4.0.0", assets: vec![],
+            });
+        assert_eq!(select_newer_release(&releases, "1.0.8").unwrap().1, "1.0.10");
+        assert!(select_newer_release(&releases, "1.0.10").is_none());
+    }
+
+    #[test]
+    fn windows_auto_update_requires_one_uploaded_nsis_exe_and_its_own_digest() {
+        let name = installer_name("windows", "x86_64").unwrap();
+        assert_eq!(name, "ClipAnchor_Windows_x64.exe");
+        let mut release = GitHubRelease {
+            tag_name: "release-v1.0.2".into(), name: None, body: None, draft: false, prerelease: false,
+            assets: vec![],
+        };
+        let asset = |name: &str| GitHubAsset {
             name: name.into(),
-            browser_download_url: format!(
-                "https://github.com/SELFEMO/ClipAnchor/releases/download/release-v0.7.5/{name}"
-            ),
-            size: Some(1024),
-        }
-    }
-
-    fn windows_package_score(name: &str) -> Option<i32> {
-        asset_score(
-            &github_asset(name),
-            &PlatformKind::Windows,
-            "x64",
-            "en-us",
-            &LinuxPackageKind::Deb,
-        )
-    }
-
-    #[test]
-    fn windows_auto_update_ignores_msi_and_accepts_nsis_exe() {
-        assert_eq!(windows_package_score("ClipAnchor_Windows_x64.msi"), None);
-        assert!(windows_package_score("ClipAnchor_Windows_x64.exe").is_some());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_selects_nsis_exe_even_when_msi_is_published() {
-        let selected = select_asset_for_current_system(&[
-            github_asset("ClipAnchor_Windows_x64.msi"),
-            github_asset("ClipAnchor_Windows_x64.exe"),
-        ])
-        .expect("NSIS EXE should be selected");
-        assert_eq!(selected.name, "ClipAnchor_Windows_x64.exe");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_selects_nsis_exe_when_it_is_the_only_windows_package() {
-        let selected = select_asset_for_current_system(&[github_asset("ClipAnchor_Windows_x64.exe")])
-            .expect("NSIS EXE should be selected");
-        assert_eq!(selected.name, "ClipAnchor_Windows_x64.exe");
+            browser_download_url: format!("https://github.com/SELFEMO/ClipAnchor/releases/download/release-v1.0.2/{name}"),
+            size: Some(1024), state: "uploaded".into(), digest: Some(format!("sha256:{}", "a".repeat(64))),
+        };
+        release.assets.push(asset("ClipAnchor_Windows_x64_en-US.msi"));
+        assert!(select_installer(&release, name).is_err());
+        release.assets.push(asset(name));
+        assert_eq!(select_installer(&release, name).unwrap().0.name, name);
+        release.assets[1].digest = None;
+        assert_eq!(select_installer(&release, name).unwrap_err(), "release_checksum_unavailable");
+        release.assets[1].state = "new".into();
+        assert_eq!(select_installer(&release, name).unwrap_err(), "asset_not_uploaded");
+        release.assets.push(asset(name));
+        assert_eq!(select_installer(&release, name).unwrap_err(), "asset_ambiguous");
     }
 
     #[cfg(windows)]

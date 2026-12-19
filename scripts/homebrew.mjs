@@ -5,61 +5,74 @@ import { pathToFileURL } from 'node:url';
 import { readCargoPackageVersion } from './app-version.mjs';
 
 const targets = [
-  { path: 'Casks/clipanchor.rb', template: 'cask', name: 'ClipAnchor_macOS_arm64.dmg' },
+  { path: 'Casks/clipanchor.rb', template: 'cask', name: 'ClipAnchor_macOS_#{arch}.dmg' },
   { path: 'Formula/clipanchor.rb', template: 'formula', name: 'ClipAnchor_Linux_x64.deb' }
 ];
 const downloadBase = 'https://github.com/SELFEMO/ClipAnchor/releases/download/';
 
-function parseTag(tag) {
-  const match = /^release-v(\d+\.\d+\.\d+)(-rebuild)?$/.exec(tag);
-  if (!match) throw new Error('Expected release-vX.Y.Z with an optional -rebuild suffix.');
-  const version = match[1];
-  const rebuild = Boolean(match[2]);
-  return { version, rebuild, order: [...version.split('.').map(Number), Number(rebuild)] };
-}
-
 export function selectRelease(release, cargoVersion, current) {
   const tag = release.tag_name;
   if (release.draft || release.prerelease || tag.startsWith('pre-release-v')) return null;
-  const { version, rebuild, order } = parseTag(tag);
-  if (version !== cargoVersion) throw new Error('Release tag does not match Cargo.toml.');
+  if (!/^release-v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(tag)) throw new Error('Expected release-vX.Y.Z.');
+  if (tag !== 'release-v' + cargoVersion) throw new Error('Release tag does not match Cargo.toml.');
 
+  const order = cargoVersion.split('.').map(Number);
   const packages = [];
   for (const { path, template, name } of targets) {
-    const asset = release.assets.find(item => item.name === name);
-    if (!asset) continue;
-
+    const names = template === 'cask' ? ['arm64', 'x64'].map(arch => name.replace('#{arch}', arch)) : [name];
     const recipe = current[path];
-    let sameVersion = false;
+    let pinned = [];
     if (recipe !== undefined) {
+      const version = recipe.match(/^  version "(\d+\.\d+\.\d+)"$/m)?.[1];
       const url = recipe.match(/^  url "([^"]+)"$/m)?.[1];
-      if (!url?.startsWith(downloadBase) || !url.endsWith('/' + name)) {
-        throw new Error('Unexpected download URL in ' + path);
+      const base = downloadBase + 'release-v' + version + '/';
+      if (!version || (url !== base + name && url !== base + names[0])) {
+        throw new Error('Unexpected version or download URL in ' + path);
       }
-      const previous = parseTag(url.slice(downloadBase.length, -name.length - 1)).order;
+      const previous = version.split('.').map(Number);
       const difference = order.findIndex((part, index) => part !== previous[index]);
       if (difference !== -1 && order[difference] < previous[difference]) continue;
-      sameVersion = difference === -1;
+      if (difference === -1) {
+        // The first dual-arch sync must preserve the original ARM-only cask digest.
+        pinned = url === base + names[0]
+          ? [recipe.match(/^  sha256 "([a-f0-9]{64})"$/m)?.[1]]
+          : [recipe.match(/^  sha256 arm:\s+"([a-f0-9]{64})",$/m)?.[1],
+             recipe.match(/^\s+intel:\s+"([a-f0-9]{64})"$/m)?.[1]];
+      }
     }
-    const sha = asset.digest?.match(/^sha256:([a-f0-9]{64})$/i)?.[1].toLowerCase();
-    if (asset.state !== 'uploaded' || !sha) throw new Error('Invalid asset or GitHub SHA-256 for ' + name);
-    if (sameVersion && !recipe.includes('  sha256 "' + sha + '"')) {
-      throw new Error('Asset changed under the same release tag: ' + name);
-    }
-    packages.push({ path, template, name, sha });
+
+    const hashes = names.map((assetName, index) => {
+      const matches = release.assets.filter(asset => asset.name === assetName);
+      if (matches.length > 1) throw new Error('Duplicate release asset: ' + assetName);
+      const asset = matches[0];
+      if (!asset || asset.state !== 'uploaded') {
+        console.log(assetName + (asset ? ' is not fully uploaded' : ' is missing') + '. Keeping ' + path);
+        return null;
+      }
+      if (asset.browser_download_url !== downloadBase + tag + '/' + assetName) {
+        throw new Error('Unexpected release URL for ' + assetName);
+      }
+      const sha = typeof asset.digest === 'string' && asset.digest.match(/^sha256:([a-fA-F0-9]{64})$/)?.[1].toLowerCase();
+      if (!sha) throw new Error('Missing or invalid GitHub SHA-256 digest for ' + assetName);
+      if (index < pinned.length && pinned[index] !== sha) {
+        throw new Error('Asset changed under the same release tag: ' + assetName);
+      }
+      return sha;
+    });
+    if (hashes.every(Boolean)) packages.push({ path, template, name, hashes });
   }
-  if (!packages.length) return null;
-  return { tag, version, rebuild, packages };
+  return packages.length ? { tag, version: cargoVersion, packages } : null;
 }
 
-export function renderRecipes({ tag, version, rebuild, packages }) {
+export function renderRecipes({ tag, version, packages }) {
   const recipes = {};
-  for (const { path, template, name, sha } of packages) {
-    recipes[path] = readFileSync('.github/homebrew/' + template + '.rb.in', 'utf8')
+  for (const { path, template, name, hashes } of packages) {
+    const source = readFileSync('.github/homebrew/' + template + '.rb.in', 'utf8')
       .replace('@URL@', downloadBase + tag + '/' + name)
-      .replace('@SHA256@', sha)
-      .replace('@VERSION@', rebuild && template === 'cask' ? version + ',1' : version)
-      .replace('@REVISION@', rebuild ? '\n  revision 1' : '');
+      .replace('@VERSION@', version);
+    recipes[path] = template === 'cask'
+      ? source.replace('@ARM_SHA256@', hashes[0]).replace('@INTEL_SHA256@', hashes[1])
+      : source.replace('@SHA256@', hashes[0]);
   }
   return recipes;
 }
