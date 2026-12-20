@@ -60,6 +60,22 @@ pub struct ShortcutConflictPayload {
     pub source: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockVisibility {
+    Always,
+    WhenOpen,
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterCopyBehavior {
+    Smart,
+    KeepOpen,
+    Hide,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -74,6 +90,9 @@ pub struct AppSettings {
     pub locale: String,
     pub theme: String,
     pub ui_scale_percent: u32,
+    pub dock_visibility: DockVisibility,
+    pub after_copy_behavior: AfterCopyBehavior,
+    pub auto_light_mode_enabled: bool,
     pub light_mode_minutes: u64,
     pub auto_hide_actions: bool,
     pub auto_destroy_seconds: u64,
@@ -117,6 +136,9 @@ impl Default for AppSettings {
             locale: "auto".into(),
             theme: "system".into(),
             ui_scale_percent: 100,
+            dock_visibility: DockVisibility::Always,
+            after_copy_behavior: AfterCopyBehavior::Smart,
+            auto_light_mode_enabled: false,
             light_mode_minutes: 5,
             auto_hide_actions: true,
             auto_destroy_seconds: 3,

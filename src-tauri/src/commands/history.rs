@@ -102,20 +102,19 @@ pub fn toggle_record_pin(id: String, pinned: bool, app: AppHandle, state: State<
 #[tauri::command]
 pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
     app_log::info(&state.paths, "history", format!("manual text record requested; favorite: {}", pinned));
-    let normalized = text.trim().to_string();
-    if normalized.is_empty() {
+    if text.trim().is_empty() {
         return Err("Text cannot be empty".into());
     }
     let item = ClipItem {
         id: Uuid::new_v4().to_string(),
         kind: ClipKind::Text,
-        summary: normalized.chars().take(200).collect(),
-        text_content: Some(normalized.clone()),
+        summary: text.chars().take(200).collect(),
         image_path: None,
         file_paths: Vec::new(),
-        bytes: normalized.as_bytes().len() as i64,
+        bytes: text.len() as i64,
         created_at: Utc::now().to_rfc3339(),
-        content_hash: clipboard_service::content_hash_for_bytes("text", normalized.as_bytes()),
+        content_hash: clipboard_service::content_hash_for_bytes("text", text.as_bytes()),
+        text_content: Some(text),
         is_pinned: pinned,
     };
     // 新增文本是否收藏由前端工作区决定，是为了让收藏夹内创建的内容立即拥有收藏保护状态。
@@ -131,14 +130,13 @@ pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: Sta
 #[tauri::command]
 pub fn update_text_record(id: String, text: String, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
     app_log::info(&state.paths, "history", format!("text record update requested: {}", id));
-    let normalized = text.trim().to_string();
-    if normalized.is_empty() {
+    if text.trim().is_empty() {
         return Err("Text cannot be empty".into());
     }
     // 只允许编辑文本型记录，是为了避免破坏图片资源路径或文件列表的有效性校验。
     // Only text records are editable so image resource paths and file lists remain valid for integrity checks.
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
-    let outcome = database::update_text_with_merge(&state.paths, &id, &normalized)?;
+    let outcome = database::update_text_with_merge(&state.paths, &id, &text)?;
     resource_store::refresh_cached_record_locked(&state, &outcome.record, &outcome.merged_ids)?;
     resource_store::cleanup_after_commit(&state, &outcome.retired);
     notify_record(&app, &outcome.record, outcome.merged_ids);
@@ -286,8 +284,7 @@ pub fn get_popup_item(id: String, state: State<'_, AppState>) -> Result<PopupIte
 }
 
 fn edit_popup_text_locked(state: &AppState, id: &str, text: &str) -> Result<(PopupItemPayload, resource_store::RecordUpdated), String> {
-    let text = text.trim();
-    if text.is_empty() { return Err("Text cannot be empty".into()); }
+    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
     let event = if let Some(source) = popup_source(state, id)? {
         let outcome = database::update_text_with_merge(&state.paths, &source, text)?;
         resource_store::refresh_cached_record_locked(state, &outcome.record, &outcome.merged_ids)?;

@@ -50,7 +50,7 @@ This table is a compact release checklist. Re-test long-running background behav
 | Single instance | Relaunching ClipAnchor activates and foregrounds the existing main window instead of leaving another long-running process. |
 | History | Local SQLite history with search, type filters, text editing, single delete, batch delete, and pin-from-history. |
 | Favorites | Favorite items are shown separately and remain in normal history; normal cleanup keeps them by default. |
-| Privacy filter | Off, light, and smart modes; light mode uses local rules to detect common sensitive-content patterns. |
+| Privacy filter | Off by default. Light checks copied text and file paths and skips potentially sensitive content. |
 | Shortcuts | Global actions for the pin service, history service, main window, Lite mode, and theme on Windows and macOS; the setting is hidden on Linux. |
 | Data tools | Import/export JSON or metadata-complete CSV history, clean records by age, show the database location, and manage rotated runtime logs. |
 | Appearance | Dark, light, and system themes, UI scale, popup scale, transient scrollbars, and animation controls. |
@@ -219,9 +219,15 @@ Linux autostart entries are written to `$XDG_CONFIG_HOME/autostart/clipanchor.de
 1. Start ClipAnchor and make sure **Pin Service** and **History Service** are enabled.
 2. Copy text, images, or files to create compact desktop popups.
 3. Select **Pin** to keep a popup above other windows and reveal actions such as **Copy** and **Unpin**.
-4. Search history on the Clipboard page, favorite important records, edit text entries, or pin an existing record again.
+4. On **Clipboard** or **Favorites**, use the fixed top bar to search the current list or select **Add text**. Text added from **Favorites** is automatically favorited. Use the record cards to favorite items, edit text, or pin items again.
 5. Use Settings to adjust theme, language, scale, privacy filtering, auto-destroy delay, cleanup behavior, and shortcuts on supported platforms. Linux hides shortcut and popup-position controls.
 6. After enabling launch at startup, ClipAnchor signs in silently in Lite mode. Double-click the tray icon or choose **Show ClipAnchor** to restore the main window; Windows and macOS can also use the configured shortcut.
+
+**Find and copy a record.** On Windows and macOS, the global main-window shortcut selects the current search text on **Clipboard** or **Favorites** and preserves filters and checked items. Use ↑ or ↓ to choose a result and press Enter to copy. Settings inputs and open dialogs keep focus. Under **Main window after copying**, the default **Smart** setting hides the window after a successful copy only if you brought it up with the global shortcut. Choose **Keep open** or **Always hide** for a consistent action. These settings also apply to double-clicking a record and using its copy button.
+
+**Close or quit on macOS.** The red button or ⌘W in the main window hides it and leaves background services running. Press ⌘Q or quit from the sidebar or tray to exit. **Dock icon** defaults to **Always show**. You can also choose **Hide when the main window closes** or **Always hide**. Minimizing leaves the window open. When the Dock icon is hidden, use the menu bar icon or global shortcut to bring the window back.
+
+**Enter Lite automatically.** This option is off by default under **Settings → Sizing and timing**. Once enabled, Lite starts after the main window stays out of focus for 5 minutes. You can adjust the delay from 1 to 180 minutes. Refocusing or closing the window cancels the timer. Editing text or having unsaved settings prevents automatic entry. Lite temporarily hides the macOS Dock icon. Reopening the main window restores your Dock preference.
 
 ## Extension language packs
 

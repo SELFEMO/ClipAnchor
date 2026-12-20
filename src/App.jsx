@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Activity, CheckCircle2, ClipboardList, Download, Info, Loader2, LogOut, Maximize2, Minus, Moon, RefreshCw, Settings, Sparkles, Star, Sun, X } from 'lucide-react';
+import { Activity, CheckCircle2, ClipboardList, Copy, Download, Info, Loader2, LogOut, Minus, Moon, RefreshCw, Settings, Sparkles, Square, Star, Sun, TriangleAlert, X } from 'lucide-react';
 import { api } from './api.js';
 import { acceptSettings } from './settingsState.js';
 import { updateAction } from './updateState.js';
@@ -34,6 +34,15 @@ function humanBytes(value) {
 }
 
 
+function RuntimeWarning({ children, error }) {
+  return (
+    <p className={error ? 'runtime-warning is-error' : 'runtime-warning'} role="alert">
+      <TriangleAlert size={17} aria-hidden="true" />
+      <span>{children}</span>
+    </p>
+  );
+}
+
 function updateDialogCopy(t, status) {
   const key = status?.status || 'checking';
   if (key === 'checking') {
@@ -43,24 +52,25 @@ function updateDialogCopy(t, status) {
     return { icon: Download, busy: true, title: t('updateDownloadingTitle'), message: t('updateDownloadingMessage'), detail: t('updateDownloadingDetail') };
   }
   if (key === 'downloaded') {
-    return { icon: CheckCircle2, title: t('updateReadyTitle'), message: t('updateReadyMessage'), detail: t('updateReadyDetail') };
+    return { icon: CheckCircle2, tone: 'is-success', title: t('updateReadyTitle'), message: t('updateReadyMessage'), detail: t('updateReadyDetail') };
   }
   if (key === 'installing') {
     return { icon: Loader2, busy: true, title: t('updateInstallingTitle'), message: t('updateInstallingMessage'), detail: t('updateInstallingDetail') };
   }
   if (key === 'no_update') {
-    return { icon: CheckCircle2, title: t('updateNoUpdateTitle'), message: t('updateNoUpdateMessage'), detail: t('updateNoUpdateDetail') };
+    return { icon: CheckCircle2, tone: 'is-success', title: t('updateNoUpdateTitle'), message: t('updateNoUpdateMessage'), detail: t('updateNoUpdateDetail') };
   }
   if (key === 'asset_unavailable') {
-    return { icon: Info, title: t('updateAssetUnavailableTitle'), message: t('updateAssetUnavailableMessage'), detail: t('updateAssetUnavailableDetail') };
+    return { icon: Info, tone: 'is-warning', title: t('updateAssetUnavailableTitle'), message: t('updateAssetUnavailableMessage'), detail: t('updateAssetUnavailableDetail') };
   }
   if (key === 'update_available' || key === 'manual_update') {
     return { icon: Download, title: t('updateAvailableTitle'), message: t('updateAvailableMessage'), detail: t('updateAvailableDetail') };
   }
   if (key === 'update_failed') {
-    return { icon: Info, title: t('updateFailedTitle'), message: t('updateFailedMessage'), detail: t('updateFailedDetail') };
+    return { icon: Info, tone: 'is-error', title: t('updateFailedTitle'), message: t('updateFailedMessage'), detail: t('updateFailedDetail') };
   }
-  return { icon: Info, title: t('updatePlaceholderTitle'), message: t('updatePlaceholderMessage') };
+  const installed = status?.message === 'update_install_succeeded';
+  return { icon: installed ? CheckCircle2 : Info, tone: installed ? 'is-success' : 'is-info', title: t('updatePlaceholderTitle'), message: t('updatePlaceholderMessage') };
 }
 
 function UpdateStatusDialog({ t, status, onClose, onInstall }) {
@@ -81,8 +91,9 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
   const Icon = copy.icon || Info;
   const downloaded = Number(status?.downloaded_bytes || 0);
   const total = Number(status?.total_bytes || 0);
-  const progress = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
-  const showProgress = ['checking', 'downloading', 'installing'].includes(status?.status);
+  const progress = status?.status === 'downloading' && total > 0
+    ? Math.min(100, Math.round((downloaded / total) * 100))
+    : null;
   const action = updateAction(status);
   const showInstall = Boolean(action);
   const primaryLabel = action === 'install' ? t('updateInstallNow') : action === 'download' ? t('updateManualDownload') : t('ok');
@@ -98,18 +109,20 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
   return (
     <div className="soft-modal-backdrop update-placeholder-backdrop" role="presentation" onMouseDown={copy.busy ? undefined : onClose}>
       <section className="soft-modal-card update-placeholder-card update-status-card" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
-        <span className={`settings-dialog-icon update-placeholder-icon ${copy.busy ? 'is-spinning' : ''}`}><Icon size={19} /></span>
+        <span className={`settings-dialog-icon update-placeholder-icon ${copy.busy ? 'is-spinning' : copy.tone || 'is-info'}`}><Icon size={19} /></span>
         <div className="settings-dialog-copy update-placeholder-copy update-status-copy">
           <strong>{copy.title}</strong>
           <p>{copy.message}</p>
           {resultMessage ? <p role="status">{resultMessage}</p> : null}
           {copy.detail && !resultMessage ? <p className="update-placeholder-note">{copy.detail}</p> : null}
-          {showProgress ? (
-            <div className={`update-progress ${total > 0 ? 'is-determinate' : 'is-indeterminate'}`}>
-              <span style={{ width: total > 0 ? `${progress}%` : undefined }} />
-            </div>
+          {progress !== null ? (
+            <>
+              <div className="update-progress">
+                <span style={{ width: `${progress}%` }} />
+              </div>
+              <p className="update-size-line">{humanBytes(downloaded) || '0 B'} / {humanBytes(total)}</p>
+            </>
           ) : null}
-          {total > 0 ? <p className="update-size-line">{humanBytes(downloaded) || '0 B'} / {humanBytes(total)}</p> : null}
           {metaRows.length ? (
             <div className="update-meta-grid">
               {metaRows.map(([label, value]) => (
@@ -136,8 +149,9 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
   );
 }
 
-function AppTitlebar({ t }) {
+function AppTitlebar({ t, isWindowMaximized }) {
   const actionLockRef = useMemo(() => ({ active: false }), []);
+  const resizeLabel = t(isWindowMaximized ? 'restore' : 'maximize');
 
   async function runWindowAction(action, fallback) {
     if (actionLockRef.active) return;
@@ -179,16 +193,13 @@ function AppTitlebar({ t }) {
   }
 
   return (
-    <header className="native-titlebar" data-tauri-drag-region>
-      <div className="native-titlebar-drag" data-tauri-drag-region />
-      <div className="native-window-controls" aria-label="Window controls">
-        {/* 主窗口顶部不再展示应用名称，避免形成突兀的系统标题栏感；右上角仅保留一组轻量悬浮控制按钮。 */}
-        {/* The main window no longer shows the app name at the top, avoiding a harsh system-titlebar feel while keeping only lightweight floating controls. */}
-        <button {...windowButtonProps(() => api.minimizeWindow(), () => getCurrentWindow().minimize())} title={t('minimize') || 'Minimize'} aria-label={t('minimize') || 'Minimize'}><Minus size={14} /></button>
-        <button {...windowButtonProps(() => api.toggleMaximizeWindow(), () => getCurrentWindow().toggleMaximize())} title={t('maximize') || 'Maximize'} aria-label={t('maximize') || 'Maximize'}><Maximize2 size={13} /></button>
-        <button className="close-control" {...windowButtonProps(() => api.closeMainWindow(), () => getCurrentWindow().close())} title={t('close') || 'Close'} aria-label={t('close') || 'Close'}><X size={14} /></button>
-      </div>
-    </header>
+    <div className="native-window-controls" aria-label="Window controls">
+      <button {...windowButtonProps(() => api.minimizeWindow(), () => getCurrentWindow().minimize())} title={t('minimize') || 'Minimize'} aria-label={t('minimize') || 'Minimize'}><Minus size={14} /></button>
+      <button {...windowButtonProps(() => api.toggleMaximizeWindow(), () => getCurrentWindow().toggleMaximize())} title={resizeLabel} aria-label={resizeLabel}>
+        {isWindowMaximized ? <Copy size={13} /> : <Square size={13} />}
+      </button>
+      <button className="close-control" {...windowButtonProps(() => api.closeMainWindow('regular'), () => getCurrentWindow().close())} title={t('close') || 'Close'} aria-label={t('close') || 'Close'}><X size={14} /></button>
+    </div>
   );
 }
 
@@ -205,6 +216,13 @@ function MainApp({ route }) {
   const [actionError, setActionError] = useState('');
   const applySettings = (settings) => setBoot((current) => current ? { ...current, settings: acceptSettings(current.settings, settings) } : current);
   const [tab, setTab] = useState('clipboard');
+  const [titlebarContent, setTitlebarContent] = useState(null);
+  const [shortcutActivation, setShortcutActivation] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const liteTimerRef = useRef(null);
+  const mainHiddenRef = useRef(false);
+  const autoLite = boot?.settings.auto_light_mode_enabled;
+  const liteMinutes = boot?.settings.light_mode_minutes;
   const [refreshKey, setRefreshKey] = useState(0);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState(null);
@@ -252,7 +270,10 @@ function MainApp({ route }) {
           .catch((error) => console.error('ClipAnchor update prompt consumption failed:', error));
       }
     });
-    const activationUnlistenPromise = listen('clipanchor-main-window-activated', async () => {
+    const activationUnlistenPromise = listen('clipanchor-main-window-activated', async (event) => {
+      mainHiddenRef.current = false;
+      window.clearTimeout(liteTimerRef.current);
+      setShortcutActivation(event.payload);
       try {
         // 主界面从长时间轻量模式恢复时主动重新拉取基础状态，是为了避免隐藏期间的设置、更新和历史变更让界面停留在旧快照。
         // When the main UI returns from a long Lite-mode session, refreshing bootstrap state prevents settings, update, and history views from showing stale snapshots.
@@ -278,6 +299,34 @@ function MainApp({ route }) {
       activationUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    if (!autoLite || editing) return;
+    const cancelTimer = () => window.clearTimeout(liteTimerRef.current);
+    const onFocus = () => {
+      mainHiddenRef.current = false;
+      cancelTimer();
+    };
+    const onBlur = () => {
+      if (mainHiddenRef.current) return;
+      cancelTimer();
+      liteTimerRef.current = window.setTimeout(() => {
+        api.closeMainWindow('lite').catch((error) => setActionError(String(error)));
+      }, liteMinutes * 60_000);
+    };
+    const hidden = listen('clipanchor-main-window-hidden', () => {
+      mainHiddenRef.current = true;
+      cancelTimer();
+    });
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      cancelTimer();
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      hidden.then((off) => off());
+    };
+  }, [autoLite, liteMinutes, editing]);
 
   useEffect(() => {
     if (route.view === 'popup') return undefined;
@@ -339,7 +388,7 @@ function MainApp({ route }) {
       // Command+W is the macOS convention for closing the current window; ClipAnchor maps it to hiding the main UI while keeping monitoring, tray, and shortcuts alive.
       event.preventDefault();
       event.stopPropagation();
-      api.closeMainWindow().catch((error) => console.error('ClipAnchor Command+W hide failed:', error));
+      api.closeMainWindow('regular').catch((error) => console.error('ClipAnchor Command+W hide failed:', error));
     }
     window.addEventListener('keydown', handleCommandW, true);
     return () => {
@@ -351,7 +400,7 @@ function MainApp({ route }) {
     return <PopupWindow id={route.id} />;
   }
 
-
+  const t = createTranslator(boot?.settings.locale ?? 'auto', languagePacks);
   if (!boot) {
     return (
       <main className={`boot-screen ${activeThemeClass}`}>
@@ -360,12 +409,16 @@ function MainApp({ route }) {
           <Sparkles size={30} />
         </div>
         <p>ClipAnchor</p>
-        {bootError ? <div role="alert"><p>{bootError}</p><button onClick={() => window.location.reload()}>Retry</button></div> : null}
+        {bootError ? (
+          <div className="boot-error" role="alert">
+            <p>{bootError}</p>
+            <button className="primary-button" onClick={() => window.location.reload()}>{t('retry')}</button>
+          </div>
+        ) : null}
       </main>
     );
   }
 
-  const t = createTranslator(boot.settings.locale, languagePacks);
   const themeClass = activeThemeClass;
   const uiScale = Math.min(2, Math.max(0.5, Number(boot.settings.ui_scale_percent || 100) / 100));
   const motionClass = boot.settings.animation_mode === 'performance' ? 'motion-performance' : 'motion-elegant';
@@ -443,12 +496,12 @@ function MainApp({ route }) {
     await api.quitApp();
   }
 
-  const pageTitle = tab === 'favorites' ? t('favoritesTitle') : (tab === 'clipboard' ? t('clipboardTitle') : t('settingsTitle'));
-  const PageIcon = tab === 'favorites' ? Star : (tab === 'clipboard' ? ClipboardList : Settings);
+  const isMacOS = boot.capabilities.platform === 'macos';
+  const hideAfterCopy = boot.settings.after_copy_behavior === 'hide'
+    || (boot.settings.after_copy_behavior === 'smart' && shortcutActivation);
   const privacyMode = boot.settings.privacy_filter_mode === 'light' ? 'light' : 'off';
-  const privacyStatus = boot.settings.clipboard_paused
-    ? t('clipboardPaused')
-    : (privacyMode === 'off' ? t('privacyOff') : `${t('privacyOn')} · ${t('privacyLightMode')}`);
+  const privacyStatus = privacyMode === 'off' ? t('privacyOff') : `${t('privacyOn')} · ${t('privacyLightMode')}`;
+  const pinRunning = !boot.settings.clipboard_paused && boot.settings.pin_service_enabled;
   // 侧边栏快捷键徽标只在后端声明支持时显示，并使用平台化键名，避免 Linux 暴露无效入口或 macOS 用户误认 Ctrl。
   // The sidebar shortcut badge appears only when the backend declares support and uses platform-aware labels, avoiding an invalid Linux entry and Ctrl confusion on macOS.
   const globalShortcutsSupported = boot.capabilities?.global_shortcuts_supported !== false;
@@ -457,8 +510,14 @@ function MainApp({ route }) {
     : [];
 
   return (
-    <main className={`app-shell codex-shell ${themeClass} ${motionClass} ${isWindowMaximized ? 'window-maximized' : ''}`} style={{ '--ui-scale': uiScale }}>
-      <AppTitlebar t={t} />
+    <main className={`app-shell codex-shell ${isMacOS ? 'platform-macos' : ''} ${themeClass} ${motionClass} ${isWindowMaximized ? 'window-maximized' : ''}`} style={{ '--ui-scale': uiScale }}>
+      <header className="native-titlebar" data-tauri-drag-region>
+        <div className="native-titlebar-drag" data-tauri-drag-region />
+        <div className="titlebar-content" ref={setTitlebarContent} data-tauri-drag-region>
+          {tab === 'settings' && <h1 className="settings-title">{t('settingsTitle')}</h1>}
+        </div>
+        {!isMacOS && <AppTitlebar t={t} isWindowMaximized={isWindowMaximized} />}
+      </header>
       <section className="codex-frame">
         <aside className="codex-sidebar">
           <div className="brand-lockup">
@@ -467,15 +526,6 @@ function MainApp({ route }) {
               <strong>ClipAnchor</strong>
               <span>{t('portableNative')}</span>
             </div>
-          </div>
-
-          <div className="status-card">
-            <div className="status-row">
-              <Activity size={16} />
-              <span>{boot.settings.pin_service_enabled ? t('pinRunning') : t('pinPaused')}</span>
-              <i className={boot.settings.pin_service_enabled ? 'status-dot on' : 'status-dot'} />
-            </div>
-            <p>{privacyStatus}</p>
           </div>
 
           <nav className="rail-tabs" aria-label="Primary navigation">
@@ -493,12 +543,20 @@ function MainApp({ route }) {
             </button>
           </nav>
 
+          <div className="status-card">
+            <div className="status-row">
+              <Activity size={16} />
+              <span>{boot.settings.clipboard_paused ? t('clipboardPaused') : t(pinRunning ? 'pinRunning' : 'pinPaused')}</span>
+              <i className={pinRunning ? 'status-dot on' : 'status-dot'} />
+            </div>
+            <p>{privacyStatus}</p>
+          </div>
+
           <div className="sidebar-footer">
             {globalShortcutsSupported ? (
               <div className="shortcut-hint">{pinServiceShortcutTokens.map((token) => <kbd key={token}>{token}</kbd>)}<span>{t('pinService')}</span></div>
             ) : null}
-            <div className="sidebar-action-row sidebar-action-row-split">
-              <div className="sidebar-left-actions">
+            <div className="sidebar-action-row">
               <button className="square-icon-button" onClick={toggleTheme} title={isDark ? t('light') : t('dark')} aria-label={isDark ? t('light') : t('dark')}>
                 {isDark ? <Sun size={17} /> : <Moon size={17} />}
               </button>
@@ -506,7 +564,6 @@ function MainApp({ route }) {
                 <RefreshCw size={17} />
                 {updateStatus?.attention_required ? <span className="update-attention-dot" aria-hidden="true" /> : null}
               </button>
-              </div>
               <button className="square-icon-button danger-exit" onClick={quitApp} title={t('quitApp')} aria-label={t('quitApp')}>
                 <LogOut size={17} />
               </button>
@@ -515,25 +572,22 @@ function MainApp({ route }) {
         </aside>
 
         <section className="codex-main">
-          <header className="workspace-header compact-workspace-header">
-            {/* 页面外壳只保留统一的图标与名词型标题，是为了消除重复说明并让三个主页面在相同位置形成稳定的导航锚点。 */}
-            {/* The page shell keeps only a consistent icon and noun-style title so repeated explanations disappear and all three main views share one stable navigation anchor. */}
-            <div className="workspace-heading">
-              <span className="workspace-heading-icon" aria-hidden="true"><PageIcon size={18} strokeWidth={1.8} /></span>
-              <h1>{pageTitle}</h1>
-            </div>
-          </header>
-
           <div className="content-surface">
-            {(boot.startup_issues || []).map((issue, index) => <p className="runtime-warning" role="alert" key={index}>{issue}</p>)}
-            {boot.settings.credential_warning ? <p className="runtime-warning" role="alert">{boot.settings.credential_warning}</p> : null}
-            {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
-            {tab === 'clipboard' ? (
-              <ClipboardPage t={t} refreshKey={refreshKey} mode="clipboard" />
-            ) : tab === 'favorites' ? (
-              <ClipboardPage t={t} refreshKey={refreshKey} mode="favorites" />
+            {(boot.startup_issues || []).map((issue, index) => <RuntimeWarning key={index}>{issue}</RuntimeWarning>)}
+            {boot.settings.credential_warning ? <RuntimeWarning>{boot.settings.credential_warning}</RuntimeWarning> : null}
+            {actionError ? <RuntimeWarning error>{actionError}</RuntimeWarning> : null}
+            {tab !== 'settings' ? (
+              <ClipboardPage
+                t={t}
+                refreshKey={refreshKey}
+                mode={tab}
+                titlebarContent={titlebarContent}
+                updateDialogOpen={updateDialogOpen}
+                hideAfterCopy={hideAfterCopy}
+                onEditingChange={setEditing}
+              />
             ) : (
-              <SettingsPage t={t} boot={boot} onBootChange={setBoot} updateStatus={updateStatus} onCheckUpdate={checkUpdate} languagePacks={languagePacks} onLanguagePacksChange={setLanguagePacks} />
+              <SettingsPage t={t} boot={boot} onBootChange={setBoot} onEditingChange={setEditing} updateStatus={updateStatus} onCheckUpdate={checkUpdate} languagePacks={languagePacks} onLanguagePacksChange={setLanguagePacks} />
             )}
           </div>
         </section>

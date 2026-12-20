@@ -62,5 +62,5 @@ export const api = {
   quitApp: () => invoke('quit_app'),
   minimizeWindow: () => invoke('minimize_window'),
   toggleMaximizeWindow: () => invoke('toggle_maximize_window'),
-  closeMainWindow: () => invoke('close_main_window'),
+  closeMainWindow: (reason) => invoke('close_main_window', { reason }),
 };

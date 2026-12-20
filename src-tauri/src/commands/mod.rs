@@ -126,6 +126,9 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
     *guard = next.clone();
     drop(guard);
     drop(_storage);
+    if previous.dock_visibility != next.dock_visibility {
+        crate::window_control::apply_open_dock_policy(&app, next.dock_visibility);
+    }
     emit_settings(&app, &next);
     Ok(next)
 }

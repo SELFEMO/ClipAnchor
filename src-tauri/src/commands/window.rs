@@ -1,5 +1,4 @@
-use crate::app_log;
-use crate::models::AppState;
+use crate::window_control::HideReason;
 use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "windows")]
@@ -40,13 +39,8 @@ pub fn toggle_maximize_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn close_main_window(app: AppHandle) -> Result<(), String> {
-    if let Some(state) = app.try_state::<AppState>() {
-        app_log::info(&state.paths, "window", "main window close button requested Lite mode hide");
-    }
-    // 关闭按钮只隐藏主界面而不销毁 WebView，是为了保证长时间轻量模式后仍能从托盘或快捷键稳定唤醒同一个主界面。
-    // The close button only hides the main UI instead of destroying the WebView so tray and shortcut wake-ups remain reliable after long Lite-mode sessions.
-    crate::window_control::hide_main_window(&app)
+pub fn close_main_window(app: AppHandle, reason: HideReason) -> Result<(), String> {
+    crate::window_control::hide_main_window(&app, reason)
 }
 
 #[tauri::command]

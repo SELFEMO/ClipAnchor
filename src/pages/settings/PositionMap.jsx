@@ -72,7 +72,7 @@ export function PositionMap({ settings, t, onSave }) {
 
   return (
     <div className="position-map-card">
-      {error ? <p role="alert" className="runtime-warning">{error}</p> : null}
+      {error ? <p role="alert" className="runtime-warning is-error">{error}</p> : null}
       <div className="position-map-copy compact-title-help">
         <strong>{t('positionMapTitle')}</strong>
         <HelpTip text={t('positionMapHint')} />

@@ -17,7 +17,7 @@ pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(state) = app.try_state::<crate::models::AppState>() { app_log::info(&state.paths, "tray", "show menu clicked"); }
                 // 托盘菜单统一走强激活入口，是为了修复 Windows 上 show 成功但窗口仍停在后台的问题。
                 // The tray menu uses the strong activation path to fix Windows cases where show succeeds but the window stays behind other apps.
-                let _ = crate::window_control::activate_main_window(app);
+                let _ = crate::window_control::activate_main_window(app, false);
             }
             "privacy" | "pause" => {
                 if let Some(state) = app.try_state::<crate::models::AppState>() {
@@ -51,7 +51,7 @@ pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
                     if let Some(state) = tray.app_handle().try_state::<crate::models::AppState>() { app_log::info(&state.paths, "tray", "left click activated main window"); }
                     // 托盘左键/双击都可能由系统合并为点击事件，因此这里也使用同一个强激活入口。
                     // Left click and double click can be coalesced by the OS, so this uses the same strong activation path.
-                    let _ = crate::window_control::activate_main_window(tray.app_handle());
+                    let _ = crate::window_control::activate_main_window(tray.app_handle(), false);
                 }
                 // 不能在右键弹出菜单的同一帧重建菜单，否则 Windows 会先打开旧菜单再因句柄替换而立即关闭。
                 // Do not rebuild the menu on the same frame as a right-click, because Windows can open the old menu and then close it when its handle is replaced.

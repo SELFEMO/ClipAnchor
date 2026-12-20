@@ -1,8 +1,9 @@
 import { Clock3, FolderOpen, Palette, RefreshCw, RotateCcw, Trash2, TriangleAlert } from 'lucide-react';
-import { DropdownSelect, Segmented, selectPortablePath, SettingName, Stepper } from './widgets.jsx';
+import { DropdownSelect, Segmented, selectPortablePath, SettingName, Stepper, Switch } from './widgets.jsx';
 
 export function AppearanceSection({
   t,
+  isMacOS,
   settings,
   update,
   chooseLocale,
@@ -41,8 +42,36 @@ export function AppearanceSection({
         <div className="appearance-controls">
           <div className="appearance-basic-grid">
             <div className="control-row language-control-row appearance-language-card"><SettingName help={t('helpLanguage')}>{t('language')}</SettingName><Segmented className="language-segmented" value={['auto', 'en', 'zh'].includes(settings.locale) ? settings.locale : ''} onChange={chooseLocale} options={coreLanguageOptions} /></div>
-            <label className="control-row appearance-theme-card"><SettingName help={t('helpTheme')}>{t('theme')}</SettingName><Segmented value={settings.theme} onChange={(v) => update({ theme: v }).catch((error) => showSettingsAlert(t('theme'), String(error)))} options={[{ value: 'system', label: t('system') }, { value: 'dark', label: t('dark') }, { value: 'light', label: t('light') }]} /></label>
+            <label className="control-row appearance-theme-card"><SettingName help={t('helpTheme')}>{t('theme')}</SettingName><Segmented value={settings.theme} onChange={(v) => update({ theme: v }).catch((error) => showSettingsAlert(t('theme'), String(error), 'error'))} options={[{ value: 'system', label: t('system') }, { value: 'dark', label: t('dark') }, { value: 'light', label: t('light') }]} /></label>
             <label className="control-row appearance-animation-card"><SettingName help={t('helpAnimation')}>{t('animation')}</SettingName><Segmented value={settings.animation_mode} onChange={(v) => update({ animation_mode: v })} options={[{ value: 'elegant', label: t('elegant') }, { value: 'performance', label: t('performance') }]} /></label>
+          </div>
+          {isMacOS && (
+            <div className="setting-row window-preference">
+              <SettingName help={t('helpDockVisibility')}>{t('dockVisibility')}</SettingName>
+              <DropdownSelect
+                value={settings.dock_visibility}
+                ariaLabel={t('dockVisibility')}
+                onChange={(dock_visibility) => update({ dock_visibility })}
+                options={[
+                  { value: 'always', label: t('dockAlways') },
+                  { value: 'when_open', label: t('dockWhenOpen') },
+                  { value: 'never', label: t('dockNever') }
+                ]}
+              />
+            </div>
+          )}
+          <div className="setting-row window-preference">
+            <SettingName help={t('helpAfterCopyBehavior')}>{t('afterCopyBehavior')}</SettingName>
+            <DropdownSelect
+              value={settings.after_copy_behavior}
+              ariaLabel={t('afterCopyBehavior')}
+              onChange={(after_copy_behavior) => update({ after_copy_behavior })}
+              options={[
+                { value: 'smart', label: t('copySmart') },
+                { value: 'keep_open', label: t('copyKeepOpen') },
+                { value: 'hide', label: t('copyHide') }
+              ]}
+            />
           </div>
           <div className="language-extension-panel">
             <div className="language-pack-heading">
@@ -167,7 +196,7 @@ export function AppearanceSection({
                 </div>
               ) : null}
               {!languageGenerationState.busy && languageGenerationState.message ? (
-                <p className={`language-reload-status ${languageGenerationState.error ? 'error' : ''}`} role="status">
+                <p className={`language-reload-status ${languageGenerationState.tone}`} role="status">
                   {languageGenerationState.message}
                 </p>
               ) : null}
@@ -200,7 +229,7 @@ export function AppearanceSection({
                   </button>
                 </div>
                 {languageReloadState.message ? (
-                  <p className={`language-reload-status ${languageReloadState.error ? 'error' : ''}`} role="status">
+                  <p className={`language-reload-status ${languageReloadState.tone}`} role="status">
                     {languageReloadState.message}
                   </p>
                 ) : null}
@@ -215,8 +244,33 @@ export function AppearanceSection({
         <div className="range-grid runtime-grid sizing-grid">
           <label className="scale-step-row"><SettingName help={t('helpUiScale')}>{t('scale')}</SettingName><Stepper value={uiScale} min={50} max={200} step={5} suffix="%" onChange={setUiScale} onReset={() => setUiScale(100)} resetLabel={t('resetScale')} /></label>
           <label className="scale-step-row"><SettingName help={t('helpPopupScale')}>{t('popupScale')}</SettingName><Stepper value={Number(settings.popup_scale_percent || 100)} min={50} max={200} step={5} suffix="%" onChange={setPopupScale} onReset={() => setPopupScale(100)} resetLabel={t('resetScale')} /></label>
-          <label><SettingName help={t('helpAutoDestroy')}>{t('autoDestroy')} <b>{settings.auto_destroy_seconds}s</b></SettingName><input type="range" min="2" max="60" value={settings.auto_destroy_seconds} onChange={(e) => update({ auto_destroy_seconds: Number(e.target.value) })} /></label>
-          <label><SettingName help={t('helpLiteDelay')}>{t('liteDelay')} <b>{settings.light_mode_minutes}m</b></SettingName><input type="range" min="1" max="180" value={settings.light_mode_minutes} onChange={(e) => update({ light_mode_minutes: Number(e.target.value) })} /></label>
+          <div className="delay-card">
+            <div className="delay-heading">
+              <SettingName help={t('helpAutoDestroy')}>{t('autoDestroy')} <b>{settings.auto_destroy_seconds}s</b></SettingName>
+            </div>
+            <input
+              type="range" aria-label={t('autoDestroy')} min="2" max="60"
+              style={{ '--progress': `${(settings.auto_destroy_seconds - 2) / 58 * 100}%` }}
+              value={settings.auto_destroy_seconds}
+              onChange={(e) => update({ auto_destroy_seconds: Number(e.target.value) })}
+            />
+          </div>
+          <div className="delay-card">
+            <div className="delay-heading">
+              <SettingName help={t('helpLiteDelay')}>{t('autoLightMode')} <b>{settings.light_mode_minutes}m</b></SettingName>
+              <label className="delay-toggle">
+                <span className="visually-hidden">{t('autoLightMode')}</span>
+                <Switch checked={settings.auto_light_mode_enabled} onChange={(auto_light_mode_enabled) => update({ auto_light_mode_enabled })} />
+              </label>
+            </div>
+            <input
+              type="range" aria-label={t('liteDelay')} min="1" max="180"
+              style={{ '--progress': `${(settings.light_mode_minutes - 1) / 179 * 100}%` }}
+              disabled={!settings.auto_light_mode_enabled}
+              value={settings.light_mode_minutes}
+              onChange={(e) => update({ light_mode_minutes: Number(e.target.value) })}
+            />
+          </div>
         </div>
       </div>
     </>

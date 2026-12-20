@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { listen } from '@tauri-apps/api/event';
 import { ArrowUp, Copy, FileIcon, FolderOpen, ImageIcon, Layers, Pencil, Pin, Plus, RefreshCw, Save, Search, ShieldCheck, Sparkles, Star, Trash, X } from 'lucide-react';
 import { api } from '../api.js';
 import { safeImageSrc } from '../safeImageSrc.js';
@@ -74,7 +76,7 @@ function ConfirmDialog({ config, onClose }) {
   return (
     <div className="modal-backdrop native-confirm-backdrop" role="presentation" onMouseDown={onClose}>
       <section className="native-confirm-modal" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="native-confirm-icon">{config.danger ? <Trash size={18} /> : <ShieldCheck size={18} />}</div>
+        <div className={config.success ? 'native-confirm-icon is-success' : 'native-confirm-icon'}>{config.danger ? <Trash size={18} /> : <ShieldCheck size={18} />}</div>
         <div className="native-confirm-copy">
           <strong>{config.title}</strong>
           <p>{config.message}</p>
@@ -90,7 +92,7 @@ function ConfirmDialog({ config, onClose }) {
   );
 }
 
-function TextRecordDialog({ mode, value, t, onChange, onCancel, onSave }) {
+function TextRecordDialog({ mode, value, error, t, onChange, onCancel, onSave }) {
   if (!mode) return null;
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onCancel}>
@@ -104,13 +106,16 @@ function TextRecordDialog({ mode, value, t, onChange, onCancel, onSave }) {
             <X size={16} />
           </button>
         </div>
-        <textarea
-          autoFocus
-          className="text-record-editor"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          placeholder={t('textRecordPlaceholder')}
-        />
+        <div className="text-record-body">
+          <textarea
+            autoFocus
+            className="text-record-editor"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            placeholder={t('textRecordPlaceholder')}
+          />
+          {error ? <p className={error.isError ? 'runtime-warning is-error' : 'runtime-warning'} role="alert">{error.message}</p> : null}
+        </div>
         <div className="modal-actions">
           <button className="soft-button" onClick={onCancel}>{t('cancel')}</button>
           <button className="primary-button" onClick={onSave}>
@@ -122,25 +127,54 @@ function TextRecordDialog({ mode, value, t, onChange, onCancel, onSave }) {
   );
 }
 
-export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
+export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, updateDialogOpen, hideAfterCopy, onEditingChange }) {
   const favoriteMode = mode === 'favorites';
   const paneRef = useRef(null);
   useTransientScrollbar(paneRef);
   const [query, setQuery] = useState('');
+  const searchRef = useRef(null);
+  const [activeId, setActiveId] = useState(null);
+  const activeRowRef = useRef(null);
   const requestRef = useRef(0);
   const [actionError, setActionError] = useState('');
-  const [kind, setKind] = useState(favoriteMode ? 'favorite' : 'all');
-  const [records, setRecords] = useState([]);
+  const [kind, setKind] = useState('all');
+  const [visibleRecords, setRecords] = useState([]);
   const [selected, setSelected] = useState(new Set());
   const [dialogMode, setDialogMode] = useState(null);
   const [editingId, setEditingId] = useState('');
   const [draftText, setDraftText] = useState('');
+  const [textError, setTextError] = useState(null);
   const [showBackTop, setShowBackTop] = useState(false);
   const [confirmConfig, setConfirmConfig] = useState(null);
+  const [copiedId, setCopiedId] = useState(null);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
 
   useEffect(() => {
-    setKind(favoriteMode ? 'favorite' : 'all');
+    if (!dialogMode) return;
+    onEditingChange(true);
+    return () => onEditingChange(false);
+  }, [dialogMode, onEditingChange]);
+
+  useEffect(() => {
+    activeRowRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [activeId]);
+
+  useEffect(() => {
+    if (dialogMode || confirmConfig || updateDialogOpen) return;
+    const subscription = listen('clipanchor-main-window-activated', (event) => {
+      if (!event.payload) return;
+      searchRef.current.focus();
+      searchRef.current.select();
+    });
+    return () => { subscription.then((off) => off()); };
+  }, [dialogMode, confirmConfig, updateDialogOpen]);
+
+  useEffect(() => {
+    setKind('all');
     setSelected(new Set());
+    setActiveId(null);
   }, [favoriteMode]);
 
   useEffect(() => {
@@ -155,7 +189,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   }, [favoriteMode, refreshKey]);
 
   const refresh = () => {
-    const requestKind = favoriteMode ? 'favorite' : kind;
+    const requestKind = favoriteMode ? (kind === 'all' ? 'favorite' : `favorite:${kind}`) : kind;
     const sequence = ++requestRef.current;
     api.listHistory(query, requestKind).then((next) => {
       // 搜索响应可能乱序，只接受最新筛选条件的结果，避免用户对过期记录执行操作。
@@ -169,25 +203,17 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     return () => { requestRef.current += 1; };
   }, [query, kind, refreshKey, favoriteMode]);
 
-  const visibleRecords = useMemo(() => {
-    // 收藏只是给记录增加保护与独立入口，不应让该记录从剪贴板历史中消失，否则用户会误以为收藏会移动内容。
-    // Favorite is a protected flag plus a focused entry point, not a move operation; keeping it in history matches clipboard users' mental model.
-    const scoped = records;
-    if (favoriteMode && ['text', 'image', 'file'].includes(kind)) {
-      return scoped.filter((record) => record.kind === kind);
-    }
-    return scoped;
-  }, [favoriteMode, kind, records]);
-
   const stats = useMemo(() => {
-    const pinned = records.filter((record) => record.is_pinned).length;
+    const pinned = visibleRecords.filter((record) => record.is_pinned).length;
     const bytes = visibleRecords.reduce((sum, record) => sum + Number(record.bytes || 0), 0);
     return { total: visibleRecords.length, pinned, bytes: humanBytes(bytes) };
-  }, [records, visibleRecords]);
+  }, [visibleRecords]);
+
+  const filtered = query || kind !== 'all';
 
   const groups = useMemo(() => {
     if (favoriteMode) {
-      const title = ['text', 'image', 'file'].includes(kind) ? t(kind) : t('favorites');
+      const title = kind === 'all' ? t('favorites') : t(kind);
       return [{ key: 'favorites', title, items: visibleRecords }].filter((group) => group.items.length);
     }
     const title = kind === 'all' ? t('recent') : t(kind);
@@ -215,9 +241,31 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
 
   async function handleCopy(record) {
     try {
-    if (!(await ensureRecordValid(record))) return;
-    await api.copyItem(record.id);
+      if (!(await ensureRecordValid(record))) return;
+      await api.copyItem(record.id);
+      if (hideAfterCopy) {
+        await api.closeMainWindow('regular');
+        return;
+      }
+      setCopiedId(record.id);
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
     } catch (error) { setActionError(String(error)); }
+  }
+
+  function handleSearchKey(event) {
+    if (event.nativeEvent.isComposing || !visibleRecords.length) return;
+    const index = visibleRecords.findIndex((record) => record.id === activeId);
+    if (event.key === 'Enter' && index !== -1) {
+      event.preventDefault();
+      handleCopy(visibleRecords[index]);
+      return;
+    }
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const last = visibleRecords.length - 1;
+    const next = event.key === 'ArrowDown' ? Math.min(index + 1, last) : (index === -1 ? last : Math.max(0, index - 1));
+    setActiveId(visibleRecords[next].id);
   }
 
   async function handlePinPopup(record) {
@@ -254,32 +302,27 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     setDialogMode(null);
     setEditingId('');
     setDraftText('');
+    setTextError(null);
   }
 
   async function saveTextRecord() {
-    try {
-    const text = draftText.trim();
-    if (!text) {
-      setConfirmConfig({
-        title: t('textRecordEmptyTitle'),
-        message: t('textRecordEmpty'),
-        confirmLabel: t('ok'),
-        cancelLabel: t('cancel'),
-        danger: false,
-        onConfirm: () => {},
-      });
+    if (!draftText.trim()) {
+      setTextError({ message: t('textRecordEmpty'), isError: false });
       return;
     }
-    if (dialogMode === 'create') {
-      // 收藏夹页面新增文本默认加入收藏，是为了让用户在当前工作区创建的内容立即出现在该工作区。
-      // Text created from the Favorites page is favorited by default so content created in the current workspace appears there immediately.
-      await api.createTextRecord(text, favoriteMode);
-    } else if (dialogMode === 'edit') {
-      await api.updateTextRecord(editingId, text);
+    try {
+      if (dialogMode === 'create') {
+        // 收藏夹页面新增文本默认加入收藏，是为了让用户在当前工作区创建的内容立即出现在该工作区。
+        // Text created from the Favorites page is favorited by default so content created in the current workspace appears there immediately.
+        await api.createTextRecord(draftText, favoriteMode);
+      } else if (dialogMode === 'edit') {
+        await api.updateTextRecord(editingId, draftText);
+      }
+      closeDialog();
+      refresh();
+    } catch (error) {
+      setTextError({ message: String(error), isError: true });
     }
-    closeDialog();
-    refresh();
-    } catch (error) { setActionError(String(error)); }
   }
 
   function removeRecord(record) {
@@ -304,13 +347,17 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     });
   }
 
+  const targets = visibleRecords.filter((record) => selected.has(record.id));
+
   function removeSelected() {
-    const targets = visibleRecords.filter((record) => selected.has(record.id));
     if (!targets.length) return;
-    const hasFavorites = targets.some((record) => record.is_pinned);
+    const favoriteCount = targets.filter((record) => record.is_pinned).length;
+    const hasFavorites = favoriteCount > 0;
     setConfirmConfig({
       title: hasFavorites ? t('confirmDeleteSelectedFavoriteTitle') : t('confirmDeleteSelectedTitle'),
-      message: hasFavorites ? t('confirmDeleteSelectedFavorite') : t('confirmDeleteSelected'),
+      message: t(hasFavorites ? 'confirmDeleteSelectedFavorite' : 'confirmDeleteSelected')
+        .replace('{count}', String(targets.length))
+        .replace('{favorites}', String(favoriteCount)),
       confirmLabel: t('delete'),
       cancelLabel: t('cancel'),
       danger: true,
@@ -332,15 +379,18 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
         message: t('favoritesValid'),
         confirmLabel: t('ok'),
         cancelLabel: t('cancel'),
-        danger: false,
+        success: true,
         onConfirm: () => {},
       });
       return;
     }
-    const preview = invalid.slice(0, 4).map((record) => recordTitle(record)).join(' / ');
+    const preview = invalid.slice(0, 4).map(recordTitle);
+    const message = t('favoritesInvalid')
+      .replace('{count}', String(invalid.length))
+      .replace('{preview}', String(preview.length));
     setConfirmConfig({
       title: t('favoritesInvalidTitle'),
-      message: `${t('favoritesInvalid')} ${preview}`,
+      message: `${message} ${preview.join(' / ')}`,
       confirmLabel: t('delete'),
       cancelLabel: t('cancel'),
       danger: true,
@@ -360,11 +410,35 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
 
   return (
     <section className="clipboard-pane scroll-area" ref={paneRef}>
-      {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
+      {titlebarContent && createPortal(
+        <>
+          <label className="history-search-field">
+            <Search size={18} />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(event) => { setQuery(event.target.value); setActiveId(null); }}
+              onKeyDown={handleSearchKey}
+              onBlur={() => setActiveId(null)}
+              placeholder={t('search')}
+            />
+          </label>
+          {showBackTop ? (
+            <button className="floating-back-top" onClick={scrollToTop} title={t('backToTop')} aria-label={t('backToTop')}>
+              <ArrowUp size={17} />
+            </button>
+          ) : null}
+          <button className="soft-button add-text-button" onClick={startCreateText}>
+            <Plus size={16} /> {t('addText')}
+          </button>
+        </>,
+        titlebarContent
+      )}
+      {actionError ? <p className="runtime-warning is-error" role="alert">{actionError}</p> : null}
       <div className="clipboard-hero compact-history-hero">
         <div>
           <p className="eyebrow">{favoriteMode ? t('favoritesEyebrow') : t('historyEyebrow')}</p>
-          <h2>{favoriteMode ? t('favoriteBoardTitle') : t('noScrollPopup')}</h2>
+          <h1>{favoriteMode ? t('favoritesTitle') : t('clipboardTitle')}</h1>
         </div>
         <div className="metric-grid">
           <div className="metric-card">
@@ -383,27 +457,22 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
       </div>
 
       <div className="history-control-panel">
-        <label className="history-search-field">
-          <Search size={18} />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('search')} />
-        </label>
         <div className="history-action-bar">
           <div className="filter-chips" aria-label={t('filters')}>
-            {(favoriteMode ? ['favorite', 'text', 'image', 'file'] : ['all', 'text', 'image', 'file']).map((name) => (
-              <button key={name} className={kind === name ? 'active' : ''} onClick={() => setKind(name)}>{name === 'favorite' ? t('allFavorites') : t(name)}</button>
+            {['all', 'text', 'image', 'file'].map((name) => (
+              <button key={name} className={kind === name ? 'active' : ''} onClick={() => setKind(name)}>{favoriteMode && name === 'all' ? t('allFavorites') : t(name)}</button>
             ))}
           </div>
-          <button className="soft-button" onClick={startCreateText}>
-            <Plus size={16} /> {t('addText')}
-          </button>
-          {favoriteMode ? (
-            <button className="soft-button" onClick={refreshFavoritesValidity}>
-              <RefreshCw size={16} /> {t('refreshFavorites')}
+          <div className="history-management-actions">
+            {favoriteMode ? (
+              <button className="soft-button" onClick={refreshFavoritesValidity}>
+                <RefreshCw size={16} /> {t('refreshFavorites')}
+              </button>
+            ) : null}
+            <button className="soft-button danger-line" disabled={!targets.length} onClick={removeSelected}>
+              <Trash size={16} /> {t('delete')}{targets.length ? ` · ${targets.length}` : ''}
             </button>
-          ) : null}
-          <button className="soft-button danger-line" disabled={!selected.size} onClick={removeSelected}>
-            <Trash size={16} /> {t('delete')}{selected.size ? ` · ${selected.size}` : ''}
-          </button>
+          </div>
         </div>
       </div>
 
@@ -411,15 +480,20 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
         {!visibleRecords.length && (
           <div className="empty-state premium-empty">
             <Sparkles size={28} />
-            <strong>{favoriteMode ? t('favoriteOnlyEmpty') : t('empty')}</strong>
+            <strong>{filtered ? t('noMatches') : favoriteMode ? t('favoriteOnlyEmpty') : t('empty')}</strong>
           </div>
         )}
         {groups.map((group) => (
           <section className="history-group" key={group.key}>
             <h2>{group.key === 'favorites' ? <ShieldCheck size={15} /> : null}{group.title}</h2>
             {group.items.map((record) => (
-              <article className={`history-item compact-history-item ${record.is_pinned ? 'favorite' : ''}`} key={record.id} onDoubleClick={() => handleCopy(record)}>
-                <label className="select-dot">
+                <article
+                  className={`history-item compact-history-item ${record.is_pinned ? 'favorite' : ''} ${activeId === record.id ? 'keyboard-active' : ''}`}
+                  key={record.id}
+                  ref={activeId === record.id ? activeRowRef : null}
+                  onDoubleClick={() => handleCopy(record)}
+                >
+                <label className="select-dot" onDoubleClick={(event) => event.stopPropagation()}>
                   <input
                     type="checkbox"
                     checked={selected.has(record.id)}
@@ -437,15 +511,15 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
                 <div className="record-main">
                   {(() => {
                     const title = recordTitle(record);
-                    const detail = recordDetail(record);
-                    const showDetail = detail && detail.trim() && detail.trim() !== title.trim();
+                    const fullDetail = recordDetail(record);
+                    const detail = (fullDetail.startsWith(title) ? fullDetail.slice(title.length) : fullDetail).trim();
                     return (
                       <>
-                        <strong className="record-title-line" title={detail || title}>
+                        <strong className="record-title-line" title={fullDetail || title}>
                           {record.is_pinned ? <Star className="favorite-title-marker" size={13} aria-hidden="true" /> : null}
                           <span>{title}</span>
                         </strong>
-                        {showDetail ? <span title={detail}>{detail}</span> : null}
+                        {detail && detail !== title.trim() ? <span title={fullDetail}>{detail}</span> : null}
                       </>
                     );
                   })()}
@@ -467,7 +541,11 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
                     <Trash size={16} />
                   </button>
                   <button className="pill-action" onClick={() => handleCopy(record)}>
-                    <Copy size={16} /> {t('copy')}
+                    <Copy size={16} />
+                    <span className="copy-label" aria-live="polite">
+                      <span style={{ visibility: copiedId === record.id ? 'hidden' : 'visible' }}>{t('copy')}</span>
+                      <span style={{ visibility: copiedId === record.id ? 'visible' : 'hidden' }}>{t('copied')}</span>
+                    </span>
                   </button>
                 </div>
               </article>
@@ -476,19 +554,14 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
         ))}
       </div>
 
-      {showBackTop ? (
-        <button className="floating-back-top" onClick={scrollToTop} title={t('backToTop')} aria-label={t('backToTop')}>
-          <ArrowUp size={17} />
-        </button>
-      ) : null}
-
       <ConfirmDialog config={confirmConfig} onClose={() => setConfirmConfig(null)} />
 
       <TextRecordDialog
         mode={dialogMode}
         value={draftText}
+        error={textError}
         t={t}
-        onChange={setDraftText}
+        onChange={(value) => { setDraftText(value); setTextError(null); }}
         onCancel={closeDialog}
         onSave={saveTextRecord}
       />

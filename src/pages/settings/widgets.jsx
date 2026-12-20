@@ -1,6 +1,6 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { HelpCircle, Minus, Plus, RotateCcw, TriangleAlert } from 'lucide-react';
+import { CheckCircle2, HelpCircle, Info, Minus, Plus, RotateCcw, TriangleAlert } from 'lucide-react';
 import { captureShortcutValue } from '../../shortcutDisplay.js';
 
 export function Switch({ checked, onChange }) {
@@ -8,7 +8,12 @@ export function Switch({ checked, onChange }) {
 }
 
 export function captureShortcut(event, setter) {
+  if (event.key === 'Tab') return;
   event.preventDefault();
+  if (event.key === 'Escape' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+    event.currentTarget.blur();
+    return;
+  }
   const shortcut = captureShortcutValue(event);
   if (shortcut) setter(shortcut);
 }
@@ -121,23 +126,38 @@ function calculateHelpBubblePlacement(rect, width) {
 
 export function HelpTip({ text }) {
   const tipRef = useRef(null);
+  const bubbleRef = useRef(null);
   const [bubble, setBubble] = useState(null);
+  const open = Boolean(bubble);
+
+  useLayoutEffect(() => {
+    if (!bubbleRef.current) return;
+    const tip = tipRef.current;
+    const rect = tip.getBoundingClientRect();
+    const height = bubbleRef.current.offsetHeight;
+    const gap = 10;
+    const margin = 18;
+    const above = rect.top - gap - margin;
+    const below = window.innerHeight - rect.bottom - gap - margin;
+    const useTop = height <= above || (height > below && above >= below);
+    const top = useTop ? Math.max(rect.top - gap, margin + height)
+      : Math.min(rect.bottom + gap, window.innerHeight - margin - height);
+    setBubble(current => ({ ...current, top, placement: useTop ? 'top' : 'bottom' }));
+
+    const pane = tip.closest('.settings-scroll');
+    pane.addEventListener('scroll', hideBubble);
+    return () => pane.removeEventListener('scroll', hideBubble);
+  }, [open, text]);
+
   if (!text) return null;
 
   function showBubble() {
+    if (open) return;
     const rect = tipRef.current?.getBoundingClientRect();
     if (!rect) return;
     const width = estimateHelpBubbleWidth(text);
     const { left, actualAnchor, align } = calculateHelpBubblePlacement(rect, width);
-    const fitsAbove = rect.top > 92;
-    setBubble({
-      left,
-      top: fitsAbove ? rect.top - 10 : rect.bottom + 10,
-      width,
-      anchorX: actualAnchor,
-      align,
-      placement: fitsAbove ? 'top' : 'bottom'
-    });
+    setBubble({ left, width, anchorX: actualAnchor, align });
   }
 
   function hideBubble() {
@@ -160,8 +180,9 @@ export function HelpTip({ text }) {
       </span>
       {bubble ? createPortal(
         <span
+          ref={bubbleRef}
           className={`help-bubble floating-help-bubble ${bubble.placement === 'bottom' ? 'below' : 'above'} align-${bubble.align}`}
-          style={{ left: `${bubble.left}px`, top: `${bubble.top}px`, width: `${bubble.width}px`, '--help-anchor-x': `${bubble.anchorX}px` }}
+          style={{ left: bubble.left, top: bubble.top, width: bubble.width, '--help-anchor-x': `${bubble.anchorX}px` }}
         >
           {text}
         </span>,
@@ -191,7 +212,7 @@ export function Stepper({ value, min, max, step = 5, suffix = '', onChange, onRe
 
 export function SettingsSoftDialog({ dialog, t, onClose }) {
   if (!dialog) return null;
-  const DialogIcon = dialog.icon === 'warning' ? TriangleAlert : HelpCircle;
+  const DialogIcon = { success: CheckCircle2, info: Info, warning: TriangleAlert, error: TriangleAlert }[dialog.icon] || HelpCircle;
   async function runConfirm() {
     const action = dialog.onConfirm;
     onClose();
@@ -209,7 +230,7 @@ export function SettingsSoftDialog({ dialog, t, onClose }) {
   return (
     <div className="soft-modal-backdrop settings-dialog-backdrop" role="presentation" onClick={onClose}>
       <section className={`soft-modal-card settings-dialog-card ${dialog.danger ? 'danger' : ''} ${dialog.wide ? 'wide' : ''}`} role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
-        <span className={`settings-dialog-icon ${dialog.icon === 'warning' ? 'warning' : ''}`}><DialogIcon size={19} /></span>
+        <span className={`settings-dialog-icon ${dialog.icon || ''}`}><DialogIcon size={19} /></span>
         <div className="settings-dialog-copy">
           <strong>{dialog.title}</strong>
           <p>{dialog.message}</p>

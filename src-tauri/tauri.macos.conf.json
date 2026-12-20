@@ -1,4 +1,23 @@
 {
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ClipAnchor",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 940,
+        "minHeight": 680,
+        "visible": false,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 20, "y": 34 },
+        "transparent": false,
+        "shadow": true
+      }
+    ]
+  },
   "bundle": {
     "targets": [
       "app",

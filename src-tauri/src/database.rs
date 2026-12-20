@@ -211,27 +211,32 @@ pub fn image_paths(paths: &DataPaths) -> Result<Vec<String>, String> {
 
 pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Vec<HistoryRecord>, String> {
     let db = conn(paths)?;
-    let pattern = format!("%{}%", query);
-    let limit_clause = if limit == 0 { String::new() } else { format!(" LIMIT {}", limit) };
-
-    // 历史上限由设置控制，0 表示无限制；SQL 片段只来自数字设置，避免用户输入影响查询结构。
-    // The history limit is settings-driven and 0 means unlimited; the SQL fragment is numeric-only so user input cannot affect query structure.
-    let sql = if kind == "favorite" {
-        format!("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE summary LIKE ?1 AND is_pinned = 1 ORDER BY created_at DESC{}", limit_clause)
-    } else if kind == "all" {
-        format!("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE summary LIKE ?1 ORDER BY created_at DESC{}", limit_clause)
-    } else {
-        format!("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE summary LIKE ?1 AND kind = ?2 ORDER BY created_at DESC{}", limit_clause)
+    let (favorites, record_kind) = match kind {
+        "all" => (false, None),
+        "favorite" => (true, None),
+        _ => match kind.strip_prefix("favorite:") {
+            Some(filter) => (true, Some(filter)),
+            None => (false, Some(kind)),
+        },
     };
-
-    let mut stmt = db.prepare(&sql).map_err(|error| error.to_string())?;
-    if kind == "favorite" || kind == "all" {
-        let rows = stmt.query_map(params![pattern], row_to_record).map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
-    } else {
-        let rows = stmt.query_map(params![pattern, kind], row_to_record).map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
-    }
+    let limit = if limit == 0 { -1 } else { i64::from(limit) };
+    let mut stmt = db.prepare(
+        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned
+         FROM records
+         WHERE (?1 = 0 OR is_pinned = 1) AND (?2 IS NULL OR kind = ?2)
+           AND (?3 = '' OR instr(lower(summary), ?3) > 0 OR instr(lower(text_content), ?3) > 0
+                OR (file_paths <> '[]' AND EXISTS (
+                    WITH RECURSIVE names(name) AS (
+                        SELECT replace(value, char(92), '/') FROM json_each(records.file_paths)
+                        UNION ALL
+                        SELECT substr(name, instr(name, '/') + 1) FROM names WHERE instr(name, '/') > 0
+                    )
+                    SELECT 1 FROM names WHERE instr(name, '/') = 0 AND instr(lower(name), ?3) > 0
+                )))
+         ORDER BY created_at DESC LIMIT ?4"
+    ).map_err(|error| error.to_string())?;
+    let rows = stmt.query_map(params![favorites, record_kind, query.to_ascii_lowercase(), limit], row_to_record).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
 pub fn get(paths: &DataPaths, id: &str) -> Result<Option<HistoryRecord>, String> {

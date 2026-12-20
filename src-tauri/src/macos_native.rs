@@ -260,33 +260,19 @@ pub fn hide_dock_icon(app: &AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn prepare_background_popup(app: &AppHandle) {
-    if main_window_is_visible(app) {
-        return;
-    }
-    // 主窗口已经隐藏时切到 accessory 策略，是为了让 Dock 不再出现主程序图标，同时允许桌面提示窗停留在当前 Space。
-    // Switching to the accessory policy while the main window is hidden removes the Dock icon and lets desktop hint windows stay on the current Space.
-    hide_dock_icon(app);
-}
-
-#[cfg(target_os = "macos")]
 pub fn configure_popup_for_current_space(window: &WebviewWindow) {
-    apply_popup_native_behavior(window);
+    apply_popup_native_behavior(window, false);
 }
 
 #[cfg(target_os = "macos")]
-fn main_window_is_visible(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .and_then(|window| window.is_visible().ok())
-        .unwrap_or(false)
+pub fn show_popup(window: &WebviewWindow) {
+    apply_popup_native_behavior(window, true);
 }
 
 #[cfg(target_os = "macos")]
 fn set_activation_policy(app: &AppHandle, policy: isize) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        // AppKit 状态必须在主线程调整，是为了避免剪贴板监听线程创建弹窗时触发跨线程 UI 行为。
-        // AppKit state is changed on the main thread so clipboard-monitor popup creation never performs cross-thread UI work.
         let ok = unsafe { set_activation_policy_now(policy) };
         if !ok {
             if let Some(state) = app_handle.try_state::<crate::models::AppState>() {
@@ -311,7 +297,7 @@ unsafe fn set_activation_policy_now(policy: isize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_popup_native_behavior(window: &WebviewWindow) {
+fn apply_popup_native_behavior(window: &WebviewWindow, show: bool) {
     let Ok(handle) = window.window_handle() else {
         return;
     };
@@ -335,6 +321,9 @@ fn apply_popup_native_behavior(window: &WebviewWindow) {
         // Joining all Spaces as a fullscreen auxiliary window keeps the hint card on the desktop the user is currently viewing, including fullscreen apps.
         let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
         let _: () = msg_send![ns_window, setLevel: NS_FLOATING_WINDOW_LEVEL];
+        if show {
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
     }
 }
 
@@ -345,7 +334,9 @@ pub fn show_dock_icon(_app: &tauri::AppHandle) {}
 pub fn hide_dock_icon(_app: &tauri::AppHandle) {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn prepare_background_popup(_app: &tauri::AppHandle) {}
+pub fn configure_popup_for_current_space(_window: &tauri::WebviewWindow) {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn configure_popup_for_current_space(_window: &tauri::WebviewWindow) {}
+pub fn show_popup(window: &tauri::WebviewWindow) {
+    let _ = window.show();
+}

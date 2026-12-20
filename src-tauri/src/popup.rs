@@ -47,9 +47,6 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
     // 排队期间卡片可能已被用户关闭或去重回收，已释放的卡片不能再次创建窗口。
     // Cards may close or be deduplicated while queued; released cards must not recreate windows.
     if !state.temp_items.lock().map_err(|error| error.to_string())?.contains_key(&item.id) { return Ok(()); }
-    // macOS 后台弹窗先切换为辅助应用策略，是为了让提示卡跟随当前 Space 而不是被 Dock 主应用状态固定在首个桌面。
-    // macOS background popups switch to the accessory app policy first so hint cards follow the current Space instead of the Dock-backed main app Space.
-    crate::macos_native::prepare_background_popup(app);
     prune_transient_popups(app, state, pinned)?;
     let (popup_width, popup_height) = popup_size_for_item(settings, item);
     let active_count = active_popup_count(app);
@@ -64,8 +61,7 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
         // 已存在弹窗时只恢复置顶，不主动抢焦点，避免打断用户当前正在输入的应用。
         // When a popup already exists, only restore top-most state without stealing focus from the active application.
         existing.set_always_on_top(true).map_err(|error| error.to_string())?;
-        crate::macos_native::configure_popup_for_current_space(&existing);
-        let _ = existing.show();
+        crate::macos_native::show_popup(&existing);
         return Ok(());
     }
 
@@ -147,8 +143,7 @@ fn delayed_show_popup(app: &AppHandle, label: &str, pinned: bool, x: f64, y: f64
                 // Platforms with exact positioning apply coordinates around mapping to avoid a visible jump, while Linux leaves placement to the compositor.
                 let _ = apply_popup_position(&window, x, y);
                 let _ = window.set_shadow(false);
-                crate::macos_native::configure_popup_for_current_space(&window);
-                let _ = window.show();
+                crate::macos_native::show_popup(&window);
                 let _ = apply_popup_position(&window, x, y);
                 // 显示后再次应用圆角 Region，是为了覆盖 WebView2 首次显示时重建底层窗口导致的裁剪丢失。
                 // The rounded region is reapplied after show to survive WebView2 recreating its backing window during first paint.

@@ -30,7 +30,8 @@ mod version_source;
 
 use commands::*;
 use models::AppState;
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use window_control::HideReason;
 use std::panic;
 
 fn log_startup_issue(state: &AppState, message: &str) {
@@ -144,15 +145,18 @@ pub fn run() {
                 "single_instance",
                 "second launch requested; activating existing main window",
             );
-            let _ = crate::window_control::activate_main_window(app);
+            let _ = crate::window_control::activate_main_window(app, false);
         }))
         .plugin(shortcut::plugin())
         .on_menu_event(|app, event| match event.id.as_ref() {
             "hide-main-window" => {
-                if let Some(state) = app.try_state::<AppState>() {
-                    log_startup_issue(state.inner(), "macOS Command+W menu accelerator requested Lite mode hide");
+                if let Some((label, _)) = app.webview_windows().into_iter().find(|(_, window)| matches!(window.is_focused(), Ok(true))) {
+                    if label == "main" {
+                        let _ = window_control::hide_main_window(app, HideReason::Regular);
+                    } else if label.starts_with("clipanchor-popup-") {
+                        let _ = app.emit_to(label.as_str(), "clipanchor-popup-close-requested", ());
+                    }
                 }
-                let _ = crate::window_control::hide_main_window(app);
             }
             "quit-app" => {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -298,6 +302,7 @@ pub fn run() {
                     log_startup_issue(&state, "Startup global shortcut action handled");
                 }
             }
+            #[cfg(not(target_os = "macos"))]
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = window.set_shadow(false);
                 // 主窗口使用透明 WebView 加单层 CSS 圆角，是为了避开 Windows 无边框窗口的隐藏缩放边框被 Region 裁剪后露出的直线边缘。
@@ -314,9 +319,9 @@ pub fn run() {
             if lite_startup {
                 // 自启动参数会保持主窗口隐藏，只留下托盘和后台监听，避免开机时打断用户桌面恢复流程。
                 // The startup flag keeps the main window hidden, leaving only tray and background monitoring so sign-in is not interrupted.
-                let _ = window_control::hide_main_window(&handle);
+                let _ = window_control::hide_main_window(&handle, HideReason::Lite);
                 log_startup_issue(&state, "Startup Lite mode active; main window remains hidden");
-            } else if let Err(error) = window_control::activate_main_window(&handle) {
+            } else if let Err(error) = window_control::activate_main_window(&handle, false) {
                 log_startup_issue(&state, &format!("Main window activation skipped: {}", error));
             }
             log_startup_issue(&state, "Tauri setup finished");
@@ -334,6 +339,17 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    if matches!(window.is_visible(), Ok(false))
+                        || matches!(window.is_minimized(), Ok(true))
+                        || matches!(window.is_focused(), Ok(false))
+                    {
+                        let _ = window_control::activate_main_window(app_handle, false);
+                    }
+                }
+            }
             RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() {
                     if let Some(state) = app_handle.try_state::<AppState>() {
@@ -342,7 +358,7 @@ pub fn run() {
                     // 主窗口关闭只隐藏到托盘且不停止监听，是为了避免用户无操作或关闭窗口后后台服务被误杀。
                     // Closing the main window only hides it to tray and keeps monitoring alive so idle or close-to-tray sessions do not kill background services.
                     api.prevent_exit();
-                    let _ = window_control::hide_main_window(app_handle);
+                    let _ = window_control::hide_main_window(app_handle, HideReason::Regular);
                 } else if let Some(state) = app_handle.try_state::<AppState>() {
                     log_startup_issue(state.inner(), &format!("Application exit requested with code {:?}", code));
                     clipboard_service::stop_monitor(state.inner());
@@ -355,8 +371,9 @@ pub fn run() {
                 // 拦截系统关闭事件并隐藏窗口，是为了避免主窗口 WebView 被销毁后，托盘和快捷键只能保留后台服务却无法重新唤起界面。
                 // Intercepting the native close event and hiding the window prevents the main WebView from being destroyed while background services continue running.
                 api.prevent_close();
-                let _ = window_control::hide_main_window(app_handle);
+                let _ = window_control::hide_main_window(app_handle, HideReason::Regular);
             }
+            #[cfg(not(target_os = "macos"))]
             RunEvent::WindowEvent { label, event: WindowEvent::Resized(_), .. } if label == "main" => {
                 if let Some(window) = app_handle.get_webview_window("main") {
                     let _ = window.set_shadow(false);
@@ -364,6 +381,7 @@ pub fn run() {
                     // During resize we only keep the native shadow disabled so the main outline stays owned by one frontend radius instead of stacking system borders again.
                 }
             }
+            #[cfg(not(target_os = "macos"))]
             RunEvent::WindowEvent { label, event: WindowEvent::ScaleFactorChanged { .. }, .. } if label == "main" => {
                 if let Some(window) = app_handle.get_webview_window("main") {
                     let _ = window.set_shadow(false);

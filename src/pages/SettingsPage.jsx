@@ -160,7 +160,7 @@ function readMessageStatus(status, key) {
   };
 }
 
-export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
+export default function SettingsPage({ t, boot, onBootChange, onEditingChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
   const [settings, setSettings] = useState(() => normalizeSettings(boot.settings));
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -181,9 +181,15 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
   const [settingsDialog, setSettingsDialog] = useState(null);
   const [languageCodeDraft, setLanguageCodeDraft] = useState('');
   const [translationApiKeyDraft, setTranslationApiKeyDraft] = useState('');
-  const [languageGenerationState, setLanguageGenerationState] = useState({ busy: false, message: '', error: false, current: 0, total: 0, percent: 0 });
-  const [languageReloadState, setLanguageReloadState] = useState({ busy: false, message: '', error: false });
+  const [languageGenerationState, setLanguageGenerationState] = useState({ busy: false, message: '', current: 0, total: 0, percent: 0 });
+  const [languageReloadState, setLanguageReloadState] = useState({ busy: false, message: '' });
   const [shortcutConflictResults, setShortcutConflictResults] = useState([]);
+  const hasDraft = Boolean(languageCodeDraft || translationApiKeyDraft);
+
+  useEffect(() => {
+    onEditingChange(hasDraft);
+    return () => onEditingChange(false);
+  }, [hasDraft, onEditingChange]);
 
   useEffect(() => {
     // 设置页存在本地编辑态；当快捷键从后端改变服务开关时，需要用最新 boot 设置覆盖本地态。
@@ -291,7 +297,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     try {
       return await enqueueMutation(async () => applySettings(await api.saveSettings(patch)));
     } catch (error) {
-      showSettingsAlert(t('settings'), String(error));
+      showSettingsAlert(t('settings'), String(error), 'error');
       return null;
     }
   }
@@ -304,7 +310,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     try {
       await enqueueMutation(async () => applySettings(await api.setAutostart(enabled)));
     } catch (error) {
-      showSettingsAlert(t('autoStart'), formatAutostartError(error, t));
+      showSettingsAlert(t('autoStart'), formatAutostartError(error, t), 'error');
     }
   }
 
@@ -323,7 +329,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       return saved;
     } catch (error) {
       await api.logLanguagePackEvent('activate_failed', normalized, provider, false, String(error)).catch(() => {});
-      showSettingsAlert(t('language'), String(error));
+      showSettingsAlert(t('language'), String(error), 'error');
       return null;
     }
   }
@@ -343,7 +349,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       for (const provider of settingsRef.current.credential_providers || []) {
         await enqueueMutation(async () => applySettings(await api.setTranslationCredential(provider, '')));
       }
-    } catch (error) { showSettingsAlert(t('translationApiSettingsTitle'), String(error)); return null; }
+    } catch (error) { showSettingsAlert(t('translationApiSettingsTitle'), String(error), 'error'); return null; }
     credentialDraftRef.current = '';
     setTranslationApiKeyDraft('');
     return update({ translation_api_provider: defaultTranslationProvider });
@@ -363,7 +369,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       }
       return saved;
     } catch (error) {
-      showSettingsAlert(t('translationApiSettingsTitle'), String(error));
+      showSettingsAlert(t('translationApiSettingsTitle'), String(error), 'error');
       throw error;
     }
   }
@@ -376,7 +382,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       setTranslationApiKeyDraft('');
       return saved;
     } catch (error) {
-      showSettingsAlert(t('translationApiSettingsTitle'), String(error));
+      showSettingsAlert(t('translationApiSettingsTitle'), String(error), 'error');
       return null;
     }
   }
@@ -398,7 +404,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       const nextKey = applyPastedTranslationApiKey(await api.readClipboardTextForInput());
       await saveTranslationApiKey(nextKey);
     } catch (error) {
-      showSettingsAlert(t('translationApiSettingsTitle'), t('translationApiKeyPasteFailed').replace('{error}', String(error)));
+      showSettingsAlert(t('translationApiSettingsTitle'), t('translationApiKeyPasteFailed').replace('{error}', String(error)), 'error');
     }
   }
 
@@ -406,7 +412,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     try {
       await api.openLanguagePackFolder();
     } catch (error) {
-      showSettingsAlert(t('languagePackOther'), String(error));
+      showSettingsAlert(t('languagePackOther'), String(error), 'error');
     }
   }
 
@@ -430,7 +436,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     try {
       await api.openLogFolder();
     } catch (error) {
-      showSettingsAlert(t('logManagement'), String(error));
+      showSettingsAlert(t('logManagement'), String(error), 'error');
     }
   }
 
@@ -441,7 +447,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       const nextStatus = await api.clearLogs();
       setLogStatus(nextStatus);
       await refreshUsage();
-      showSettingsAlert(t('logManagement'), t('clearLogsDone'));
+      showSettingsAlert(t('logManagement'), t('clearLogsDone'), 'success');
     }, true);
   }
 
@@ -449,7 +455,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     try {
       const result = await api.exportHistory(format);
       if (result) await refreshUsage();
-    } catch (error) { showSettingsAlert(t('data'), String(error)); }
+    } catch (error) { showSettingsAlert(t('data'), String(error), 'error'); }
   }
 
   async function importHistory(format) {
@@ -457,13 +463,13 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       const result = await api.importHistory(format);
       if (result) {
         await refreshUsage();
-        showSettingsAlert(t('data'), t('importHistorySummary').replace('{total}', String(result.total)).replace('{added}', String(result.added)).replace('{merged}', String(result.merged)));
+        showSettingsAlert(t('data'), t('importHistorySummary').replace('{total}', String(result.total)).replace('{added}', String(result.added)).replace('{merged}', String(result.merged)), 'success');
       }
-    } catch (error) { showSettingsAlert(t('data'), String(error)); }
+    } catch (error) { showSettingsAlert(t('data'), String(error), 'error'); }
   }
 
-  function showSettingsAlert(title, message) {
-    setSettingsDialog({ kind: 'alert', title, message });
+  function showSettingsAlert(title, message, icon) {
+    setSettingsDialog({ kind: 'alert', title, message, icon });
   }
 
   function showSettingsConfirm(title, message, onConfirm, danger = false, labels = {}) {
@@ -479,24 +485,24 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       // Clear actions require confirmation because the portable data database may hold long-lived favorite records.
       await api.clearAllData(preservePinned);
       await refreshUsage();
-      showSettingsAlert(t('data'), t('clearDone'));
+      showSettingsAlert(t('data'), t('clearDone'), 'success');
     }, true);
   }
 
   function deleteBeforeDays() {
     const rawDays = Number(cleanupDays);
     if (!Number.isFinite(rawDays) || rawDays < 1) {
-      showSettingsAlert(t('invalidTitle'), t('cleanupDaysInvalid'));
+      showSettingsAlert(t('invalidTitle'), t('cleanupDaysInvalid'), 'warning');
       return;
     }
     const days = Math.floor(rawDays);
-    const message = t('confirmDeleteBeforeDays').replace('{days}', String(days));
+    const message = t(cleanupPreservePinned ? 'confirmDeleteBeforeDays' : 'confirmDeleteBeforeDaysIncludingFavorites').replace('{days}', String(days));
     showSettingsConfirm(t('deleteBeforeDays'), message, async () => {
       // 旧记录清理走后端按日期筛选，是为了避免前端一次性读取全部历史后再删除造成大库卡顿。
       // Old-record cleanup is filtered in the backend so the frontend does not load a large database just to delete stale rows.
       const count = await api.deleteHistoryBeforeDays(days, cleanupPreservePinned);
       await refreshUsage();
-      showSettingsAlert(t('data'), t('deleteBeforeDaysDone').replace('{count}', String(count)));
+      showSettingsAlert(t('data'), t('deleteBeforeDaysDone').replace('{count}', String(count)), 'success');
     }, true);
   }
 
@@ -521,7 +527,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
 
   async function reloadLanguagePacks() {
     if (languageReloadState.busy || languageGenerationState.busy) return;
-    setLanguageReloadState({ busy: true, message: t('reloadingLanguagePacks'), error: false });
+    setLanguageReloadState({ busy: true, message: t('reloadingLanguagePacks'), tone: 'info' });
     try {
       // 手动刷新直接重新扫描后端活动目录，是为了让用户复制 JSON 后无需重启即可看到并选择新的扩展语言。
       // Manual reload rescans the backend's active directory so a newly copied JSON file becomes selectable without restarting the application.
@@ -529,14 +535,14 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       setLanguageReloadState({
         busy: false,
         message: t('reloadLanguagePacksDone').replace('{count}', String(packs.length)),
-        error: false
+        tone: 'success'
       });
     } catch (error) {
       const detail = String(error?.message || error);
       setLanguageReloadState({
         busy: false,
         message: t('reloadLanguagePacksFailed').replace('{error}', detail),
-        error: true
+        tone: 'error'
       });
     }
   }
@@ -571,12 +577,12 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     const targetCode = normalizeLocaleCode(rawCode || detectSystemLanguageCode());
     if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/.test(targetCode)) {
       await api.logLanguagePackEvent('generate_rejected', targetCode, providerNameFromId(settings.translation_api_provider, settings.translation_api_url), false, 'invalid-code').catch(() => {});
-      setLanguageGenerationState({ busy: false, message: t('languageCodeInvalid'), error: true, current: 0, total: 0, percent: 0 });
+      setLanguageGenerationState({ busy: false, message: t('languageCodeInvalid'), tone: 'warning', current: 0, total: 0, percent: 0 });
       return false;
     }
     if (isBuiltInLanguageCode(targetCode)) {
       await api.logLanguagePackEvent('generate_rejected', targetCode, providerNameFromId(settings.translation_api_provider, settings.translation_api_url), false, 'built-in-language').catch(() => {});
-      setLanguageGenerationState({ busy: false, message: t('languageBuiltInNotice'), error: true, current: 0, total: 0, percent: 0 });
+      setLanguageGenerationState({ busy: false, message: t('languageBuiltInNotice'), tone: 'warning', current: 0, total: 0, percent: 0 });
       return false;
     }
 
@@ -635,7 +641,6 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       message: totalToTranslate
         ? t('languageProgressLabel').replace('{current}', '0').replace('{total}', String(totalToTranslate))
         : t('languageNoUpdates').replace('{language}', label),
-      error: false,
       current: 0,
       total: totalToTranslate,
       percent: totalToTranslate ? 0 : 100
@@ -666,7 +671,6 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
             setLanguageGenerationState({
               busy: true,
               message: t('languageProgressLabel').replace('{current}', String(current)).replace('{total}', String(totalToTranslate)),
-              error: false,
               current,
               total: totalToTranslate,
               percent
@@ -709,7 +713,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
             .replace('{reused}', String(reused))
             .replace('{removed}', String(removed))
           : t('languageGenerateDone').replace('{language}', label),
-        error: false,
+        tone: 'success',
         current: totalToTranslate,
         total: totalToTranslate,
         percent: 100
@@ -722,7 +726,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
         ? t('languageGenerateRateLimited')
         : t('languageGenerateFailed').replace('{error}', rawError);
       await api.logLanguagePackEvent(regenerated ? 'incremental_update_failed' : 'generate_failed', targetCode, effectiveProvider.logName, false, rawError === 'TRANSLATION_RATE_LIMITED' ? '429 rate-limited' : rawError).catch(() => {});
-      setLanguageGenerationState({ busy: false, message: userMessage, error: true, current: 0, total: 0, percent: 0 });
+      setLanguageGenerationState({ busy: false, message: userMessage, tone: 'error', current: 0, total: 0, percent: 0 });
       return false;
     }
   }
@@ -734,7 +738,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
     try {
       return await performLanguagePackGeneration(code, options);
     } catch (error) {
-      setLanguageGenerationState({ busy: false, message: String(error), error: true, current: 0, total: 0, percent: 0 });
+      setLanguageGenerationState({ busy: false, message: String(error), tone: 'error', current: 0, total: 0, percent: 0 });
       return false;
     } finally {
       generationBusyRef.current = false;
@@ -762,7 +766,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
         t('languageIntegrityCorrupt').replace('{language}', label),
         () => regenerateLanguagePack(language),
         false,
-        { confirmLabel: t('languageRegenerateAction'), cancelLabel: t('languageLaterAction'), icon: 'warning' }
+        { confirmLabel: t('languageRegenerateAction'), cancelLabel: t('languageLaterAction'), icon: 'error' }
       );
       return;
     }
@@ -780,7 +784,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           confirmLabel: t('languageUpdateNowAction'),
           cancelLabel: t('languageUseCurrentAction'),
           onCancel: () => chooseLocale(language.code),
-          icon: 'warning'
+          icon: 'info'
         }
       );
       return;
@@ -807,11 +811,11 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           await api.logLanguagePackEvent('delete_finished', targetCode, 'local-pack-store', Boolean(removed), removed ? 'file removed' : 'file missing').catch(() => {});
           const packs = await refreshLanguagePacks();
           onLanguagePacksChange(packs);
-          setLanguageGenerationState({ busy: false, message: t('languageDeleteDone').replace('{language}', language?.nativeName || language?.label || targetCode), error: false, current: 0, total: 0, percent: 0 });
+          setLanguageGenerationState({ busy: false, message: t('languageDeleteDone').replace('{language}', language?.nativeName || language?.label || targetCode), tone: 'success', current: 0, total: 0, percent: 0 });
         } catch (error) {
           const detail = String(error?.message || error);
           await api.logLanguagePackEvent('delete_failed', targetCode, 'local-pack-store', false, detail).catch(() => {});
-          setLanguageGenerationState({ busy: false, message: t('languageDeleteFailed').replace('{error}', detail), error: true, current: 0, total: 0, percent: 0 });
+          setLanguageGenerationState({ busy: false, message: t('languageDeleteFailed').replace('{error}', detail), tone: 'error', current: 0, total: 0, percent: 0 });
         }
       },
       true
@@ -837,7 +841,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
       <div className="settings-grid refined-settings-grid compact-settings-grid">
         <div className="settings-card wide hero-card">
           <h2><Power size={18} /> {t('basic')}</h2>
-          <div className="setting-stack service-grid">
+          <div className="setting-stack service-grid basic-service-grid">
             <label className="setting-row"><SettingName help={t('helpPinService')}>{t('pinService')}</SettingName><Switch checked={settings.pin_service_enabled} onChange={(v) => toggleService('pin_service_enabled', v)} /></label>
             <label className="setting-row"><SettingName help={t('helpHistoryService')}>{t('historyService')}</SettingName><Switch checked={settings.history_service_enabled} onChange={(v) => toggleService('history_service_enabled', v)} /></label>
             <label className="setting-row"><SettingName help={t('helpAutoHide')}>{t('autoHide')}</SettingName><Switch checked={settings.auto_hide_actions} onChange={(v) => update({ auto_hide_actions: v })} /></label>
@@ -855,6 +859,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
 
         <AppearanceSection
           t={t}
+          isMacOS={boot.capabilities.platform === 'macos'}
           settings={settings}
           update={update}
           chooseLocale={chooseLocale}
@@ -890,6 +895,12 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
         {globalShortcutsSupported ? (
           <div className="settings-card wide shortcut-card">
             <h2><Keyboard size={18} /> {t('shortcuts')}</h2>
+            {isMac ? (
+              <div className="builtin-shortcut-row">
+                <SettingName help={t('helpShortcutCommandW')}>{t('shortcutCommandW')}</SettingName>
+                <kbd aria-label="Command+W">⌘W</kbd>
+              </div>
+            ) : null}
             <div className="shortcut-grid">
               {shortcutOrder.map((key) => {
                 const value = settings.shortcuts?.[key] || defaultShortcuts[key];
@@ -924,12 +935,6 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
                   </label>
                 );
               })}
-              {isMac ? (
-                <label className="builtin-shortcut-row">
-                  <SettingName help={t('helpShortcutCommandW')}>{t('shortcutCommandW')}</SettingName>
-                  <input readOnly value="Command+W" />
-                </label>
-              ) : null}
             </div>
           </div>
         ) : null}
@@ -972,7 +977,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           <div className="version-update-panel">
             <div className="version-copy-block">
               <span>{t('softwareVersion')}</span>
-              <strong>ClipAnchor</strong>
+              <strong>ClipAnchor {boot.app_version}</strong>
               <p>{updateStatus?.attention_required ? t('updateAttentionHint') : t('updateQuietHint')}</p>
             </div>
             <label className="setting-row version-auto-row"><SettingName help={t('helpAutoUpdate')}>{t('autoUpdate')}</SettingName><Switch checked={settings.auto_update_enabled !== false} onChange={(v) => update({ auto_update_enabled: v })} /></label>

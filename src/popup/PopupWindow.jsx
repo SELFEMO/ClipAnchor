@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
-import { Copy, FileIcon, ImageIcon, Pencil, Pin, Star, Type, X } from 'lucide-react';
+import { Check, Copy, FileIcon, ImageIcon, Pencil, Pin, Star, Type, X } from 'lucide-react';
 import { api } from '../api.js';
 import { acceptSettings } from '../settingsState.js';
 import { createTranslator, getReferenceMessages } from '../i18n.js';
@@ -35,18 +35,20 @@ export default function PopupWindow({ id }) {
   const itemRef = useRef(null);
   const itemRequestRef = useRef(0);
   const actionBusyRef = useRef(false);
-  const editOpenRef = useRef(false);
-  const [actionError, setActionError] = useState('');
+  const [actionError, setActionError] = useState(null);
   const [settings, setSettings] = useState(null);
   const [pinned, setPinned] = useState(false);
   const [hover, setHover] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const errorDetailsRef = useRef(null);
+  const beforeErrorSizeRef = useRef(null);
   const [imageSrc, setImageSrc] = useState('');
   const [filePreviews, setFilePreviews] = useState([]);
   const [editOpen, setEditOpen] = useState(false);
-  editOpenRef.current = editOpen;
   const [confirmUnpinOpen, setConfirmUnpinOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
   const [favorited, setFavorited] = useState(false);
   const [compactActions, setCompactActions] = useState(false);
   const [popupSize, setPopupSize] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
@@ -60,6 +62,8 @@ export default function PopupWindow({ id }) {
   const systemPrefersDark = useSystemThemePreference();
   const themeClass = resolveThemeClass(settings || { theme: 'system' }, systemPrefersDark);
   useDocumentThemeSync(themeClass);
+
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
 
   useEffect(() => {
     document.body.classList.add('clipanchor-popup-body');
@@ -87,7 +91,7 @@ export default function PopupWindow({ id }) {
       try {
         const packs = await api.listLanguagePacks(getReferenceMessages('en'));
         if (!disposed && request === sequence) setLanguagePacks(packs);
-      } catch (error) { if (!disposed) setActionError(String(error)); }
+      } catch (error) { if (!disposed) setActionError({ message: String(error), isError: true }); }
     };
     reload();
     const subscription = listen('language-packs-changed', reload);
@@ -99,7 +103,6 @@ export default function PopupWindow({ id }) {
     setItem(payload);
     setPinned(Boolean(payload.is_pinned));
     setFavorited(Boolean(payload.is_favorited));
-    if (!editOpenRef.current) setDraftText(payload.text_content || payload.summary || '');
     setLoadError('');
   }
 
@@ -115,7 +118,7 @@ export default function PopupWindow({ id }) {
       const changed = event.payload || {};
       const own = itemRef.current;
       if ([id, own?.source_record_id].some((value) => value && (value === changed.source_record_id || [...(changed.merged_ids || []), ...(changed.deleted_ids || [])].includes(value)))) {
-        reloadItem().catch((error) => setActionError(String(error)));
+        reloadItem().catch((error) => setActionError({ message: String(error), isError: true }));
       }
     });
     return () => { itemRequestRef.current += 1; subscription.then((off) => off()).catch(() => {}); };
@@ -205,24 +208,42 @@ export default function PopupWindow({ id }) {
     });
   }, [id]);
 
+  const t = createTranslator(settings?.locale ?? 'auto', languagePacks);
+  const timeoutMessage = t('popupLoadTimeout');
   useEffect(() => {
     const hardClose = window.setTimeout(() => {
-      if (!item && !loadError) setLoadError('Popup item loading timed out.');
+      if (!item && !loadError) setLoadError(timeoutMessage);
     }, 3200);
     return () => window.clearTimeout(hardClose);
-  }, [item, loadError]);
+  }, [item, loadError, timeoutMessage]);
 
+  const showingError = Boolean(loadError);
+  const contentReady = Boolean(item && settings && !loadError);
+  useEffect(() => {
+    let size;
+    if (showingError) {
+      const details = errorDetailsRef.current;
+      const height = Math.min(320, Math.max(128, details.offsetTop + details.scrollHeight + 16));
+      beforeErrorSizeRef.current ??= { width: window.innerWidth, height: window.innerHeight };
+      size = { width: window.innerWidth, height };
+    } else if (contentReady && beforeErrorSizeRef.current) {
+      size = beforeErrorSizeRef.current;
+      beforeErrorSizeRef.current = null;
+    }
+    if (size) api.resizePopup(id, size.width, size.height).catch((error) => setActionError({ message: String(error), isError: true }));
+  }, [id, showingError, contentReady]);
 
   useEffect(() => {
     const onKeyDown = (event) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
-      if (editOpen) {
-        setEditOpen(false);
-        return;
-      }
       if (confirmUnpinOpen) {
         setConfirmUnpinOpen(false);
+        return;
+      }
+      if (editOpen) {
+        setActionError(null);
+        setEditOpen(false);
         return;
       }
       if (pinned) {
@@ -238,6 +259,11 @@ export default function PopupWindow({ id }) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [id, editOpen, confirmUnpinOpen, pinned]);
+
+  useEffect(() => {
+    const subscription = getCurrentWindow().listen('clipanchor-popup-close-requested', requestHeaderClose);
+    return () => { subscription.then((off) => off()); };
+  }, [id, pinned]);
 
   useEffect(() => {
     if (!item || !settings || pinned || hover || editOpen) return;
@@ -260,34 +286,39 @@ export default function PopupWindow({ id }) {
           <div className="popup-content">
             <div className="popup-meta">
               <span>ClipAnchor</span>
-              <button className="popup-close" onClick={() => api.closePopup(id)} title="Close" aria-label="Close"><X size={13} /></button>
+              <button className="popup-close" onClick={() => api.closePopup(id)} title={t('close')} aria-label={t('close')}><X size={13} /></button>
             </div>
-            <strong>Popup failed to load</strong>
-            <p title={loadError}>{loadError}</p>
+            <div className="popup-error-details" ref={errorDetailsRef}>
+              <strong>{t('popupLoadFailed')}</strong>
+              <p title={loadError}>{loadError}</p>
+            </div>
           </div>
         </section>
       </main>
     );
   }
 
+  const actionAlert = actionError ? (
+    <p className={actionError.isError ? 'runtime-warning is-error' : 'runtime-warning'} role="alert">{actionError.message}</p>
+  ) : null;
+
   if (!item || !settings) return (
     <main tabIndex={0} className={`popup-shell ${themeClass}`} onMouseEnter={() => setHover(true)} onMouseMove={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <section className="popup-card popup-loading-card">
         <div className="popup-content">
-          {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
           <div className="popup-meta">
             <span>ClipAnchor</span>
-            <button className="popup-close" onClick={() => api.closePopup(id)} title="Close" aria-label="Close"><X size={13} /></button>
+            <button className="popup-close" onClick={() => api.closePopup(id)} title={t('close')} aria-label={t('close')}><X size={13} /></button>
           </div>
-          <strong>Loading clipboard item…</strong>
+          {actionAlert}
+          <strong>{t('popupLoading')}</strong>
         </div>
       </section>
     </main>
   );
 
-  const t = createTranslator(settings.locale, languagePacks);
   const motionClass = settings.animation_mode === 'performance' ? 'motion-performance' : 'motion-elegant';
-  const actionsVisible = !confirmUnpinOpen && (!settings.auto_hide_actions || hover);
+  const actionsVisible = !editOpen && !confirmUnpinOpen && (!settings.auto_hide_actions || hover);
   const isTextItem = item.kind === 'text';
   const imageUrl = safeImageSrc(imageSrc);
   const hasFilePreview = item.kind === 'file' && filePreviews.length > 0;
@@ -300,10 +331,10 @@ export default function PopupWindow({ id }) {
     if (actionBusyRef.current) return;
     actionBusyRef.current = true;
     try {
-      setActionError('');
+      setActionError(null);
       await action();
     } catch (error) {
-      setActionError(String(error));
+      setActionError({ message: String(error), isError: true });
     } finally {
       actionBusyRef.current = false;
     }
@@ -319,18 +350,29 @@ export default function PopupWindow({ id }) {
     await reloadItem();
   });
 
+  const copyItem = () => runItemAction(async () => {
+    await api.copyItem(id);
+    setCopied(true);
+    window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  });
+
   const savePopupText = () => runItemAction(async () => {
-    if (!draftText.trim()) throw new Error('Text cannot be empty.');
+    if (!draftText.trim()) {
+      setActionError({ message: t('textRecordEmpty'), isError: false });
+      return;
+    }
     // 后端返回已同步缓存和持久记录的权威条目，界面与复制操作才能使用同一内容。
     // The backend returns the authoritative synchronized item so display and copying use the same content.
     const payload = await api.updatePopupText(id, draftText);
     applyItem(payload);
-    setDraftText(payload.text_content || '');
     setEditOpen(false);
   });
 
   function drag(event) {
     if (!pinned || event.button !== 0 || event.target.closest('button, a, input, textarea, select, .popup-unpin-confirm')) return;
+    const content = event.target.closest('.popup-text-body, .popup-file-list');
+    if (content && content.scrollHeight > content.clientHeight) return;
     // 拖动请求不等待 Promise 结束，避免原生窗口拖拽期间阻塞 React 事件队列造成弹窗假死。
     // The drag request is fire-and-forget so native window dragging cannot block React's event queue and make the popup appear frozen.
     getCurrentWindow().startDragging().catch(() => {});
@@ -390,19 +432,21 @@ export default function PopupWindow({ id }) {
       onPointerDown={drag}
     >
       <section className={`popup-card ${confirmUnpinOpen ? 'confirm-unpin-open' : ''}`} ref={cardRef}>
-        <div className="popup-glow" />
         <div className="popup-content">
-          {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
           <div className="popup-meta">
             <span>{kindIcon(item.kind)} {isTextItem ? t('text') : 'ClipAnchor'}</span>
             <div className="popup-meta-actions">
-              <button className="popup-close" onClick={requestHeaderClose} title={t('close') || 'Close'} aria-label={t('close') || 'Close'}><X size={13} /></button>
+              <button className="popup-close" onClick={requestHeaderClose} title={t('close')} aria-label={t('close')}><X size={13} /></button>
             </div>
           </div>
+          {!editOpen && actionAlert}
           {item.kind === 'image' && imageUrl ? <img src={imageUrl} alt="clipboard" /> : null}
           {hasFilePreview ? (
             <>
-              <div className="popup-file-count">{item.summary || `${fileCount} ${t('file')}`} · {fileCount} {t('itemCount')}</div>
+              <div className="popup-file-count">
+                {item.summary || `${fileCount} ${t('file')}`}
+                {fileCount === 1 && ` · ${fileCount} ${t('itemCount')}`}
+              </div>
               <div ref={fileListRef} className={`popup-file-list scroll-area ${filePreviews.length > 1 ? 'multi' : ''}`}>
                 {visibleFilePreviews.map((file, index) => (
                   <div className="popup-file-row" key={`${file.path}-${index}`} title={file.path || file.name}>
@@ -416,27 +460,37 @@ export default function PopupWindow({ id }) {
           {isTextItem ? (
             <div className="popup-text-body" title={item.text_content || item.summary}>{item.text_content || item.summary}</div>
           ) : item.kind !== 'file' ? (
-            <strong title={item.summary}>{item.summary}</strong>
+            item.kind === 'image' && imageUrl ? null : <strong title={item.summary}>{item.summary}</strong>
           ) : (
             !hasFilePreview ? <strong className="popup-file-summary" title={item.summary}>{item.summary}</strong> : null
           )}
         </div>
-        <footer className="popup-actions">
+        <footer className="popup-actions" hidden={editOpen}>
           {!pinned ? (
             <div className="split-actions unpinned-actions">
-              <button className="pin-button" onClick={pin}><Pin size={15} /><span className="popup-action-text">{t('pin')}</span></button>
-              <button onClick={() => api.closePopup(id)}><X size={15} /><span className="popup-action-text">{t('close')}</span></button>
+              <button className="pin-button" onClick={pin} aria-label={t('pin')}><Pin size={15} /><span className="popup-action-text">{t('pin')}</span></button>
+              <button onClick={() => api.closePopup(id)} aria-label={t('close')}><X size={15} /><span className="popup-action-text">{t('close')}</span></button>
             </div>
           ) : (
             <div className={`split-actions popup-pinned-actions ${isTextItem ? 'text-actions' : 'media-actions'}`}>
-              {isTextItem ? <button className="icon-only" onClick={() => setEditOpen(true)} title={t('edit')} aria-label={t('edit')}><Pencil size={15} /></button> : null}
-              <button className="icon-only" onClick={toggleFavorite} title={favorited ? t('unmarkFavorite') : t('markFavorite')} aria-label={favorited ? t('unmarkFavorite') : t('markFavorite')}><Star size={15} /></button>
-              <button onClick={() => runItemAction(() => api.copyItem(id))}><Copy size={15} /><span className="popup-action-text">{t('copy')}</span></button>
-              <button className="unpin-action-button" onClick={() => api.closePopup(id)}><X size={15} /><span className="popup-action-text">{t('unpin')}</span></button>
+              {isTextItem ? (
+                <button className="icon-only" onClick={() => { setActionError(null); setDraftText(item.text_content); setEditOpen(true); }} title={t('edit')} aria-label={t('edit')}>
+                  <Pencil size={15} />
+                </button>
+              ) : null}
+              <button className="icon-only" onClick={toggleFavorite} aria-pressed={favorited} title={favorited ? t('unmarkFavorite') : t('markFavorite')} aria-label={favorited ? t('unmarkFavorite') : t('markFavorite')}><Star size={15} /></button>
+              <button onClick={copyItem} aria-label={t(copied ? 'copied' : 'copy')}>
+                {compactActions && copied ? <Check size={15} /> : <Copy size={15} />}
+                <span className="popup-action-text copy-label" aria-live="polite">
+                  <span style={{ visibility: copied ? 'hidden' : 'visible' }}>{t('copy')}</span>
+                  <span style={{ visibility: copied ? 'visible' : 'hidden' }}>{t('copied')}</span>
+                </span>
+              </button>
+              <button className="unpin-action-button" onClick={() => api.closePopup(id)} aria-label={t('unpin')}><X size={15} /><span className="popup-action-text">{t('unpin')}</span></button>
             </div>
           )}
         </footer>
-        {pinned ? <button className="popup-resize-handle" onPointerDown={beginResize} title="Resize" aria-label="Resize popup" /> : null}
+        {pinned && !editOpen ? <button className="popup-resize-handle" onPointerDown={beginResize} title="Resize" aria-label="Resize popup" /> : null}
         {pinned ? (
           <aside className={`popup-unpin-confirm ${confirmUnpinOpen ? 'open' : ''}`} role="dialog" aria-hidden={!confirmUnpinOpen} aria-label={t('confirmUnpinTitle')}>
             <strong>{t('confirmUnpinTitle')}</strong>
@@ -449,9 +503,10 @@ export default function PopupWindow({ id }) {
         ) : null}
         {editOpen ? (
           <div className="popup-editor-overlay">
-            <textarea value={draftText} onChange={(event) => setDraftText(event.target.value)} />
+            <textarea value={draftText} onChange={(event) => { setDraftText(event.target.value); setActionError(null); }} />
+            {actionAlert}
             <div>
-              <button onClick={() => setEditOpen(false)}>{t('cancel')}</button>
+              <button onClick={() => { setActionError(null); setEditOpen(false); }}>{t('cancel')}</button>
               <button onClick={savePopupText}>{t('save')}</button>
             </div>
           </div>

@@ -394,7 +394,7 @@ fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: Short
     app_log::info(&state.paths, "shortcut", format!("shortcut action: {:?}", action));
     match action {
         ShortcutAction::ToggleMainWindow => return toggle_main_window(app),
-        ShortcutAction::EnterLightMode => return hide_main_window(app),
+        ShortcutAction::EnterLightMode => return crate::window_control::hide_main_window(app, crate::window_control::HideReason::Lite),
         ShortcutAction::ToggleThemeMode => {}
         ShortcutAction::ToggleClipboardPause => {}
         ShortcutAction::TogglePinService | ShortcutAction::ToggleHistoryService => {}
@@ -417,17 +417,13 @@ fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: Short
 
 fn toggle_main_window(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            return crate::window_control::hide_main_window(app);
+        if window.is_focused().map_err(|error| error.to_string())? {
+            return crate::window_control::hide_main_window(app, crate::window_control::HideReason::Regular);
         }
     }
     // 快捷键唤醒与托盘菜单共享同一个强激活入口，是为了避免隐藏窗口只能 show 不能置前的 Windows 边缘情况。
     // Shortcut wake shares the same strong activation path as the tray menu to avoid Windows edge cases where a hidden window shows but does not come forward.
-    crate::window_control::activate_main_window(app)
-}
-
-fn hide_main_window(app: &AppHandle) -> Result<(), String> {
-    crate::window_control::hide_main_window(app)
+    crate::window_control::activate_main_window(app, true)
 }
 
 fn shortcut_matches(configured: &str, pressed: &Shortcut) -> bool {
