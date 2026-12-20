@@ -6,7 +6,7 @@
 #[allow(unused_imports)]
 use objc::{msg_send, sel, sel_impl};
 #[cfg(target_os = "macos")]
-use objc::runtime::{Class, Object};
+use objc::runtime::{Class, Object, BOOL, NO};
 #[cfg(target_os = "macos")]
 use std::{collections::HashSet, ffi::{CStr, CString}, os::raw::c_char, path::Path};
 #[cfg(target_os = "macos")]
@@ -124,8 +124,8 @@ unsafe fn read_file_url_items_from_pasteboard(pasteboard: *mut Object) -> Vec<St
                 continue;
             };
             let value: *mut Object = msg_send![item, stringForType: ns_type];
-            if let Some(text) = ns_string_to_string(value) {
-                push_normalized_pasteboard_path(&mut paths, &mut seen, &text);
+            if let Some(path) = ns_string_to_string(value).and_then(|text| file_url_path(text)) {
+                push_existing_pasteboard_path(&mut paths, &mut seen, path);
             }
         }
     }
@@ -146,8 +146,10 @@ unsafe fn read_legacy_filenames_from_pasteboard(pasteboard: *mut Object) -> Vec<
     let mut seen = HashSet::new();
     for index in 0..count {
         let value: *mut Object = msg_send![list, objectAtIndex: index];
-        if let Some(text) = ns_string_to_string(value) {
-            push_normalized_pasteboard_path(&mut paths, &mut seen, &text);
+        if let Some(path) = ns_string_to_string(value) {
+            // 旧类型提供字面路径，空白和百分号可能都是文件名的一部分。
+            // The legacy type carries literal paths, where whitespace and percent signs may be part of the filename.
+            push_existing_pasteboard_path(&mut paths, &mut seen, path);
         }
     }
     paths
@@ -180,58 +182,34 @@ unsafe fn ns_string_to_string(value: *mut Object) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn push_normalized_pasteboard_path(paths: &mut Vec<String>, seen: &mut HashSet<String>, value: &str) {
-    if let Some(path) = normalize_macos_pasteboard_path(value) {
-        if seen.insert(path.clone()) {
-            paths.push(path);
-        }
+fn push_existing_pasteboard_path(paths: &mut Vec<String>, seen: &mut HashSet<String>, path: String) {
+    if Path::new(&path).exists() && seen.insert(path.clone()) {
+        paths.push(path);
     }
 }
 
 #[cfg(target_os = "macos")]
-fn normalize_macos_pasteboard_path(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+unsafe fn file_url_path(value: String) -> Option<String> {
+    // 绝对路径直接保留，其他值由 NSURL 识别并解码文件 URL，避免切开 UTF-8 字符。
+    // Keep absolute paths literal and let NSURL recognize and decode file URLs without slicing UTF-8 characters.
+    if Path::new(&value).is_absolute() {
+        return Some(value);
+    }
+    let url_class = Class::get("NSURL")?;
+    let input = ns_string(&value).ok()?;
+    let url: *mut Object = msg_send![url_class, URLWithString: input];
+    if url.is_null() {
         return None;
     }
-    let path = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
-        rest.to_string()
-    } else if let Some(rest) = trimmed.strip_prefix("file://") {
-        if rest.starts_with('/') {
-            rest.to_string()
-        } else {
-            format!("/{}", rest)
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("file:") {
-        rest.to_string()
-    } else {
-        trimmed.to_string()
-    };
-    let decoded = percent_decode_macos_path(&path);
-    if Path::new(&decoded).exists() {
-        Some(decoded)
-    } else {
-        None
+    let is_file_url: BOOL = msg_send![url, isFileURL];
+    if is_file_url == NO {
+        return None;
     }
-}
-
-#[cfg(target_os = "macos")]
-fn percent_decode_macos_path(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(hex);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
+    let host: *mut Object = msg_send![url, host];
+    if ns_string_to_string(host).is_some_and(|host| !host.is_empty() && !host.eq_ignore_ascii_case("localhost")) {
+        return None;
     }
-    String::from_utf8_lossy(&output).to_string()
+    ns_string_to_string(msg_send![url, path])
 }
 
 #[cfg(target_os = "macos")]

@@ -181,10 +181,16 @@ async function main() {
   }
   tauriArgs.push('--config', JSON.stringify({ build: { beforeDevCommand: null, devUrl } }));
 
+  const tauriEnv = { ...process.env, CLIPANCHOR_DEV_PORT: String(port) };
+  if (isWindows || process.platform === 'linux') {
+    // 开发数据驻留在仓库根目录，清理 Cargo 产物时仍保留本地记录。
+    // Keep development data at the repository root so cleaning Cargo artifacts preserves local records.
+    tauriEnv.CLIPANCHOR_DEV_DATA_DIR = join(process.cwd(), 'data');
+  }
   tauriProcess = spawn(process.execPath, tauriArgs, {
     stdio: 'inherit',
     windowsHide: true,
-    env: { ...process.env, CLIPANCHOR_DEV_PORT: String(port) }
+    env: tauriEnv
   });
   tauriProcess.once('error', (error) => {
     console.error(`Failed to start Tauri: ${error.message}`);

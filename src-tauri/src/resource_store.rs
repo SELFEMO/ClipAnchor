@@ -25,7 +25,7 @@ fn referenced_paths(state: &AppState) -> Result<HashSet<PathBuf>, String> {
     Ok(referenced)
 }
 
-fn owned_name(path: &Path) -> bool {
+pub(crate) fn owned_name(path: &Path) -> bool {
     let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("");
     uuid::Uuid::parse_str(stem.strip_suffix("-thumb").unwrap_or(stem)).is_ok()
 }

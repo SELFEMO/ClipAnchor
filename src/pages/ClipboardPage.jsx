@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Copy, FileIcon, FolderOpen, ImageIcon, Layers, Pencil, Pin, Plus, RefreshCw, Save, Search, ShieldCheck, Sparkles, Star, Trash, X } from 'lucide-react';
+import { ArrowUp, Check, Copy, FileIcon, FolderOpen, ImageIcon, Layers, Pencil, Pin, Plus, RefreshCw, Save, Search, ShieldCheck, Sparkles, Star, TextCursorInput, Trash, X } from 'lucide-react';
 import { api } from '../api.js';
 import { safeImageSrc } from '../safeImageSrc.js';
 import { useTransientScrollbar } from '../useTransientScrollbar.js';
@@ -122,7 +122,7 @@ function TextRecordDialog({ mode, value, t, onChange, onCancel, onSave }) {
   );
 }
 
-export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
+export default function ClipboardPage({ t, refreshKey, mode = 'clipboard', quickEntrySupported = false }) {
   const favoriteMode = mode === 'favorites';
   const paneRef = useRef(null);
   useTransientScrollbar(paneRef);
@@ -137,6 +137,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   const [draftText, setDraftText] = useState('');
   const [showBackTop, setShowBackTop] = useState(false);
   const [confirmConfig, setConfirmConfig] = useState(null);
+  const [quickEntryCopy, setQuickEntryCopy] = useState(null);
 
   useEffect(() => {
     setKind(favoriteMode ? 'favorite' : 'all');
@@ -179,6 +180,11 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     return scoped;
   }, [favoriteMode, kind, records]);
 
+  // 批量删除共用当前列表中的勾选记录，切换筛选后工具栏和确认框才能准确反映待删除内容。
+  // Bulk deletion shares the checked records in the current list so the toolbar and confirmation stay accurate after filtering.
+  const visibleSelectedRecords = visibleRecords.filter((record) => selected.has(record.id));
+  const visibleSelectedCount = visibleSelectedRecords.length;
+
   const stats = useMemo(() => {
     const pinned = records.filter((record) => record.is_pinned).length;
     const bytes = visibleRecords.reduce((sum, record) => sum + Number(record.bytes || 0), 0);
@@ -220,6 +226,19 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     } catch (error) { setActionError(String(error)); }
   }
 
+  async function addQuickEntry(record) {
+    setQuickEntryCopy({ id: record.id, pending: true });
+    try {
+      // 让数据库从收藏复制原文，以独立保存且不改剪贴板或原收藏。
+      // Copy the original text in the database so the new entry is independent of the clipboard and favorite.
+      await api.createQuickEntryFromFavorite(record.id);
+      setQuickEntryCopy({ id: record.id, pending: false });
+    } catch (error) {
+      setQuickEntryCopy(null);
+      setActionError(String(error));
+    }
+  }
+
   async function handlePinPopup(record) {
     try {
     if (!(await ensureRecordValid(record))) return;
@@ -246,7 +265,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
 
   function startEditText(record) {
     setEditingId(record.id);
-    setDraftText(record.text_content || record.summary || '');
+    setDraftText(record.text_content ?? record.summary ?? '');
     setDialogMode('edit');
   }
 
@@ -258,8 +277,9 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
 
   async function saveTextRecord() {
     try {
-    const text = draftText.trim();
-    if (!text) {
+    // 去除空白只用于判空，创建和编辑都保留草稿原文中的空格和换行。
+    // Trimming is only used to check for blank input so creation and edits preserve the draft's original spaces and line breaks.
+    if (!draftText.trim()) {
       setConfirmConfig({
         title: t('textRecordEmptyTitle'),
         message: t('textRecordEmpty'),
@@ -273,9 +293,9 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
     if (dialogMode === 'create') {
       // 收藏夹页面新增文本默认加入收藏，是为了让用户在当前工作区创建的内容立即出现在该工作区。
       // Text created from the Favorites page is favorited by default so content created in the current workspace appears there immediately.
-      await api.createTextRecord(text, favoriteMode);
+      await api.createTextRecord(draftText, favoriteMode);
     } else if (dialogMode === 'edit') {
-      await api.updateTextRecord(editingId, text);
+      await api.updateTextRecord(editingId, draftText);
     }
     closeDialog();
     refresh();
@@ -305,9 +325,8 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   }
 
   function removeSelected() {
-    const targets = visibleRecords.filter((record) => selected.has(record.id));
-    if (!targets.length) return;
-    const hasFavorites = targets.some((record) => record.is_pinned);
+    if (!visibleSelectedCount) return;
+    const hasFavorites = visibleSelectedRecords.some((record) => record.is_pinned);
     setConfirmConfig({
       title: hasFavorites ? t('confirmDeleteSelectedFavoriteTitle') : t('confirmDeleteSelectedTitle'),
       message: hasFavorites ? t('confirmDeleteSelectedFavorite') : t('confirmDeleteSelected'),
@@ -315,7 +334,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
       cancelLabel: t('cancel'),
       danger: true,
       onConfirm: async () => {
-        const ids = targets.map((record) => record.id);
+        const ids = visibleSelectedRecords.map((record) => record.id);
         await (hasFavorites ? api.deleteRecordsForce(ids) : api.deleteRecords(ids));
         setSelected(new Set());
         refresh();
@@ -361,6 +380,7 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
   return (
     <section className="clipboard-pane scroll-area" ref={paneRef}>
       {actionError ? <p className="runtime-warning" role="alert">{actionError}</p> : null}
+      {favoriteMode && quickEntrySupported ? <span className="visually-hidden" role="status">{quickEntryCopy?.pending === false ? t('quickEntryAdded') : ''}</span> : null}
       <div className="clipboard-hero compact-history-hero">
         <div>
           <p className="eyebrow">{favoriteMode ? t('favoritesEyebrow') : t('historyEyebrow')}</p>
@@ -401,8 +421,8 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
               <RefreshCw size={16} /> {t('refreshFavorites')}
             </button>
           ) : null}
-          <button className="soft-button danger-line" disabled={!selected.size} onClick={removeSelected}>
-            <Trash size={16} /> {t('delete')}{selected.size ? ` · ${selected.size}` : ''}
+          <button className="soft-button danger-line" disabled={!visibleSelectedCount} onClick={removeSelected}>
+            <Trash size={16} /> {t('delete')}{visibleSelectedCount ? ` · ${visibleSelectedCount}` : ''}
           </button>
         </div>
       </div>
@@ -457,6 +477,17 @@ export default function ClipboardPage({ t, refreshKey, mode = 'clipboard' }) {
                       <Pencil size={16} />
                     </button>
                   )}
+                  {favoriteMode && quickEntrySupported && record.kind === 'text' ? (
+                    <button
+                      className="icon-action"
+                      onClick={() => addQuickEntry(record)}
+                      disabled={quickEntryCopy?.pending}
+                      title={quickEntryCopy?.id === record.id && !quickEntryCopy.pending ? t('quickEntryAdded') : t('quickEntryAddFavorite')}
+                      aria-label={t('quickEntryAddFavorite')}
+                    >
+                      {quickEntryCopy?.id === record.id && !quickEntryCopy.pending ? <Check size={16} /> : <TextCursorInput size={16} />}
+                    </button>
+                  ) : null}
                   <button className={record.is_pinned ? 'icon-action active' : 'icon-action'} onClick={() => toggleFavorite(record)} title={record.is_pinned ? t('unmarkFavorite') : t('markFavorite')}>
                     <Star size={16} />
                   </button>

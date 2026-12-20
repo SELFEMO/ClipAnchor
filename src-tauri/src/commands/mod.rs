@@ -48,15 +48,18 @@ pub fn get_bootstrap(window: tauri::WebviewWindow, state: State<'_, AppState>) -
 #[tauri::command]
 pub fn check_shortcut_conflicts(
     shortcuts: ShortcutSettings,
+    app: AppHandle,
+    state: State<'_, AppState>,
 ) -> Result<Vec<ShortcutConflictPayload>, String> {
     if !crate::shortcut::global_shortcuts_supported() {
         // Linux 不展示快捷键设置，因此也不执行无意义的系统冲突探测，避免触发桌面环境兼容逻辑。
         // Linux does not expose shortcut settings, so system conflict probing is skipped to avoid invoking desktop-integration compatibility paths.
         return Ok(Vec::new());
     }
-    // 冲突扫描是只读诊断，独立于保存流程运行；这样默认组合一打开设置页就能提示，而不会先修改系统快捷键。
-    // Conflict scanning is read-only and separate from saving, so default bindings can warn immediately when Settings opens without first changing OS shortcuts.
-    Ok(crate::shortcut::detect_shortcut_conflicts(&shortcuts))
+    // 与设置提交共享锁，避免临时探测和真实注册同时使用同一个组合。
+    // Share the settings lock so native probes cannot overlap a saved registration for the same combination.
+    let _settings = state.settings.lock().map_err(|error| error.to_string())?;
+    Ok(crate::shortcut::detect_shortcut_conflicts(&app, &shortcuts))
 }
 
 // 凭据从模型序列化中排除，弹窗再只接收显示字段，防止事件绕过命令权限边界。
@@ -93,17 +96,8 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
     let previous = guard.clone();
     let mut next = settings::merge_patch(&previous, patch)?;
     if !crate::shortcut::global_shortcuts_supported() { next.shortcuts = previous.shortcuts.clone(); }
-    validate_shortcuts(&next)?;
-    let shortcuts_changed = crate::shortcut::global_shortcuts_supported() && previous.shortcuts != next.shortcuts;
+    let shortcut_changes = crate::shortcut::prepare_shortcut_changes(&app, &previous.shortcuts, &next.shortcuts)?;
     let autostart_changed = previous.auto_start != next.auto_start;
-    if shortcuts_changed {
-        if let Err(error) = crate::shortcut::sync_shortcuts(&app, &next.shortcuts) {
-            if let Err(restore) = crate::shortcut::sync_shortcuts(&app, &previous.shortcuts) {
-                return Err(format!("{}; previous shortcuts could not be restored: {}", error, restore));
-            }
-            return Err(error);
-        }
-    }
     let persistence = (|| {
         if autostart_changed {
             autostart::apply_with_data(next.auto_start, &state.paths.root, &state.paths.data)?;
@@ -112,10 +106,7 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
         settings::save(&state.paths, &next)
     })();
     if let Err(error) = persistence {
-        let mut failures = Vec::new();
-        if shortcuts_changed {
-            if let Err(restore) = crate::shortcut::sync_shortcuts(&app, &previous.shortcuts) { failures.push(format!("shortcut restore failed: {}", restore)); }
-        }
+        let mut failures = shortcut_changes.rollback(&app);
         if autostart_changed {
             if let Err(restore) = autostart::apply_with_data(previous.auto_start, &state.paths.root, &state.paths.data) { failures.push(format!("autostart restore failed: {}", restore)); }
         }
@@ -124,6 +115,9 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
     if settings::capture_settings_changed(&previous, &next) { state.capture_epoch.fetch_add(1, Ordering::SeqCst); }
     next.settings_epoch = previous.settings_epoch.saturating_add(1);
     *guard = next.clone();
+    for error in shortcut_changes.finish(&app) {
+        app_log::warn(&state.paths, "shortcut", format!("Could not release an obsolete shortcut: {error}"));
+    }
     drop(guard);
     drop(_storage);
     emit_settings(&app, &next);
@@ -312,10 +306,6 @@ pub(super) fn open_path_with_system(path: &Path) -> Result<(), String> {
     command.spawn().map_err(|error| error.to_string())?;
     Ok(())
 }
-fn validate_shortcuts(settings_value: &AppSettings) -> Result<(), String> {
-    crate::shortcut::validate_shortcut_settings(&settings_value.shortcuts)
-}
-
 #[cfg(test)]
 mod public_settings_tests {
     use super::*;

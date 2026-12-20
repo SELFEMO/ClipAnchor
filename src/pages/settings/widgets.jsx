@@ -8,9 +8,17 @@ export function Switch({ checked, onChange }) {
 }
 
 export function captureShortcut(event, setter) {
-  event.preventDefault();
+  // 保留 Tab 和 Shift+Tab 的键盘导航，按 Esc 离开录入框且保留已有快捷键。
+  // Keep keyboard navigation on Tab and Shift+Tab, and let Esc leave the field with the existing shortcut intact.
+  if (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) return;
+  if (event.key === 'Escape') {
+    event.currentTarget.blur();
+    return;
+  }
   const shortcut = captureShortcutValue(event);
-  if (shortcut) setter(shortcut);
+  if (!shortcut) return;
+  event.preventDefault();
+  setter(shortcut);
 }
 
 export function selectPortablePath(event) {

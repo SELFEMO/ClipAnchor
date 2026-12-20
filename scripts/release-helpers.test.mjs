@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { selectRelease, renderRecipes } from './homebrew.mjs';
 import { packagePortable } from './package-portable.mjs';
 
@@ -115,4 +117,33 @@ test('portable packaging contains the executable and refuses to overwrite user d
   writeFileSync(join(output, 'data', 'sentinel'), 'user-data');
   assert.throws(() => packagePortable(root, 'win32'), /already exists/);
   assert.equal(readFileSync(join(output, 'data', 'sentinel'), 'utf8'), 'user-data');
+});
+
+test('clean migrates legacy development data and keeps a second directory when data exists', {
+  skip: !['win32', 'linux'].includes(process.platform)
+}, (t) => {
+  const clean = fileURLToPath(new URL('./clean.mjs', import.meta.url));
+  for (const hasCurrentData of [false, true]) {
+    const root = fixture(t);
+    const target = join(root, 'src-tauri', 'target');
+    const legacy = join(target, 'debug', 'data');
+    const data = join(root, 'data');
+    mkdirSync(legacy, { recursive: true });
+    writeFileSync(join(legacy, 'clipanchor.db'), 'legacy history');
+    if (hasCurrentData) {
+      mkdirSync(data);
+      writeFileSync(join(data, 'clipanchor.db'), 'current history');
+    }
+
+    const result = spawnSync(process.execPath, [clean], { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.equal(existsSync(target), false);
+    assert.equal(readFileSync(join(data, 'clipanchor.db'), 'utf8'), hasCurrentData ? 'current history' : 'legacy history');
+    if (hasCurrentData) {
+      const backup = readdirSync(data).find((name) => name.startsWith('legacy-dev-'));
+      assert.ok(backup);
+      assert.equal(readFileSync(join(data, backup, 'clipanchor.db'), 'utf8'), 'legacy history');
+      assert.match(result.stderr, /kept legacy data .*separately/);
+    }
+  }
 });

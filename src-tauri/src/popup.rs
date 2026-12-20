@@ -2,9 +2,9 @@ use crate::{app_log, models::{AppSettings, AppState, ClipItem, ClipKind}};
 #[cfg(not(target_os = "linux"))]
 use crate::settings;
 use std::{thread, time::Duration};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Position, Size, WebviewUrl, WebviewWindowBuilder};
 #[cfg(not(target_os = "linux"))]
-use tauri::{LogicalPosition, Position};
+use tauri::Monitor;
 
 pub fn create_popup(app: &AppHandle, state: &AppState, item: &ClipItem, settings: &AppSettings) -> Result<(), String> {
     schedule_popup(app, state, item, settings, false)
@@ -52,10 +52,20 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
     crate::macos_native::prepare_background_popup(app);
     prune_transient_popups(app, state, pinned)?;
     let (popup_width, popup_height) = popup_size_for_item(settings, item);
-    let active_count = active_popup_count(app);
-    let offset = ((active_count % 6) as f64) * 20.0;
-    let (base_x, base_y) = safe_popup_position_for_app(app, settings.popup_x, settings.popup_y, popup_width, popup_height);
-    let (x, y) = safe_popup_position_for_app(app, base_x + offset, base_y + offset, popup_width, popup_height);
+    #[cfg(not(target_os = "linux"))]
+    let (popup_width, popup_height, position) = if let Some(monitor) = popup_anchor_monitor(app) {
+        let area = monitor_work_area(&monitor);
+        let popup_width = popup_width.clamp(260.0, (area.width / area.scale).max(260.0));
+        let popup_height = popup_height.clamp(118.0, (area.height / area.scale).max(118.0));
+        let offset = ((active_popup_count(app) % 6) as f64) * 20.0;
+        let (x, y) = area.clamp_logical_offset(settings.popup_x + offset, settings.popup_y + offset, popup_width, popup_height);
+        let position = desktop_position(area.left + x * area.scale, area.top + y * area.scale);
+        (popup_width, popup_height, Some(position))
+    } else {
+        (popup_width, popup_height, None)
+    };
+    #[cfg(target_os = "linux")]
+    let position = None;
     let label = popup_label(&item.id);
     let url = WebviewUrl::App(format!("index.html?view=popup&id={}", encode_query_component(&item.id)).into());
 
@@ -77,12 +87,6 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
         .title(label.clone())
         .inner_size(popup_width, popup_height)
         .min_inner_size(260.0, 118.0);
-    #[cfg(not(target_os = "linux"))]
-    let builder = {
-        // 非 Linux 平台支持应用指定窗口初始位置，因此创建阶段直接写入坐标可避免首帧跳动。
-        // Non-Linux platforms allow application-selected initial positions, so assigning coordinates at creation avoids a first-frame jump.
-        builder.position(x, y)
-    };
     let window = builder
         .decorations(false)
         // 透明窗口是弹窗圆角生效的原生前提；仅靠 CSS 圆角无法裁掉 WebView 宿主窗口的直角底板。
@@ -112,27 +116,34 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
     });
     let _ = window.set_shadow(false);
     crate::macos_native::configure_popup_for_current_space(&window);
+    // 显示前应用桌面坐标，Windows 使用目标显示器的实际像素和原点。
+    // Apply the desktop position before showing the window, using the destination monitor's actual pixels and origin on Windows.
+    if let Some(position) = position {
+        window.set_position(position).map_err(|error| error.to_string())?;
+        #[cfg(target_os = "windows")]
+        // 跨屏移动后按目标 DPI 还原逻辑尺寸，裁切使用的尺寸才与实际窗口一致。
+        // Set the logical size on the destination DPI so the work-area calculation matches the actual window.
+        window.set_size(LogicalSize::new(popup_width, popup_height)).map_err(|error| error.to_string())?;
+    }
     apply_native_popup_shape(&window);
-    apply_popup_position(&window, x, y)?;
     if pinned {
         // 历史记录回放需要一出生就是置顶态，同时启用原生可缩放性，让前端角标能调用系统级 resize 拖拽而不是高频手动改尺寸。
         // History replay must be born pinned and resizable so the frontend corner can use OS-level resize dragging instead of high-frequency manual resizing.
         window.set_always_on_top(true).map_err(|error| error.to_string())?;
         window.set_resizable(true).map_err(|error| error.to_string())?;
     }
-    let placement = if popup_position_supported() {
-        format!("{:.0},{:.0}", x, y)
-    } else {
-        // Linux 日志明确标记由合成器定位，是为了排查问题时不会把仅用于尺寸计算的坐标误认为已成功应用。
-        // Linux logs explicitly name compositor placement so diagnostic output never mistakes calculation-only coordinates for applied positions.
-        "compositor".to_string()
+    let placement = match position {
+        Some(Position::Physical(position)) => format!("{},{}", position.x, position.y),
+        Some(Position::Logical(position)) => format!("{:.0},{:.0}", position.x, position.y),
+        None if cfg!(target_os = "linux") => "compositor".to_string(),
+        None => "system default".to_string(),
     };
     app_log::info(&state.paths, "popup", format!("popup window built label={} size={:.0}x{:.0} placement={}", label, popup_width, popup_height, placement));
-    delayed_show_popup(app, &popup_label(&item.id), pinned, x, y);
+    delayed_show_popup(app, &popup_label(&item.id), pinned, position);
     Ok(())
 }
 
-fn delayed_show_popup(app: &AppHandle, label: &str, pinned: bool, x: f64, y: f64) {
+fn delayed_show_popup(app: &AppHandle, label: &str, pinned: bool, position: Option<Position>) {
     let handle = app.clone();
     let label = label.to_string();
     thread::spawn(move || {
@@ -145,31 +156,21 @@ fn delayed_show_popup(app: &AppHandle, label: &str, pinned: bool, x: f64, y: f64
             if let Some(window) = ui_handle.get_webview_window(&label_for_show) {
                 // 支持精确定位的平台在显示前后各应用一次坐标，是为了避免窗口映射阶段产生可见跳动；Linux 则由合成器负责落点。
                 // Platforms with exact positioning apply coordinates around mapping to avoid a visible jump, while Linux leaves placement to the compositor.
-                let _ = apply_popup_position(&window, x, y);
+                if let Some(position) = position {
+                    let _ = window.set_position(position);
+                }
                 let _ = window.set_shadow(false);
                 crate::macos_native::configure_popup_for_current_space(&window);
                 let _ = window.show();
-                let _ = apply_popup_position(&window, x, y);
+                if let Some(position) = position {
+                    let _ = window.set_position(position);
+                }
                 // 显示后再次应用圆角 Region，是为了覆盖 WebView2 首次显示时重建底层窗口导致的裁剪丢失。
                 // The rounded region is reapplied after show to survive WebView2 recreating its backing window during first paint.
                 apply_native_popup_shape(&window);
             }
         });
     });
-}
-
-#[cfg(not(target_os = "linux"))]
-fn apply_popup_position(window: &tauri::WebviewWindow, x: f64, y: f64) -> Result<(), String> {
-    window
-        .set_position(Position::Logical(LogicalPosition { x, y }))
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn apply_popup_position(_window: &tauri::WebviewWindow, _x: f64, _y: f64) -> Result<(), String> {
-    // Wayland 不提供顶层窗口绝对定位协议，继续重试只会制造抖动和错误预期，因此 Linux 明确交由合成器放置。
-    // Wayland exposes no absolute top-level positioning protocol, so retries only create jitter and false expectations; Linux explicitly delegates placement to the compositor.
-    Ok(())
 }
 
 pub fn popup_position_supported() -> bool {
@@ -239,7 +240,8 @@ pub fn save_position(app: &AppHandle, state: &AppState, x: f64, y: f64) -> Resul
     app_log::info(&state.paths, "settings", format!("save popup anchor requested: {:.0},{:.0}", x, y));
     let settings_snapshot = state.settings.lock().map_err(|error| error.to_string())?.clone();
     let (popup_width, popup_height) = popup_size(&settings_snapshot);
-    let (safe_x, safe_y) = safe_popup_position_for_app(app, x, y, popup_width, popup_height);
+    let monitor = popup_anchor_monitor(app).ok_or_else(|| "No monitor available for popup placement".to_string())?;
+    let (safe_x, safe_y) = monitor_work_area(&monitor).clamp_logical_offset(x, y, popup_width.max(260.0), popup_height.max(118.0));
     let updated = settings::commit(state, |settings| {
         settings.popup_x = safe_x;
         settings.popup_y = safe_y;
@@ -248,17 +250,60 @@ pub fn save_position(app: &AppHandle, state: &AppState, x: f64, y: f64) -> Resul
     Ok(())
 }
 
-fn safe_popup_position_for_app(app: &AppHandle, x: f64, y: f64, popup_width: f64, popup_height: f64) -> (f64, f64) {
-    let (max_x, max_y) = app.primary_monitor().ok().flatten().map(|monitor| {
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let width = size.width as f64 / scale;
-        let height = size.height as f64 / scale;
-        ((width - popup_width).max(0.0), (height - popup_height).max(0.0))
-    }).unwrap_or((4096.0, 4096.0));
-    let safe_x = if x.is_finite() { x.clamp(0.0, max_x) } else { 24.0 };
-    let safe_y = if y.is_finite() { y.clamp(0.0, max_y) } else { 24.0 };
-    (safe_x, safe_y)
+#[cfg(not(target_os = "linux"))]
+fn popup_anchor_monitor(app: &AppHandle) -> Option<Monitor> {
+    // 设置地图保存的是屏幕内的偏移，用主窗口所在屏幕解释这些坐标。
+    // The settings map saves offsets within a screen, so resolve them against the main window's monitor.
+    app.get_webview_window("main")
+        .and_then(|window| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct MonitorWorkArea {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) scale: f64,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MonitorWorkArea {
+    fn clamp_logical_offset(&self, x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+        let x = if x.is_finite() { x } else { 24.0 };
+        let y = if y.is_finite() { y } else { 24.0 };
+        (
+            x.clamp(0.0, (self.width / self.scale - width).max(0.0)),
+            y.clamp(0.0, (self.height / self.scale - height).max(0.0)),
+        )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn monitor_work_area(monitor: &Monitor) -> MonitorWorkArea {
+    let area = monitor.work_area();
+    // Tauri 用物理值报告工作区。Windows 桌面坐标保留物理值，macOS 转回全局逻辑点。
+    // Tauri reports a physical work area. Keep desktop coordinates physical on Windows and convert to global logical points on macOS.
+    let scale = if cfg!(target_os = "windows") { monitor.scale_factor() } else { 1.0 };
+    let position_scale = scale / monitor.scale_factor();
+    MonitorWorkArea {
+        left: f64::from(area.position.x) * position_scale,
+        top: f64::from(area.position.y) * position_scale,
+        width: f64::from(area.size.width) * position_scale,
+        height: f64::from(area.size.height) * position_scale,
+        scale,
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn desktop_position(x: f64, y: f64) -> Position {
+    Position::Physical(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn desktop_position(x: f64, y: f64) -> Position {
+    Position::Logical(tauri::LogicalPosition::new(x, y))
 }
 
 // Linux 不提供可保存的绝对弹窗锚点，因此通用定位尺寸仅在支持应用控制坐标的平台参与编译，避免 Linux 产生未使用函数警告。
@@ -331,6 +376,7 @@ fn prune_transient_popups(app: &AppHandle, state: &AppState, incoming_pinned: bo
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn active_popup_count(app: &AppHandle) -> usize {
     // 只根据当前仍然存在的弹窗计算堆叠偏移，是为了让所有未钉住弹窗消失后新弹窗回到用户保存的默认位置。
     // The stack offset is based only on currently existing popup windows so a new popup returns to the saved default position after previous temporary popups disappear.
@@ -349,4 +395,20 @@ fn encode_query_component(value: &str) -> String {
             _ => format!("%{:02X}", byte),
         }
     }).collect::<Vec<_>>().join("")
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_position_fits_a_scaled_work_area_with_negative_origin() {
+        let area = MonitorWorkArea { left: -2400.0, top: 60.0, width: 2400.0, height: 1440.0, scale: 1.5 };
+        let (x, y) = area.clamp_logical_offset(1600.0, 1000.0, 340.0, 220.0);
+        assert_eq!((x, y), (1260.0, 740.0));
+        assert_eq!(
+            desktop_position(area.left + x * area.scale, area.top + y * area.scale),
+            Position::Physical(tauri::PhysicalPosition::new(-510, 1170)),
+        );
+    }
 }

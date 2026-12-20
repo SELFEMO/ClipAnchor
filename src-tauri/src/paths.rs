@@ -39,6 +39,10 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    if let Some(data) = development_data_dir() {
+        return Ok(data);
+    }
     // 非 macOS/Linux 平台继续使用可执行文件同级 data 目录，保持便携包的既有行为。
     // Non-macOS/Linux platforms keep using the data directory beside the executable to preserve portable-package behavior.
     Ok(root.join("data"))
@@ -46,6 +50,9 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
+    if let Some(data) = development_data_dir() {
+        return Ok(data);
+    }
     let sibling = root.join("data");
     let portable = portable_mode_requested();
     let custom = env::var("CLIPANCHOR_DATA_DIR").ok();
@@ -56,14 +63,22 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     }
 
     if directory_is_writable(&sibling) {
-        // 开发环境和解压式 Linux 包通常位于用户可写目录；优先使用同级 data 才能保留真正的便携体验。
-        // Development and unpacked Linux builds usually live in writable user folders, so the sibling data directory remains the first choice for portability.
+        // 解压式 Linux 包可在用户可写目录使用同级 data，以便随应用目录迁移。
+        // Unpacked Linux builds use writable sibling data so it can move along with the application directory.
         return Ok(select_linux_data_dir(false, None, &sibling, true, PathBuf::new()));
     }
 
     // deb/rpm 安装后的可执行文件通常位于 /usr/bin 或 /usr/lib，普通用户无法写入同级 data；回退到用户数据目录可避免 SQLite/settings 初始化失败。
     // After deb/rpm installation the executable usually lives under /usr/bin or /usr/lib, where normal users cannot write sibling data; falling back prevents SQLite/settings startup failures.
     Ok(select_linux_data_dir(false, None, &sibling, false, linux_user_data_dir()?))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn development_data_dir() -> Option<PathBuf> {
+    // 只在 Tauri 开发模式接受启动器指定的绝对路径，安装包沿用各平台的存储规则。
+    // Accept the launcher's absolute path only in Tauri development mode so packages retain platform storage rules.
+    if !tauri::is_dev() { return None; }
+    env::var_os("CLIPANCHOR_DEV_DATA_DIR").map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
 #[cfg(any(target_os = "linux", test))]

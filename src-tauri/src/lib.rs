@@ -17,6 +17,11 @@ mod secrets;
 mod macos_native;
 mod paths;
 mod popup;
+mod quick_entry;
+#[cfg(target_os = "macos")]
+mod quick_entry_macos;
+#[cfg(target_os = "windows")]
+mod quick_entry_windows;
 mod settings;
 mod shortcut;
 mod tray;
@@ -116,7 +121,7 @@ pub fn run() {
         app_log::error(&panic_log_paths, "panic", format!("{}", info));
     }));
 
-    let app = match tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             match shortcut::handle_external_shortcut_args(app, &args) {
@@ -162,7 +167,10 @@ pub fn run() {
             }
             _ => {}
         })
-        .manage(state)
+        .manage(state);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let builder = builder.manage(quick_entry::SessionState::default());
+    let app = match builder
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             list_language_packs,
@@ -182,6 +190,16 @@ pub fn run() {
             set_clipboard_paused,
             set_autostart,
             list_history,
+            quick_entry::list_quick_entries,
+            quick_entry::create_quick_entry,
+            quick_entry::create_quick_entry_from_favorite,
+            quick_entry::update_quick_entry,
+            quick_entry::delete_quick_entry,
+            quick_entry::move_quick_entry,
+            quick_entry::get_quick_entry_panel,
+            quick_entry::select_quick_entry,
+            quick_entry::cancel_quick_entry,
+            quick_entry::open_quick_entry_accessibility,
             delete_records,
             delete_records_force,
             clear_all_data,
@@ -279,7 +297,7 @@ pub fn run() {
             match state.settings.lock() {
                 Ok(settings) => {
                     if let Err(error) = shortcut::sync_shortcuts(&handle, &settings.shortcuts) {
-                        log_startup_issue(&state, &format!("Global shortcut registration skipped: {}", error));
+                        log_startup_issue(&state, &format!("Some global shortcuts could not be registered: {}", error));
                     } else if shortcut::global_shortcuts_supported() {
                         log_startup_issue(&state, "Global shortcuts initialized");
                     } else {

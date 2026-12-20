@@ -7911,3 +7911,268 @@ body:not(.clipanchor-popup-body) .workspace-header.compact-workspace-header {
 /* 保持持久化和权限错误可见，避免用户把失败误认为已保存。 */
 /* Keep persistence and permission failures visible so failed actions cannot look saved. */
 .runtime-warning { padding: 10px 14px; margin: 8px 12px; color: var(--text-strong); border: 1px solid #b76c28; border-radius: 8px; background: rgba(183, 108, 40, .12); overflow-wrap: anywhere; }
+
+.quick-entry-toolbar,
+.quick-entry-accessibility {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.quick-entry-toolbar p,
+.quick-entry-accessibility p {
+  flex: 1 1 230px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.quick-entry-accessibility {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.quick-entry-editor-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+}
+
+.quick-entry-editor-backdrop::before {
+  position: absolute;
+  inset: 0;
+  background: rgba(2, 6, 16, .48);
+  content: '';
+}
+
+.theme-light .quick-entry-editor-backdrop::before { background: rgba(8, 14, 24, .25); }
+
+.quick-entry-editor {
+  position: relative;
+  display: grid;
+  gap: 10px;
+  width: min(560px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  background: var(--panel-solid);
+  box-shadow: 0 18px 44px var(--shadow);
+}
+
+.quick-entry-editor label {
+  color: var(--text-strong);
+  font-weight: 700;
+}
+
+.quick-entry-editor .text-record-editor {
+  min-height: 108px;
+  font: inherit;
+}
+
+.quick-entry-editor .text-record-editor:focus-visible {
+  border-color: var(--accent);
+}
+
+.quick-entry-editor .modal-actions { margin-top: 0; }
+
+/* 仅淡化背景和移动编辑卡片，开关时不用重新布局片段列表。 */
+/* Fade the backdrop and move only the editor card so opening and closing don't reflow the list. */
+@media (prefers-reduced-motion: no-preference) {
+  .quick-entry-editor-backdrop::before { animation: quick-entry-fade-in 260ms ease-out both; }
+  .quick-entry-editor { animation: quick-entry-editor-in 260ms cubic-bezier(.2, .7, .25, 1) both; }
+  .quick-entry-editor-backdrop.is-closing::before { animation: quick-entry-fade-out 180ms ease-in both; }
+  .quick-entry-editor-backdrop.is-closing .quick-entry-editor { animation: quick-entry-editor-out 180ms ease-in both; }
+}
+
+@keyframes quick-entry-editor-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes quick-entry-editor-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(6px); }
+}
+
+.quick-entry-list {
+  display: grid;
+  gap: 7px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.quick-entry-list-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 7px;
+  min-height: 47px;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.quick-entry-list-row.is-dragging { opacity: .45; }
+
+.quick-entry-list-row.drop-before::before,
+.quick-entry-list-row.drop-after::after {
+  position: absolute;
+  inset-inline: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  content: '';
+  pointer-events: none;
+}
+
+.quick-entry-list-row.drop-before::before { top: -5px; }
+.quick-entry-list-row.drop-after::after { bottom: -5px; }
+
+.quick-entry-grip {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  color: var(--muted);
+  border-radius: 6px;
+  cursor: grab;
+}
+
+.quick-entry-grip:hover { background: var(--surface-hover); }
+.quick-entry-grip:active { cursor: grabbing; }
+
+.quick-entry-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--text-strong);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.quick-entry-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.quick-entry-divider::after {
+  flex: 1;
+  height: 1px;
+  background: var(--line-strong);
+  content: '';
+}
+
+.quick-entry-window {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  height: 100vh;
+  padding: 16px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  outline: none;
+  background: var(--panel-solid);
+  color: var(--text);
+}
+
+.quick-entry-window h1,
+.quick-entry-feedback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin: 0;
+  padding: 0 8px;
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.quick-entry-window h1 svg,
+.quick-entry-feedback svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+/* 两组用图标区分，使每个可见条目都保留完整的一行。 */
+/* Distinguish the groups with icons so each visible item keeps a full row. */
+.quick-entry-options {
+  min-height: 0;
+  max-height: calc(var(--quick-entry-visible-rows) * 30px);
+  overflow-y: auto;
+  outline: none;
+  scrollbar-gutter: stable;
+}
+
+.quick-entry-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+  font-size: 13px;
+}
+
+.quick-entry-option[aria-selected='true'],
+.quick-entry-option:hover {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+
+.quick-entry-option[aria-selected='true'] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel-solid));
+}
+
+.quick-entry-option svg { flex-shrink: 0; color: var(--muted); }
+
+.quick-entry-option span,
+.quick-entry-window-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.quick-entry-window-status {
+  height: 30px;
+  margin: 0;
+  padding: 0 8px;
+  color: var(--muted);
+  line-height: 30px;
+  font-size: 13px;
+}
+
+@keyframes quick-entry-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes quick-entry-fade-out { from { opacity: 1; } to { opacity: 0; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  .quick-entry-window:not(.motion-performance) { animation: quick-entry-fade-in 120ms ease-out; }
+  .quick-entry-window.is-leaving:not(.motion-performance) { animation: quick-entry-fade-out var(--quick-entry-leave-ms) ease-in forwards; }
+  .quick-entry-window.is-feedback:not(.motion-performance) {
+    animation: quick-entry-fade-in 120ms ease-out, quick-entry-fade-out 100ms ease-in 2850ms forwards;
+  }
+}

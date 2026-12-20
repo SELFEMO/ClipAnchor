@@ -1,0 +1,11 @@
+{
+  "identifier": "quick-entry",
+  "description": "Permissions for the Quick Entry panel",
+  "windows": ["clipanchor-quick-entry"],
+  "platforms": ["windows", "macOS"],
+  "permissions": [
+    "allow-quick-entry-panel-commands",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

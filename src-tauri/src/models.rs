@@ -37,6 +37,7 @@ pub struct ShortcutSettings {
     pub enter_light_mode: String,
     pub toggle_theme_mode: String,
     pub toggle_clipboard_pause: String,
+    pub quick_entry: String,
 }
 
 impl Default for ShortcutSettings {
@@ -48,6 +49,7 @@ impl Default for ShortcutSettings {
             enter_light_mode: "Ctrl+Shift+L".into(),
             toggle_theme_mode: "Ctrl+Shift+T".into(),
             toggle_clipboard_pause: "Ctrl+Shift+S".into(),
+            quick_entry: if cfg!(target_os = "macos") { "Control+Option+J" } else { "Ctrl+Alt+J" }.into(),
         }
     }
 }

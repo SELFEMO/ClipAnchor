@@ -4,8 +4,6 @@ use crate::{
     models::{ShortcutConflictPayload, ShortcutSettings},
     settings,
 };
-#[cfg(target_os = "windows")]
-use std::{collections::HashSet, sync::{Mutex, OnceLock}, thread, time::Duration};
 #[cfg(target_os = "linux")]
 use std::{
     fs,
@@ -30,6 +28,7 @@ pub(crate) enum ShortcutAction {
     EnterLightMode,
     ToggleThemeMode,
     ToggleClipboardPause,
+    QuickEntry,
 }
 
 impl ShortcutAction {
@@ -42,6 +41,7 @@ impl ShortcutAction {
             Self::EnterLightMode => "enter-light-mode",
             Self::ToggleThemeMode => "toggle-theme-mode",
             Self::ToggleClipboardPause => "toggle-clipboard-pause",
+            Self::QuickEntry => "quick-entry",
         }
     }
 
@@ -109,10 +109,6 @@ pub(crate) fn action_from_cli_id(value: &str) -> Option<ShortcutAction> {
     }
 }
 
-#[cfg(target_os = "windows")]
-static WINDOWS_FALLBACK_STARTED: OnceLock<()> = OnceLock::new();
-#[cfg(target_os = "windows")]
-static WINDOWS_FALLBACK_BINDINGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static LINUX_TRIGGER_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -120,39 +116,38 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         if event.state != ShortcutState::Pressed {
             return;
         }
-        let Some(state) = app.try_state::<crate::models::AppState>() else { return; };
-        app_log::info(
-            &state.paths,
-            "shortcut",
-            "native shortcut event received",
-        );
-        let settings_snapshot = match state.settings.lock() {
-            Ok(guard) => guard.clone(),
-            Err(error) => {
-                app_log::warn(
-                    &state.paths,
-                    "shortcut",
-                    format!("native shortcut event ignored because settings are locked: {}", error),
-                );
-                return;
-            }
-        };
-        let Some(action) = action_for_pressed_shortcut(&settings_snapshot.shortcuts, shortcut) else {
+        let app = app.clone();
+        let shortcut = *shortcut;
+        // 插件在回调期间持有自己的注册表锁，返回之后再读设置和执行动作。
+        // The plugin holds its registration lock during the callback. Read settings and perform actions after returning.
+        tauri::async_runtime::spawn_blocking(move || handle_native_press(&app, &shortcut));
+    }).build()
+}
+
+fn handle_native_press(app: &AppHandle, shortcut: &Shortcut) {
+    let Some(state) = app.try_state::<crate::models::AppState>() else { return; };
+    app_log::info(&state.paths, "shortcut", "native shortcut event received");
+    let action = match state.settings.lock() {
+        Ok(guard) => {
+            if !app.global_shortcut().is_registered(*shortcut) { return; }
+            action_for_pressed_shortcut(&guard.shortcuts, shortcut)
+        }
+        Err(error) => {
             app_log::warn(
                 &state.paths,
                 "shortcut",
-                "native shortcut event did not match current settings",
+                format!("native shortcut event ignored because settings are locked: {}", error),
             );
             return;
-        };
-        if let Err(error) = handle_action(app, &state, action) {
-            app_log::warn(
-                &state.paths,
-                "shortcut",
-                format!("native shortcut action {:?} failed: {}", action, error),
-            );
         }
-    }).build()
+    };
+    let Some(action) = action else {
+        app_log::warn(&state.paths, "shortcut", "native shortcut event did not match current settings");
+        return;
+    };
+    if let Err(error) = handle_action(app, &state, action) {
+        app_log::warn(&state.paths, "shortcut", format!("native shortcut action {:?} failed: {}", action, error));
+    }
 }
 
 pub fn sync_shortcuts(app: &AppHandle, shortcuts: &ShortcutSettings) -> Result<(), String> {
@@ -201,77 +196,15 @@ pub fn sync_shortcuts(app: &AppHandle, shortcuts: &ShortcutSettings) -> Result<(
 
     #[cfg(not(target_os = "linux"))]
     {
+        // 启动逐条尝试原生注册，任何冲突都不会阻断其他快捷键。
+        // Attempt every native registration at startup so a conflict cannot block the other shortcuts.
         let manager = app.global_shortcut();
-        manager.unregister_all().map_err(|error| error.to_string())?;
-        let configured = [
-            &shortcuts.toggle_pin_service,
-            &shortcuts.toggle_history_service,
-            &shortcuts.toggle_main_window,
-            &shortcuts.enter_light_mode,
-            &shortcuts.toggle_theme_mode,
-            &shortcuts.toggle_clipboard_pause,
-        ];
-
         let mut errors = Vec::new();
-        #[cfg(target_os = "windows")]
-        let mut failed_bindings = HashSet::new();
-        for shortcut in configured {
-            match parse_shortcut(shortcut) {
-                Ok(parsed) => {
-                    if let Err(error) = manager.register(parsed) {
-                        errors.push(format!("{}: {}", shortcut, error));
-                        #[cfg(target_os = "windows")]
-                        failed_bindings.insert(canonical_shortcut_string(shortcut));
-                    }
-                }
-                Err(error) => errors.push(format!("{}: {}", shortcut, error)),
-            }
+        for (_, key, value) in shortcut_entries(shortcuts) {
+            let registered = parse_shortcut(value).and_then(|shortcut| manager.register(shortcut).map_err(|error| error.to_string()));
+            if let Err(error) = registered { errors.push(format!("{key} ({value}): {error}")); }
         }
-
-        // 已注册的组合只由原生回调执行；后备集合随每次同步替换，避免同一次按键反向切换两次。
-        // Registered bindings execute only through native callbacks; replace the fallback set on every sync to prevent two opposite toggles from one press.
-        #[cfg(target_os = "windows")]
-        {
-            if failed_bindings.iter().any(|binding| binding.split('+').last().and_then(key_code_from_name).is_none()) {
-                return Err("A shortcut could not be registered and is unsupported by the keyboard fallback".into());
-            }
-            *WINDOWS_FALLBACK_BINDINGS.get_or_init(|| Mutex::new(HashSet::new())).lock().map_err(|error| error.to_string())? = failed_bindings;
-        }
-        if errors.is_empty() {
-            if let Some(state) = app.try_state::<crate::models::AppState>() {
-                app_log::info(
-                    &state.paths,
-                    "shortcut",
-                    "native global shortcut backend accepted all registrations",
-                );
-            }
-            return Ok(());
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            // Windows 原生注册失败后由轮询后备继续提供快捷键，因此这里必须把后备成功启动视为同步成功，避免返回一个永远不可达的错误分支。
-            // Windows keeps shortcuts available through the polling fallback after native registration fails, so starting that fallback is a successful sync and must not leave an unreachable error branch.
-            ensure_windows_keyboard_fallback(app.clone());
-            if let Some(state) = app.try_state::<crate::models::AppState>() {
-                app_log::warn(
-                    &state.paths,
-                    "shortcut",
-                    format!(
-                        "native shortcut registration incomplete; Windows polling fallback enabled: {}",
-                        errors.join("; ")
-                    ),
-                );
-            }
-            Ok(())
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            // 其他非 Linux 平台没有 Windows 轮询后备，必须把注册错误返回给调用方，避免界面误以为快捷键已经可用。
-            // Other non-Linux platforms do not have the Windows polling fallback, so registration errors must reach the caller instead of letting the UI assume shortcuts are active.
-            Err(errors.join("; "))
-        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 }
 
@@ -362,21 +295,9 @@ pub(crate) fn sync_linux_gnome_fallback(
 }
 
 fn action_for_pressed_shortcut(shortcuts: &ShortcutSettings, pressed: &Shortcut) -> Option<ShortcutAction> {
-    if shortcut_matches(&shortcuts.toggle_pin_service, pressed) {
-        Some(ShortcutAction::TogglePinService)
-    } else if shortcut_matches(&shortcuts.toggle_history_service, pressed) {
-        Some(ShortcutAction::ToggleHistoryService)
-    } else if shortcut_matches(&shortcuts.toggle_main_window, pressed) {
-        Some(ShortcutAction::ToggleMainWindow)
-    } else if shortcut_matches(&shortcuts.enter_light_mode, pressed) {
-        Some(ShortcutAction::EnterLightMode)
-    } else if shortcut_matches(&shortcuts.toggle_theme_mode, pressed) {
-        Some(ShortcutAction::ToggleThemeMode)
-    } else if shortcut_matches(&shortcuts.toggle_clipboard_pause, pressed) {
-        Some(ShortcutAction::ToggleClipboardPause)
-    } else {
-        None
-    }
+    shortcut_entries(shortcuts).into_iter().find_map(|(action, _, value)| {
+        parse_shortcut(value).ok().filter(|parsed| parsed == pressed).map(|_| action)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -395,6 +316,7 @@ fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: Short
     match action {
         ShortcutAction::ToggleMainWindow => return toggle_main_window(app),
         ShortcutAction::EnterLightMode => return hide_main_window(app),
+        ShortcutAction::QuickEntry => { crate::quick_entry::open(app); return Ok(()); }
         ShortcutAction::ToggleThemeMode => {}
         ShortcutAction::ToggleClipboardPause => {}
         ShortcutAction::TogglePinService | ShortcutAction::ToggleHistoryService => {}
@@ -406,7 +328,7 @@ fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: Short
             ShortcutAction::ToggleHistoryService => settings.history_service_enabled = !settings.history_service_enabled,
             ShortcutAction::ToggleThemeMode => settings.theme = if settings.theme == "light" { "dark".into() } else { "light".into() },
             ShortcutAction::ToggleClipboardPause => settings.clipboard_paused = !settings.clipboard_paused,
-            ShortcutAction::ToggleMainWindow | ShortcutAction::EnterLightMode => {}
+            ShortcutAction::ToggleMainWindow | ShortcutAction::EnterLightMode | ShortcutAction::QuickEntry => {}
         }
     })?;
     // 快捷键与界面共享原子提交和脱敏广播，避免保存失败或凭据跨窗口暴露。
@@ -428,10 +350,6 @@ fn toggle_main_window(app: &AppHandle) -> Result<(), String> {
 
 fn hide_main_window(app: &AppHandle) -> Result<(), String> {
     crate::window_control::hide_main_window(app)
-}
-
-fn shortcut_matches(configured: &str, pressed: &Shortcut) -> bool {
-    parse_shortcut(configured).map(|shortcut| &shortcut == pressed).unwrap_or(false)
 }
 
 fn parse_shortcut(value: &str) -> Result<Shortcut, String> {
@@ -486,40 +404,101 @@ fn canonical_shortcut_token(token: &str) -> String {
 }
 
 
-fn shortcut_entries(shortcuts: &ShortcutSettings) -> [(&'static str, &str); 6] {
+fn shortcut_entries(shortcuts: &ShortcutSettings) -> [(ShortcutAction, &'static str, &str); 7] {
     [
-        ("toggle_pin_service", shortcuts.toggle_pin_service.as_str()),
-        ("toggle_history_service", shortcuts.toggle_history_service.as_str()),
-        ("toggle_main_window", shortcuts.toggle_main_window.as_str()),
-        ("enter_light_mode", shortcuts.enter_light_mode.as_str()),
-        ("toggle_theme_mode", shortcuts.toggle_theme_mode.as_str()),
-        ("toggle_clipboard_pause", shortcuts.toggle_clipboard_pause.as_str()),
+        (ShortcutAction::TogglePinService, "toggle_pin_service", &shortcuts.toggle_pin_service),
+        (ShortcutAction::ToggleHistoryService, "toggle_history_service", &shortcuts.toggle_history_service),
+        (ShortcutAction::ToggleMainWindow, "toggle_main_window", &shortcuts.toggle_main_window),
+        (ShortcutAction::EnterLightMode, "enter_light_mode", &shortcuts.enter_light_mode),
+        (ShortcutAction::ToggleThemeMode, "toggle_theme_mode", &shortcuts.toggle_theme_mode),
+        (ShortcutAction::ToggleClipboardPause, "toggle_clipboard_pause", &shortcuts.toggle_clipboard_pause),
+        (ShortcutAction::QuickEntry, "quick_entry", &shortcuts.quick_entry),
     ]
 }
 
+#[cfg(test)]
 pub(crate) fn validate_shortcut_settings(shortcuts: &ShortcutSettings) -> Result<(), String> {
     let mut seen = Vec::new();
-    for (_, value) in shortcut_entries(shortcuts) {
-        parse_shortcut(value).map_err(|_| format!("Invalid shortcut: {}", value))?;
-        let normalized = canonical_shortcut_string(value).to_ascii_lowercase();
-        if seen.contains(&normalized) {
+    for (_, _, value) in shortcut_entries(shortcuts) {
+        let parsed = parse_shortcut(value).map_err(|_| format!("Invalid shortcut: {}", value))?;
+        if seen.contains(&parsed) {
             return Err(format!("Shortcut conflict: {}", value));
         }
-        seen.push(normalized);
+        seen.push(parsed);
     }
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct ShortcutChanges {
+    added: Vec<Shortcut>,
+    retired: Vec<Shortcut>,
+}
+
+impl ShortcutChanges {
+    pub(crate) fn rollback(&self, app: &AppHandle) -> Vec<String> {
+        release_shortcuts(app, &self.added)
+    }
+
+    pub(crate) fn finish(&self, app: &AppHandle) -> Vec<String> {
+        release_shortcuts(app, &self.retired)
+    }
+}
+
+fn release_shortcuts(app: &AppHandle, shortcuts: &[Shortcut]) -> Vec<String> {
+    let manager = app.global_shortcut();
+    shortcuts.iter().filter_map(|shortcut| manager.unregister(*shortcut).err().map(|error| error.to_string())).collect()
+}
+
+pub(crate) fn prepare_shortcut_changes(app: &AppHandle, previous: &ShortcutSettings, next: &ShortcutSettings) -> Result<ShortcutChanges, String> {
+    let mut changes = ShortcutChanges::default();
+    if !global_shortcuts_supported() || previous == next { return Ok(changes); }
+    let before = shortcut_entries(previous);
+    let after = shortcut_entries(next);
+    let parsed_after = after.map(|(_, _, value)| parse_shortcut(value).ok());
+    let mut requested = Vec::new();
+    for (index, (_, key, value)) in after.into_iter().enumerate() {
+        if value == before[index].2 { continue; }
+        let parsed = parsed_after[index].ok_or_else(|| format!("Invalid shortcut for {key} ({value})"))?;
+        if parse_shortcut(before[index].2).ok() == Some(parsed) { continue; }
+        if parsed_after.iter().enumerate().any(|(other, entry)| other != index && *entry == Some(parsed)) {
+            return Err(format!("Shortcut conflict for {key} ({value}): already assigned in ClipAnchor"));
+        }
+        requested.push((key, value, parsed));
+    }
+
+    // 先注册发生真实变化的新组合，设置写入成功前保留旧绑定。原有占用不会妨碍其他条目修改。
+    // Register only newly requested combinations and keep the previous bindings until settings persist. Existing conflicts cannot block unrelated edits.
+    let manager = app.global_shortcut();
+    for (key, value, parsed) in requested {
+        if manager.is_registered(parsed) { continue; }
+        if let Err(error) = manager.register(parsed) {
+            let failure = format!("Shortcut unavailable for {key} ({value}): {error}");
+            let rollback = changes.rollback(app);
+            return Err(if rollback.is_empty() { failure } else { format!("{failure}; shortcut cleanup failed: {}", rollback.join("; ")) });
+        }
+        changes.added.push(parsed);
+    }
+    for (_, _, value) in before {
+        if let Ok(parsed) = parse_shortcut(value) {
+            if !parsed_after.contains(&Some(parsed)) && manager.is_registered(parsed) && !changes.retired.contains(&parsed) {
+                changes.retired.push(parsed);
+            }
+        }
+    }
+    Ok(changes)
+}
+
 pub(crate) fn detect_shortcut_conflicts(
+    app: &AppHandle,
     shortcuts: &ShortcutSettings,
 ) -> Vec<ShortcutConflictPayload> {
     let entries = shortcut_entries(shortcuts);
     let mut conflicts = Vec::new();
     let mut normalized_entries = Vec::new();
 
-    for (shortcut_key, value) in entries {
-        let normalized = canonical_shortcut_string(value);
-        if parse_shortcut(value).is_err() {
+    for (_, shortcut_key, value) in entries {
+        let Ok(parsed) = parse_shortcut(value) else {
             conflicts.push(ShortcutConflictPayload {
                 shortcut_key: shortcut_key.to_string(),
                 shortcut: value.to_string(),
@@ -527,15 +506,15 @@ pub(crate) fn detect_shortcut_conflicts(
                 source: "ClipAnchor".to_string(),
             });
             continue;
-        }
-        normalized_entries.push((shortcut_key, value, normalized.to_ascii_lowercase()));
+        };
+        normalized_entries.push((shortcut_key, value, parsed));
     }
 
-    for (index, (shortcut_key, value, normalized)) in normalized_entries.iter().enumerate() {
+    for (index, (shortcut_key, value, parsed)) in normalized_entries.iter().enumerate() {
         if normalized_entries
             .iter()
             .enumerate()
-            .any(|(other_index, (_, _, other))| other_index != index && other == normalized)
+            .any(|(other_index, (_, _, other))| other_index != index && other == parsed)
         {
             conflicts.push(ShortcutConflictPayload {
                 shortcut_key: (*shortcut_key).to_string(),
@@ -543,18 +522,37 @@ pub(crate) fn detect_shortcut_conflicts(
                 kind: "duplicate".to_string(),
                 source: "ClipAnchor".to_string(),
             });
+            continue;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let manager = app.global_shortcut();
+            if manager.is_registered(*parsed) { continue; }
+            // 用实际注册结果探测当前系统，成功后立即释放临时绑定。
+            // Test against the actual system registry and immediately release successful probes.
+            let (kind, error) = match manager.register(*parsed) {
+                Ok(()) => match manager.unregister(*parsed) {
+                    Ok(()) => continue,
+                    Err(error) => ("check_failed", error),
+                },
+                Err(error) => ("system", error),
+            };
+            conflicts.push(ShortcutConflictPayload { shortcut_key: (*shortcut_key).to_string(), shortcut: (*value).to_string(), kind: kind.into(), source: error.to_string() });
         }
     }
 
     #[cfg(target_os = "linux")]
     {
+        let _ = app;
         if linux_supports_gnome_custom_shortcuts() {
             match linux_system_shortcut_bindings() {
                 Ok(system_bindings) => {
-                    for (shortcut_key, value, normalized) in &normalized_entries {
+                    for (shortcut_key, value, _) in &normalized_entries {
+                        let normalized = canonical_shortcut_string(value).to_ascii_lowercase();
                         let sources = system_bindings
                             .iter()
-                            .filter(|(_, binding)| binding == normalized)
+                            .filter(|(_, binding)| binding == &normalized)
                             .map(|(source, _)| source.clone())
                             .collect::<Vec<_>>();
                         if !sources.is_empty() {
@@ -1502,124 +1500,10 @@ fn shell_quote_linux(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[cfg(target_os = "windows")]
-fn ensure_windows_keyboard_fallback(app: AppHandle) {
-    if WINDOWS_FALLBACK_STARTED.set(()).is_err() {
-        return;
-    }
-    thread::spawn(move || {
-        let mut active = HashSet::<ShortcutAction>::new();
-        loop {
-            thread::sleep(Duration::from_millis(70));
-            let Some(state) = app.try_state::<crate::models::AppState>() else { continue; };
-            let settings_snapshot = match state.settings.lock() {
-                Ok(guard) => guard.clone(),
-                Err(_) => continue,
-            };
-            let candidates = [
-                (ShortcutAction::TogglePinService, settings_snapshot.shortcuts.toggle_pin_service.as_str()),
-                (ShortcutAction::ToggleHistoryService, settings_snapshot.shortcuts.toggle_history_service.as_str()),
-                (ShortcutAction::ToggleMainWindow, settings_snapshot.shortcuts.toggle_main_window.as_str()),
-                (ShortcutAction::EnterLightMode, settings_snapshot.shortcuts.enter_light_mode.as_str()),
-                (ShortcutAction::ToggleThemeMode, settings_snapshot.shortcuts.toggle_theme_mode.as_str()),
-                (ShortcutAction::ToggleClipboardPause, settings_snapshot.shortcuts.toggle_clipboard_pause.as_str()),
-            ];
-            let failed = WINDOWS_FALLBACK_BINDINGS.get_or_init(|| Mutex::new(HashSet::new()))
-                .lock().map(|bindings| bindings.clone()).unwrap_or_default();
-            let mut currently_down = HashSet::new();
-            for (action, shortcut) in candidates {
-                if failed.contains(&canonical_shortcut_string(shortcut)) && windows_shortcut_is_down(shortcut) {
-                    currently_down.insert(action);
-                    if !active.contains(&action) {
-                        let _ = handle_action(&app, state.inner(), action);
-                    }
-                }
-            }
-            active = currently_down;
-        }
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn windows_shortcut_is_down(value: &str) -> bool {
-    const VK_CONTROL: i32 = 0x11;
-    const VK_SHIFT: i32 = 0x10;
-    const VK_MENU: i32 = 0x12;
-    const KEY_DOWN_MASK: i16 = i16::MIN;
-    let normalized = canonical_shortcut_string(&value.replace("CommandOrControl", "Ctrl"));
-    let mut key_code: Option<i32> = None;
-    let mut needs_ctrl = false;
-    let mut needs_shift = false;
-    let mut needs_alt = false;
-    let mut needs_meta = false;
-
-    for part in normalized.split('+') {
-        let lower = part.to_ascii_lowercase();
-        match lower.as_str() {
-            "ctrl" | "control" => needs_ctrl = true,
-            "shift" => needs_shift = true,
-            "alt" | "option" => needs_alt = true,
-            "meta" | "command" | "cmd" | "super" | "win" | "windows" => needs_meta = true,
-            other => key_code = key_code_from_name(other),
-        }
-    }
-
-    let Some(key) = key_code else { return false; };
-    unsafe {
-        let down = |key| (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) & KEY_DOWN_MASK) != 0;
-        modifiers_match(needs_ctrl, needs_shift, needs_alt, needs_meta,
-            down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU), down(0x5B) || down(0x5C)) && down(key)
-    }
-}
-
-// 精确比较修饰键状态，避免较长组合同时触发其较短子组合。
-// Match modifier states exactly so a longer chord cannot also trigger its shorter subset.
-#[cfg(any(target_os = "windows", test))]
-fn modifiers_match(ctrl: bool, shift: bool, alt: bool, meta: bool, actual_ctrl: bool, actual_shift: bool, actual_alt: bool, actual_meta: bool) -> bool {
-    (ctrl, shift, alt, meta) == (actual_ctrl, actual_shift, actual_alt, actual_meta)
-}
-
-#[cfg(target_os = "windows")]
-fn key_code_from_name(name: &str) -> Option<i32> {
-    let upper = name.to_ascii_uppercase();
-    if upper.len() == 1 {
-        let byte = upper.as_bytes()[0];
-        if byte.is_ascii_alphanumeric() {
-            return Some(byte as i32);
-        }
-    }
-    match upper.as_str() {
-        "ESC" | "ESCAPE" => Some(0x1B),
-        "SPACE" => Some(0x20),
-        "TAB" => Some(0x09),
-        "ENTER" | "RETURN" => Some(0x0D),
-        "BACKSPACE" => Some(0x08),
-        "DELETE" | "DEL" => Some(0x2E),
-        "INSERT" | "INS" => Some(0x2D),
-        "HOME" => Some(0x24),
-        "END" => Some(0x23),
-        "PAGEUP" => Some(0x21),
-        "PAGEDOWN" => Some(0x22),
-        "UP" | "ARROWUP" => Some(0x26),
-        "DOWN" | "ARROWDOWN" => Some(0x28),
-        "LEFT" | "ARROWLEFT" => Some(0x25),
-        "RIGHT" | "ARROWRIGHT" => Some(0x27),
-        _ if upper.starts_with('F') => upper[1..].parse::<i32>().ok().filter(|n| (1..=24).contains(n)).map(|n| 0x70 + n - 1),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::ShortcutSettings;
-
-    #[test]
-    fn fallback_rejects_extra_modifiers_and_requires_meta() {
-        assert!(modifiers_match(true, false, false, false, true, false, false, false));
-        assert!(!modifiers_match(true, false, false, false, true, true, false, false));
-        assert!(!modifiers_match(false, false, false, true, false, false, false, false));
-    }
 
     #[test]
     fn accepts_unique_default_shortcuts_including_pause() {

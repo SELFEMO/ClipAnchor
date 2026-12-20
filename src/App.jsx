@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Activity, CheckCircle2, ClipboardList, Download, Info, Loader2, LogOut, Maximize2, Minus, Moon, RefreshCw, Settings, Sparkles, Star, Sun, X } from 'lucide-react';
+import { Activity, CheckCircle2, ClipboardList, Download, Info, Loader2, LogOut, Maximize2, Minus, Moon, RefreshCw, Settings, Sparkles, Star, Sun, TextCursorInput, X } from 'lucide-react';
 import { api } from './api.js';
 import { acceptSettings } from './settingsState.js';
 import { updateAction } from './updateState.js';
@@ -9,8 +9,10 @@ import { createTranslator, getReferenceMessages } from './i18n.js';
 import { resolveThemeClass, useDocumentThemeSync, useSystemThemePreference } from './theme.js';
 import { shortcutDisplayTokens } from './shortcutDisplay.js';
 import ClipboardPage from './pages/ClipboardPage.jsx';
+import QuickEntryPage from './pages/QuickEntryPage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import PopupWindow from './popup/PopupWindow.jsx';
+import QuickEntryWindow from './popup/QuickEntryWindow.jsx';
 import appIcon from './assets/clipanchor-icon.png';
 
 function viewFromUrl() {
@@ -196,7 +198,9 @@ export default function App() {
   const route = useMemo(viewFromUrl, []);
   // 弹窗使用独立生命周期，避免它消费主窗口更新提示或调用无权限的主窗口命令。
   // Popups have a separate lifecycle so they cannot consume main-window update prompts or invoke main-only commands.
-  return route.view === 'popup' ? <PopupWindow id={route.id} /> : <MainApp route={route} />;
+  if (route.view === 'popup') return <PopupWindow id={route.id} />;
+  if (route.view === 'quick-entry') return <QuickEntryWindow />;
+  return <MainApp route={route} />;
 }
 
 function MainApp({ route }) {
@@ -443,8 +447,14 @@ function MainApp({ route }) {
     await api.quitApp();
   }
 
-  const pageTitle = tab === 'favorites' ? t('favoritesTitle') : (tab === 'clipboard' ? t('clipboardTitle') : t('settingsTitle'));
-  const PageIcon = tab === 'favorites' ? Star : (tab === 'clipboard' ? ClipboardList : Settings);
+  const quickEntrySupported = ['windows', 'macos'].includes(boot.capabilities?.platform);
+  const navigation = [
+    ['clipboard', ClipboardList, 'clipboard', 'clipboardTitle'],
+    ['favorites', Star, 'favoritesNav', 'favoritesTitle'],
+    ...(quickEntrySupported ? [['quick-entry', TextCursorInput, 'quickEntryTitle', 'quickEntryTitle']] : []),
+    ['settings', Settings, 'settings', 'settingsTitle']
+  ];
+  const [, PageIcon, , pageTitle] = navigation.find(([key]) => key === tab);
   const privacyMode = boot.settings.privacy_filter_mode === 'light' ? 'light' : 'off';
   const privacyStatus = boot.settings.clipboard_paused
     ? t('clipboardPaused')
@@ -479,18 +489,12 @@ function MainApp({ route }) {
           </div>
 
           <nav className="rail-tabs" aria-label="Primary navigation">
-            <button className={tab === 'clipboard' ? 'active' : ''} onClick={() => setTab('clipboard')}>
-              <ClipboardList size={17} />
-              <span>{t('clipboard')}</span>
-            </button>
-            <button className={tab === 'favorites' ? 'active' : ''} onClick={() => setTab('favorites')}>
-              <Star size={17} />
-              <span>{t('favoritesNav')}</span>
-            </button>
-            <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
-              <Settings size={17} />
-              <span>{t('settings')}</span>
-            </button>
+            {navigation.map(([key, Icon, label]) => (
+              <button key={key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)} aria-current={tab === key ? 'page' : undefined}>
+                <Icon size={17} />
+                <span>{t(label)}</span>
+              </button>
+            ))}
           </nav>
 
           <div className="sidebar-footer">
@@ -516,11 +520,11 @@ function MainApp({ route }) {
 
         <section className="codex-main">
           <header className="workspace-header compact-workspace-header">
-            {/* 页面外壳只保留统一的图标与名词型标题，是为了消除重复说明并让三个主页面在相同位置形成稳定的导航锚点。 */}
-            {/* The page shell keeps only a consistent icon and noun-style title so repeated explanations disappear and all three main views share one stable navigation anchor. */}
+            {/* 页面外壳共用图标与标题位置，让各主页面导航保持一致。 */}
+            {/* The page shell uses consistent icon and title placement across the main views. */}
             <div className="workspace-heading">
               <span className="workspace-heading-icon" aria-hidden="true"><PageIcon size={18} strokeWidth={1.8} /></span>
-              <h1>{pageTitle}</h1>
+              <h1>{t(pageTitle)}</h1>
             </div>
           </header>
 
@@ -531,9 +535,11 @@ function MainApp({ route }) {
             {tab === 'clipboard' ? (
               <ClipboardPage t={t} refreshKey={refreshKey} mode="clipboard" />
             ) : tab === 'favorites' ? (
-              <ClipboardPage t={t} refreshKey={refreshKey} mode="favorites" />
+              <ClipboardPage t={t} refreshKey={refreshKey} mode="favorites" quickEntrySupported={quickEntrySupported} />
+            ) : tab === 'quick-entry' ? (
+              <QuickEntryPage t={t} />
             ) : (
-              <SettingsPage t={t} boot={boot} onBootChange={setBoot} updateStatus={updateStatus} onCheckUpdate={checkUpdate} languagePacks={languagePacks} onLanguagePacksChange={setLanguagePacks} />
+              <SettingsPage t={t} boot={boot} onBootChange={setBoot} updateStatus={updateStatus} onCheckUpdate={checkUpdate} languagePacks={languagePacks} onLanguagePacksChange={setLanguagePacks} quickEntrySupported={quickEntrySupported} />
             )}
           </div>
         </section>

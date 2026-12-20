@@ -102,20 +102,21 @@ pub fn toggle_record_pin(id: String, pinned: bool, app: AppHandle, state: State<
 #[tauri::command]
 pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
     app_log::info(&state.paths, "history", format!("manual text record requested; favorite: {}", pinned));
-    let normalized = text.trim().to_string();
-    if normalized.is_empty() {
+    if text.trim().is_empty() {
         return Err("Text cannot be empty".into());
     }
+    // 判空使用去除首尾空白的视图，存储和去重使用原文。
+    // Check the trimmed view for blank input and use the original text for storage and deduplication.
     let item = ClipItem {
         id: Uuid::new_v4().to_string(),
         kind: ClipKind::Text,
-        summary: normalized.chars().take(200).collect(),
-        text_content: Some(normalized.clone()),
+        summary: text.chars().take(200).collect(),
+        bytes: text.len() as i64,
+        content_hash: clipboard_service::content_hash_for_bytes("text", text.as_bytes()),
+        text_content: Some(text),
         image_path: None,
         file_paths: Vec::new(),
-        bytes: normalized.as_bytes().len() as i64,
         created_at: Utc::now().to_rfc3339(),
-        content_hash: clipboard_service::content_hash_for_bytes("text", normalized.as_bytes()),
         is_pinned: pinned,
     };
     // 新增文本是否收藏由前端工作区决定，是为了让收藏夹内创建的内容立即拥有收藏保护状态。
@@ -131,14 +132,13 @@ pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: Sta
 #[tauri::command]
 pub fn update_text_record(id: String, text: String, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
     app_log::info(&state.paths, "history", format!("text record update requested: {}", id));
-    let normalized = text.trim().to_string();
-    if normalized.is_empty() {
+    if text.trim().is_empty() {
         return Err("Text cannot be empty".into());
     }
-    // 只允许编辑文本型记录，是为了避免破坏图片资源路径或文件列表的有效性校验。
-    // Only text records are editable so image resource paths and file lists remain valid for integrity checks.
+    // 将原始草稿传到数据库，使更新后的正文、字节数和内容哈希保持一致。
+    // Pass the original draft to the database so the body, byte count and content hash stay consistent.
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
-    let outcome = database::update_text_with_merge(&state.paths, &id, &normalized)?;
+    let outcome = database::update_text_with_merge(&state.paths, &id, &text)?;
     resource_store::refresh_cached_record_locked(&state, &outcome.record, &outcome.merged_ids)?;
     resource_store::cleanup_after_commit(&state, &outcome.retired);
     notify_record(&app, &outcome.record, outcome.merged_ids);
@@ -255,12 +255,14 @@ pub fn toggle_popup_favorite(id: String, pinned: bool, app: AppHandle, state: St
 }
 
 #[tauri::command]
-pub fn copy_item(id: String, state: State<'_, AppState>) -> Result<(), String> {
+pub fn copy_item(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
     let item = state.temp_items.lock().map_err(|error| error.to_string())?.get(&id).cloned();
     let record = match item { Some(item) => item, None => database::get(&state.paths, &id)?.ok_or_else(|| "Record not found".to_string())? };
     if let Some(path) = record.image_path.as_ref() { fs_guard::assert_resource_file(&state.paths, Path::new(path))?; }
-    clipboard_service::copy_to_clipboard(&record)
+    // 平台剪贴板实现通过应用句柄调度系统调用。
+    // The platform clipboard uses the application handle to schedule native calls.
+    clipboard_service::copy_to_clipboard(&app, &record)
 }
 
 #[derive(serde::Serialize)]
@@ -286,8 +288,9 @@ pub fn get_popup_item(id: String, state: State<'_, AppState>) -> Result<PopupIte
 }
 
 fn edit_popup_text_locked(state: &AppState, id: &str, text: &str) -> Result<(PopupItemPayload, resource_store::RecordUpdated), String> {
-    let text = text.trim();
-    if text.is_empty() { return Err("Text cannot be empty".into()); }
+    // 置顶编辑保留草稿的首尾空白，使临时和持久条目复制出相同原文。
+    // Preserve surrounding whitespace so both temporary and persisted popup items copy the same draft.
+    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
     let event = if let Some(source) = popup_source(state, id)? {
         let outcome = database::update_text_with_merge(&state.paths, &source, text)?;
         resource_store::refresh_cached_record_locked(state, &outcome.record, &outcome.merged_ids)?;

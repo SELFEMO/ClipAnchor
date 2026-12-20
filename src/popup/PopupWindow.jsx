@@ -35,7 +35,6 @@ export default function PopupWindow({ id }) {
   const itemRef = useRef(null);
   const itemRequestRef = useRef(0);
   const actionBusyRef = useRef(false);
-  const editOpenRef = useRef(false);
   const [actionError, setActionError] = useState('');
   const [settings, setSettings] = useState(null);
   const [pinned, setPinned] = useState(false);
@@ -44,7 +43,6 @@ export default function PopupWindow({ id }) {
   const [imageSrc, setImageSrc] = useState('');
   const [filePreviews, setFilePreviews] = useState([]);
   const [editOpen, setEditOpen] = useState(false);
-  editOpenRef.current = editOpen;
   const [confirmUnpinOpen, setConfirmUnpinOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
   const [favorited, setFavorited] = useState(false);
@@ -99,7 +97,6 @@ export default function PopupWindow({ id }) {
     setItem(payload);
     setPinned(Boolean(payload.is_pinned));
     setFavorited(Boolean(payload.is_favorited));
-    if (!editOpenRef.current) setDraftText(payload.text_content || payload.summary || '');
     setLoadError('');
   }
 
@@ -325,7 +322,6 @@ export default function PopupWindow({ id }) {
     // The backend returns the authoritative synchronized item so display and copying use the same content.
     const payload = await api.updatePopupText(id, draftText);
     applyItem(payload);
-    setDraftText(payload.text_content || '');
     setEditOpen(false);
   });
 
@@ -429,7 +425,21 @@ export default function PopupWindow({ id }) {
             </div>
           ) : (
             <div className={`split-actions popup-pinned-actions ${isTextItem ? 'text-actions' : 'media-actions'}`}>
-              {isTextItem ? <button className="icon-only" onClick={() => setEditOpen(true)} title={t('edit')} aria-label={t('edit')}><Pencil size={15} /></button> : null}
+              {isTextItem ? (
+                <button
+                  className="icon-only"
+                  onClick={() => {
+                    // 每次打开都从当前记录开始，避免取消后的草稿再次出现，也避免后台刷新覆盖正在输入的内容。
+                    // Start each edit from the current item so canceled drafts stay discarded and background refreshes leave the active draft alone.
+                    setDraftText(item.text_content ?? item.summary ?? '');
+                    setEditOpen(true);
+                  }}
+                  title={t('edit')}
+                  aria-label={t('edit')}
+                >
+                  <Pencil size={15} />
+                </button>
+              ) : null}
               <button className="icon-only" onClick={toggleFavorite} title={favorited ? t('unmarkFavorite') : t('markFavorite')} aria-label={favorited ? t('unmarkFavorite') : t('markFavorite')}><Star size={15} /></button>
               <button onClick={() => runItemAction(() => api.copyItem(id))}><Copy size={15} /><span className="popup-action-text">{t('copy')}</span></button>
               <button className="unpin-action-button" onClick={() => api.closePopup(id)}><X size={15} /><span className="popup-action-text">{t('unpin')}</span></button>

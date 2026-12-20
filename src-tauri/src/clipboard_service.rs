@@ -26,11 +26,12 @@ use uuid::Uuid;
 use std::{ffi::OsString, os::windows::ffi::{OsStrExt, OsStringExt}, ptr::null_mut};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
+    Foundation::{GlobalFree, POINT},
     System::{
         DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData},
         Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
     },
-    UI::Shell::DragQueryFileW,
+    UI::Shell::{DragQueryFileW, DROPFILES},
 };
 
 #[cfg(target_os = "windows")]
@@ -56,6 +57,8 @@ const CF_OEMTEXT: u32 = 7;
 const MONITOR_POLL_MS: u64 = 650;
 const MONITOR_WATCHDOG_MS: u64 = 30_000;
 const MONITOR_STALE_SECONDS: i64 = 90;
+#[cfg(not(target_os = "linux"))]
+const LARGE_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 const LINUX_CLIPBOARD_MAIN_THREAD_TIMEOUT_SECONDS: u64 = 5;
@@ -141,14 +144,20 @@ pub fn ensure_monitor(app: AppHandle, state: AppState) -> Result<(), String> {
     state.monitor_heartbeat.store(unix_now(), Ordering::Relaxed);
     app_log::info(&state.paths, "clipboard", "clipboard monitor started");
     thread::spawn(move || {
-        let mut last_signature = String::new();
-        let mut last_epoch = None;
+        let mut progress = CaptureProgress::default();
         let mut failures = 0u32;
         while !stop.load(Ordering::Relaxed) {
             state.monitor_heartbeat.store(unix_now(), Ordering::Relaxed);
             // 剪贴板来源不可控，轮询体必须捕获 panic，避免某次系统剪贴板异常导致后台服务永久退出。
             // Clipboard providers are outside our control, so the polling body catches panics to keep one OS clipboard failure from permanently killing the background service.
-            match catch_unwind(AssertUnwindSafe(|| poll_once(&app, &state, &mut last_signature, &mut last_epoch))) {
+            let poll = || poll_once(&app, &state, &mut progress);
+            #[cfg(target_os = "macos")]
+            // 后台线程没有 Cocoa 主循环，每轮释放剪贴板读取产生的临时对象。
+            // The worker has no Cocoa event loop, so drain temporary pasteboard objects after each poll.
+            let result = catch_unwind(AssertUnwindSafe(|| objc::rc::autoreleasepool(poll)));
+            #[cfg(not(target_os = "macos"))]
+            let result = catch_unwind(AssertUnwindSafe(poll));
+            match result {
                 Ok(Ok(())) => { failures = 0; }
                 Ok(Err(error)) => {
                     failures = failures.saturating_add(1);
@@ -240,23 +249,9 @@ fn initial_signature(app: &AppHandle, state: &AppState) -> Result<String, String
 
     #[cfg(not(target_os = "linux"))]
     {
-        if settings.filter_file {
-            let paths = read_file_paths_from_clipboard()?;
-            if !paths.is_empty() {
-                return Ok(clipboard_change_signature(&content_hash_for_paths(&paths)));
-            }
-        }
-        if settings.filter_image {
-            if let Some(image) = read_clipboard_image()? {
-                return Ok(clipboard_change_signature(&content_hash_for_image(image.width, image.height, image.bytes.as_ref())));
-            }
-        }
-        if settings.filter_text {
-            if let Some(text) = read_clipboard_text()? {
-                return Ok(clipboard_change_signature(&content_hash_for_bytes("text", text.as_bytes())));
-            }
-        }
-        Ok(clipboard_change_signature("empty"))
+        read_native_clipboard_snapshot(&settings, native_clipboard_change_count())?
+            .map(|(signature, _)| signature)
+            .ok_or_else(|| "Clipboard changed during baseline read".into())
     }
 }
 
@@ -309,12 +304,48 @@ pub fn stop_monitor(state: &AppState) {
     }
 }
 
-fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String, last_epoch: &mut Option<u64>) -> Result<(), String> {
+#[derive(Default)]
+struct CaptureProgress {
+    last_signature: String,
+    last_epoch: Option<u64>,
+    #[cfg(not(target_os = "linux"))]
+    last_large_image_change: Option<i64>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl CaptureProgress {
+    fn can_skip_native_read(&self, change_count: Option<i64>) -> bool {
+        // 大图已成功处理且原生计数未变时，可省去再次读取和哈希整张图。
+        // A successfully processed large image needs no further read or hash while its native count stays unchanged.
+        change_count.is_some() && change_count == self.last_large_image_change
+    }
+
+    fn process_native_snapshot(
+        &mut self,
+        (signature, content): (String, NativeClipboardContent),
+        change_count: Option<i64>,
+        process: impl FnOnce(NativeClipboardContent) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let last_large_image_change = &mut self.last_large_image_change;
+        process_changed_signature(&mut self.last_signature, signature, || {
+            let is_large_image = matches!(&content, NativeClipboardContent::Image(image) if image.bytes.len() >= LARGE_CLIPBOARD_IMAGE_BYTES);
+            process(content)?;
+            *last_large_image_change = if is_large_image { change_count } else { None };
+            Ok(())
+        })
+    }
+}
+
+fn poll_once(app: &AppHandle, state: &AppState, progress: &mut CaptureProgress) -> Result<(), String> {
     let epoch = state.capture_epoch.load(Ordering::Acquire);
     let settings = state.settings.lock().map_err(|error| error.to_string())?.clone();
     // 启动或设置切换后只建立基线，恢复监听绝不能补录暂停期间的最后一条内容。
     // Startup and configuration changes establish only a baseline; resuming must never record the last item copied while paused.
-    if refresh_capture_baseline(last_signature, last_epoch, epoch, || initial_signature(app, state))? {
+    if refresh_capture_baseline(&mut progress.last_signature, &mut progress.last_epoch, epoch, || initial_signature(app, state))? {
+        #[cfg(not(target_os = "linux"))]
+        {
+            progress.last_large_image_change = None;
+        }
         return Ok(());
     }
     if settings.clipboard_paused {
@@ -328,45 +359,85 @@ fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String, las
 
     #[cfg(target_os = "linux")]
     {
-        return poll_linux_once(app, state, &settings, epoch, last_signature);
+        return poll_linux_once(app, state, &settings, epoch, &mut progress.last_signature);
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        if settings.filter_file {
-            let paths = read_file_paths_from_clipboard()?;
-            if !paths.is_empty() {
-                let signature = clipboard_change_signature(&content_hash_for_paths(&paths));
-                process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || Ok(item_from_files(paths))))?;
-                // Finder 和 Explorer 会同时提供真实文件对象与文本回退；确认文件后停止读取，避免同一复制动作被重复分类。
-                // Finder and Explorer expose real file objects plus text fallbacks; stopping after a confirmed file prevents one copy action from being classified twice.
-                return Ok(());
-            }
+        let change_count = native_clipboard_change_count();
+        if progress.can_skip_native_read(change_count) {
+            return Ok(());
         }
-
-        // 图片必须先于文本读取，因为截图工具和富媒体应用经常同时提供图像与文本回退；先读文本会把真实图片吞掉。
-        // Images must be read before text because screenshot tools and rich-media apps often expose both image data and a text fallback; text-first polling hides the real image.
-        if settings.filter_image {
-            if let Some(image) = read_clipboard_image()? {
-                let bytes = image.bytes.to_vec();
-                let signature = clipboard_change_signature(&content_hash_for_image(image.width, image.height, &bytes));
-                process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || item_from_image(image, state)))?;
-                return Ok(());
-            }
-        }
-
-        if settings.filter_text {
-            match read_clipboard_text() {
-                Ok(Some(text)) => {
-                    let signature = clipboard_change_signature(&content_hash_for_bytes("text", text.as_bytes()));
-                    process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || Ok(item_from_text(text, &settings))))?;
-                }
-                Ok(None) => {}
-                Err(error) => return Err(format!("text clipboard read failed: {}", error)),
-            }
-        }
-        Ok(())
+        let Some(snapshot) = read_native_clipboard_snapshot(&settings, change_count)? else {
+            return Ok(());
+        };
+        progress.process_native_snapshot(snapshot, change_count, |content| match content {
+            NativeClipboardContent::Files(paths) => process_capture(app, state, &settings, epoch, || Ok(item_from_files(paths))),
+            NativeClipboardContent::Image(image) => process_capture(app, state, &settings, epoch, || item_from_image(image, state)),
+            NativeClipboardContent::Text(text) => process_capture(app, state, &settings, epoch, || Ok(item_from_text(text, &settings))),
+            NativeClipboardContent::Empty => Ok(()),
+        })
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+enum NativeClipboardContent {
+    Files(Vec<String>),
+    Image(ImageData<'static>),
+    Text(String),
+    Empty,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_native_clipboard_snapshot(settings: &AppSettings, before: Option<i64>) -> Result<Option<(String, NativeClipboardContent)>, String> {
+    #[cfg(target_os = "windows")]
+    let quick_entry_write = crate::quick_entry_windows::clipboard_has_quick_entry_marker();
+    #[cfg(target_os = "macos")]
+    let quick_entry_write = crate::quick_entry_macos::clipboard_has_quick_entry_marker();
+    // 在同一计数检查内读取原生标记，匹配时消费该事件并跳过历史和卡片。
+    // Read the native marker inside the same counter check, consuming a marked event without creating history or a card.
+    let content = if quick_entry_write { NativeClipboardContent::Empty } else { read_native_clipboard_content(settings)? };
+    let signature = native_snapshot_signature(&content, before, native_clipboard_change_count());
+    Ok(signature.map(|signature| (signature, content)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn native_snapshot_signature(content: &NativeClipboardContent, before: Option<i64>, after: Option<i64>) -> Option<String> {
+    // 延迟渲染也会改变 Windows 序列号。计数变化后应重新读取，避免把旧数据或混合快照归到新事件。
+    // Delayed rendering can also advance the Windows sequence. Read again after any change so stale or mixed data cannot be attributed to the new event.
+    if before != after {
+        return None;
+    }
+    let content_hash = match content {
+        NativeClipboardContent::Files(paths) => content_hash_for_paths(paths),
+        NativeClipboardContent::Image(image) => content_hash_for_image(image.width, image.height, image.bytes.as_ref()),
+        NativeClipboardContent::Text(text) => content_hash_for_bytes("text", text.as_bytes()),
+        NativeClipboardContent::Empty => "empty".into(),
+    };
+    Some(clipboard_change_signature(before, &content_hash))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_native_clipboard_content(settings: &AppSettings) -> Result<NativeClipboardContent, String> {
+    // 文件和图像要先于文本读取，才能保留发布了文本回退的真实文件和截图。
+    // Files and images come before text so file managers and screenshot tools can publish a text fallback without hiding their richer payloads.
+    if settings.filter_file {
+        let paths = read_file_paths_from_clipboard()?;
+        if !paths.is_empty() {
+            return Ok(NativeClipboardContent::Files(paths));
+        }
+    }
+    if settings.filter_image {
+        if let Some(image) = read_clipboard_image()? {
+            return Ok(NativeClipboardContent::Image(image));
+        }
+    }
+    if settings.filter_text {
+        if let Some(text) = read_clipboard_text().map_err(|error| format!("text clipboard read failed: {}", error))? {
+            return Ok(NativeClipboardContent::Text(text));
+        }
+    }
+    Ok(NativeClipboardContent::Empty)
 }
 
 #[cfg(target_os = "linux")]
@@ -1589,28 +1660,24 @@ pub fn content_hash_for_paths(paths: &[String]) -> String {
     content_hash_for_bytes("file", paths.join("\u{1f}").as_bytes())
 }
 
-// Linux 使用包含原生 change count 的独立快照签名；只在其他平台编译此函数，可避免生成永远不会被调用的符号与 dead_code 警告。
-// Linux uses a dedicated snapshot signature with the native change count; compiling this helper only elsewhere avoids unreachable symbols and dead_code warnings.
+#[cfg(target_os = "windows")]
+fn native_clipboard_change_count() -> Option<i64> {
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    (sequence != 0).then_some(i64::from(sequence))
+}
+
+#[cfg(target_os = "macos")]
+fn native_clipboard_change_count() -> Option<i64> {
+    crate::macos_native::pasteboard_change_count().map(|count| count as i64)
+}
+
 #[cfg(not(target_os = "linux"))]
-fn clipboard_change_signature(content_hash: &str) -> String {
-    #[cfg(target_os = "windows")]
-    {
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence != 0 {
-            // Windows 会在“复制同一内容”时递增序列号；把序列号并入监听指纹，才能按需求每次复制都触发新弹窗与去重写入。
-            // Windows increments the sequence number even when the same content is copied; including it lets every copy create a fresh popup and deduplicated record.
-            return format!("seq:{}:{}", sequence, content_hash);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(change_count) = crate::macos_native::pasteboard_change_count() {
-            // macOS 没有 Windows 的序列号 API，但 NSPasteboard changeCount 会在用户重新复制相同内容时递增；加入它既满足“每次复制都生成新弹窗”，也让同一次文件复制的文件/文本表示共享同一轮变化判断。
-            // macOS has no Windows sequence-number API, but NSPasteboard changeCount increments when the user copies the same content again; including it preserves per-copy popups and keeps file/text representations tied to the same pasteboard change.
-            return format!("change:{}:{}", change_count, content_hash);
-        }
-    }
-    content_hash.to_string()
+fn clipboard_change_signature(change_count: Option<i64>, content_hash: &str) -> String {
+    let Some(change_count) = change_count else { return content_hash.to_string(); };
+    // 保留事件前缀，区分同一事件的多种表示和再次复制相同内容。
+    // Keep the event prefixes to distinguish another representation of one event from a repeated copy of the same content.
+    let prefix = if cfg!(target_os = "windows") { "seq" } else { "change" };
+    format!("{}:{}:{}", prefix, change_count, content_hash)
 }
 
 fn human_size(bytes: i64) -> String {
@@ -1624,16 +1691,18 @@ fn human_size(bytes: i64) -> String {
     format!("{:.1} {}", value, units[unit])
 }
 
-pub fn copy_to_clipboard(record: &HistoryRecord) -> Result<(), String> {
+pub fn copy_to_clipboard(app: &AppHandle, record: &HistoryRecord) -> Result<(), String> {
+    // 混合记录只要有文件路径，就应让文件管理器粘贴真实文件。
+    // Mixed records with file paths must let the file manager paste real files.
+    if record.kind == ClipKind::File || (record.kind == ClipKind::Mixed && !record.file_paths.is_empty()) {
+        return copy_file_paths_to_clipboard(app, &record.file_paths);
+    }
     match record.kind {
         ClipKind::Image => {
             let path = record.image_path.as_ref().ok_or_else(|| "Image path is missing".to_string())?;
             let (width, height, bytes) = read_image_rgba_for_clipboard(path)?;
             let data = ImageData { width: width as usize, height: height as usize, bytes: Cow::Owned(bytes) };
             with_system_clipboard(|clipboard| clipboard.set_image(data))?;
-        }
-        ClipKind::File => {
-            copy_file_paths_to_clipboard(&record.file_paths)?;
         }
         _ => {
             let text = record.text_content.clone().unwrap_or_else(|| record.summary.clone());
@@ -1740,67 +1809,85 @@ pub fn is_image_path(path: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn copy_file_paths_to_clipboard(paths: &[String]) -> Result<(), String> {
+fn copy_file_paths_to_clipboard(app: &AppHandle, paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("No file paths to copy".into());
     }
-    let valid_paths: Vec<String> = paths.iter().filter(|path| Path::new(path.as_str()).exists()).cloned().collect();
+    let valid_paths: Vec<_> = paths.iter().filter(|path| Path::new(path.as_str()).exists()).collect();
     if valid_paths.is_empty() {
         return Err("No valid files to copy".into());
     }
 
     let mut encoded_paths: Vec<u16> = Vec::new();
-    for path in &valid_paths {
-        encoded_paths.extend(OsString::from(path).encode_wide());
+    for path in valid_paths {
+        encoded_paths.extend(Path::new(path).as_os_str().encode_wide());
         encoded_paths.push(0);
     }
     encoded_paths.push(0);
 
-    let header_size = 20usize;
+    let header_size = mem::size_of::<DROPFILES>();
     let total_size = header_size + encoded_paths.len() * mem::size_of::<u16>();
+    let hwnd = crate::window_control::main_window_hwnd(app)
+        .ok_or_else(|| "Cannot copy files without a Windows clipboard owner".to_string())?;
 
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, total_size);
         if memory.is_null() {
-            return Err("Cannot allocate clipboard file payload".into());
+            return Err(format!("GlobalAlloc failed: {}", std::io::Error::last_os_error()));
         }
         let locked = GlobalLock(memory) as *mut u8;
         if locked.is_null() {
-            return Err("Cannot lock clipboard file payload".into());
+            let error = std::io::Error::last_os_error();
+            GlobalFree(memory);
+            return Err(format!("GlobalLock failed: {}", error));
         }
 
-        // CF_HDROP 需要 DROPFILES 头和双零结尾的 UTF-16 路径列表；这样复制出来的是文件对象而不是路径文本。
-        // CF_HDROP needs a DROPFILES header plus a double-null-terminated UTF-16 path list, so the clipboard contains file objects rather than path text.
-        ptr::write_unaligned(locked.add(0) as *mut u32, header_size as u32);
-        ptr::write_unaligned(locked.add(4) as *mut i32, 0);
-        ptr::write_unaligned(locked.add(8) as *mut i32, 0);
-        ptr::write_unaligned(locked.add(12) as *mut i32, 0);
-        ptr::write_unaligned(locked.add(16) as *mut i32, 1);
-        ptr::copy_nonoverlapping(encoded_paths.as_ptr() as *const u8, locked.add(header_size), encoded_paths.len() * mem::size_of::<u16>());
+        // CF_HDROP 用 DROPFILES 头和双零结尾的 UTF-16 路径列表表示文件对象。
+        // CF_HDROP represents file objects with a DROPFILES header and a double-null-terminated UTF-16 path list.
+        ptr::write(locked.cast::<DROPFILES>(), DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        });
+        ptr::copy_nonoverlapping(encoded_paths.as_ptr(), locked.add(header_size).cast::<u16>(), encoded_paths.len());
         GlobalUnlock(memory);
 
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("Cannot open clipboard for files".into());
+        // EmptyClipboard 需要有效窗口来接管所有权，SetClipboardData 成功后内存才交给系统。
+        // EmptyClipboard needs a window to take ownership, and the system takes the memory only after SetClipboardData succeeds.
+        if OpenClipboard(hwnd) == 0 {
+            let error = std::io::Error::last_os_error();
+            GlobalFree(memory);
+            return Err(format!("OpenClipboard failed: {}", error));
         }
-        EmptyClipboard();
-        let placed = SetClipboardData(CF_HDROP, memory);
-        CloseClipboard();
-        if placed.is_null() {
-            return Err("Cannot place files on clipboard".into());
+        let result = if EmptyClipboard() == 0 {
+            Err(format!("EmptyClipboard failed: {}", std::io::Error::last_os_error()))
+        } else if SetClipboardData(CF_HDROP, memory).is_null() {
+            Err(format!("SetClipboardData(CF_HDROP) failed: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(())
+        };
+        let closed = CloseClipboard();
+        if let Err(error) = result {
+            GlobalFree(memory);
+            return Err(error);
+        }
+        if closed == 0 {
+            return Err(format!("CloseClipboard failed: {}", std::io::Error::last_os_error()));
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn copy_file_paths_to_clipboard(paths: &[String]) -> Result<(), String> {
+fn copy_file_paths_to_clipboard(_app: &AppHandle, paths: &[String]) -> Result<(), String> {
     // macOS 必须写入 NSURL 对象，Finder 和其他应用才会把内容当作文件对象而不是路径文本粘贴。
     // macOS must receive NSURL objects so Finder and other apps paste real file objects instead of path text.
     crate::macos_native::write_file_paths_to_pasteboard(paths)
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn copy_file_paths_to_clipboard(paths: &[String]) -> Result<(), String> {
+fn copy_file_paths_to_clipboard(_app: &AppHandle, paths: &[String]) -> Result<(), String> {
     let valid_paths = paths
         .iter()
         .map(Path::new)
@@ -1920,6 +2007,40 @@ mod image_limit_tests {
 #[cfg(test)]
 mod capture_progress_tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn native_snapshot_requires_matching_counters_before_and_after_read() {
+        let content = NativeClipboardContent::Text("copied".into());
+        assert!(native_snapshot_signature(&content, Some(9), Some(10)).is_none());
+        assert!(native_snapshot_signature(&content, None, Some(10)).is_none());
+
+        let hash = content_hash_for_bytes("text", b"copied");
+        assert_eq!(native_snapshot_signature(&content, Some(10), Some(10)), Some(clipboard_change_signature(Some(10), &hash)));
+        assert_eq!(native_snapshot_signature(&content, None, None), Some(hash));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn native_read_is_skipped_only_after_a_large_image_is_processed_successfully() {
+        let mut progress = CaptureProgress::default();
+        let snapshot = |count, len| (
+            clipboard_change_signature(Some(count), "image:fixture"),
+            NativeClipboardContent::Image(ImageData { width: len / 4, height: 1, bytes: Cow::Owned(vec![0; len]) }),
+        );
+        let large = || snapshot(9, LARGE_CLIPBOARD_IMAGE_BYTES);
+        assert!(progress.process_native_snapshot(large(), Some(9), |_| Err("storage busy".into())).is_err());
+        assert!(!progress.can_skip_native_read(Some(9)));
+
+        progress.process_native_snapshot(large(), Some(9), |_| Ok(())).unwrap();
+        assert!(progress.can_skip_native_read(Some(9)));
+        assert!(!progress.can_skip_native_read(Some(10)));
+        assert!(!progress.can_skip_native_read(None));
+
+        progress.process_native_snapshot(snapshot(10, 4), Some(10), |_| Ok(())).unwrap();
+        assert!(!progress.can_skip_native_read(Some(10)));
+    }
+
     #[test]
     fn baseline_failure_keeps_resume_unconfirmed_until_read_succeeds() {
         let mut signature = "seq:1:text:before-pause".to_string();

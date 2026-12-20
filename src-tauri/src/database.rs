@@ -1,6 +1,7 @@
-use crate::{clipboard_service, models::{ClipItem, ClipKind, ClipRecord, HistoryRecord}, paths::DataPaths};
+use crate::{clipboard_service, models::{ClipItem, ClipKind, ClipRecord, HistoryRecord}, paths::DataPaths, resource_store};
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::{fs, path::Path};
 
 #[derive(Clone, Debug)]
 pub struct CaptureSaveOutcome {
@@ -8,6 +9,12 @@ pub struct CaptureSaveOutcome {
     pub was_duplicate: bool,
     pub retired: Vec<HistoryRecord>,
     pub merged_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct QuickEntry {
+    pub id: String,
+    pub text: String,
 }
 
 fn conn(paths: &DataPaths) -> Result<Connection, String> {
@@ -33,10 +40,17 @@ pub fn init(paths: &DataPaths) -> Result<(), String> {
             created_at TEXT NOT NULL,
             content_hash TEXT NOT NULL DEFAULT '',
             is_pinned INTEGER NOT NULL DEFAULT 0
-        );"
+        );
+        CREATE TABLE IF NOT EXISTS quick_entries (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            position INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS quick_entries_position ON quick_entries(position);"
     ).map_err(|error| error.to_string())?;
     ensure_columns(&db)?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS records_created_at ON records(created_at); CREATE INDEX IF NOT EXISTS records_is_pinned ON records(is_pinned);").map_err(|error| error.to_string())?;
+    rebind_image_resources(&db, paths)?;
     backfill_content_hash(&db)?;
     db.commit().map_err(|error| error.to_string())
 }
@@ -83,6 +97,29 @@ fn string_to_kind(value: String) -> ClipKind {
         "mixed" => ClipKind::Mixed,
         _ => ClipKind::Text,
     }
+}
+
+fn rebind_image_resources(db: &Connection, paths: &DataPaths) -> Result<(), String> {
+    // 先按托管文件名恢复迁移后的引用，哈希回填与启动清理才能识别当前资源。仅有缩略图时也保留该组引用。
+    // Restore references by managed filename before hash backfill and startup cleanup, including groups with only a thumbnail.
+    let mut stmt = db.prepare("SELECT id, image_path FROM records WHERE kind = 'image' AND image_path IS NOT NULL").map_err(|error| error.to_string())?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|error| error.to_string())?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let (id, source) = row.map_err(|error| error.to_string())?;
+        let source = Path::new(&source);
+        let Some(name) = source.file_name().filter(|_| resource_store::owned_name(source)) else { continue; };
+        let target = paths.resources.join(name);
+        if target == source { continue; }
+        let preview = resource_store::preview_path(&target);
+        if [&target, &preview].into_iter().any(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())) {
+            pending.push((id, target));
+        }
+    }
+    for (id, target) in pending {
+        db.execute("UPDATE records SET image_path = ?1 WHERE id = ?2", params![target.to_string_lossy(), id]).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn backfill_content_hash(db: &Connection) -> Result<(), String> {
@@ -216,13 +253,21 @@ pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Ve
 
     // 历史上限由设置控制，0 表示无限制；SQL 片段只来自数字设置，避免用户输入影响查询结构。
     // The history limit is settings-driven and 0 means unlimited; the SQL fragment is numeric-only so user input cannot affect query structure.
-    let sql = if kind == "favorite" {
-        format!("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE summary LIKE ?1 AND is_pinned = 1 ORDER BY created_at DESC{}", limit_clause)
-    } else if kind == "all" {
-        format!("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE summary LIKE ?1 ORDER BY created_at DESC{}", limit_clause)
-    } else {
-        format!("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records WHERE summary LIKE ?1 AND kind = ?2 ORDER BY created_at DESC{}", limit_clause)
+    let filter = match kind {
+        "favorite" => "AND is_pinned = 1",
+        "all" => "",
+        _ => "AND kind = ?2",
     };
+    // 在应用历史上限前匹配完整正文和解码后的路径，避免摘要截断或 JSON 转义漏掉记录。
+    // Match full text and decoded paths before applying the history limit so truncation or JSON escaping cannot hide records.
+    let sql = format!(
+        "SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned
+         FROM records
+         WHERE (summary LIKE ?1 OR text_content LIKE ?1 OR EXISTS (
+             SELECT 1 FROM json_each(CASE WHEN json_valid(file_paths) THEN file_paths ELSE '[]' END) AS path
+             WHERE path.type = 'text' AND path.value LIKE ?1
+         )) {filter} ORDER BY created_at DESC{limit_clause}"
+    );
 
     let mut stmt = db.prepare(&sql).map_err(|error| error.to_string())?;
     if kind == "favorite" || kind == "all" {
@@ -232,6 +277,94 @@ pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Ve
         let rows = stmt.query_map(params![pattern, kind], row_to_record).map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
     }
+}
+
+pub fn list_quick_entries(paths: &DataPaths, limit: Option<u32>) -> Result<Vec<QuickEntry>, String> {
+    let db = conn(paths)?;
+    let mut stmt = db.prepare("SELECT id, text FROM quick_entries ORDER BY position LIMIT ?1").map_err(|error| error.to_string())?;
+    let rows = stmt.query_map(params![limit.map(i64::from).unwrap_or(-1)], row_to_quick_entry).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+fn row_to_quick_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuickEntry> {
+    Ok(QuickEntry { id: row.get(0)?, text: row.get(1)? })
+}
+
+pub fn create_quick_entry(paths: &DataPaths, text: &str) -> Result<QuickEntry, String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let entry = insert_quick_entry(&tx, text)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(entry)
+}
+
+pub fn create_quick_entry_from_favorite(paths: &DataPaths, record_id: &str) -> Result<QuickEntry, String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    // 同一事务读取收藏并复制正文，片段从此有独立身份和内容。
+    // Read the favorite and copy its body in one transaction so the entry gets its own identity and content.
+    let text = get_on(&tx, record_id)?
+        .filter(|record| record.kind == ClipKind::Text && record.is_pinned)
+        .and_then(|record| record.text_content)
+        .ok_or_else(|| "Text favorite not found".to_string())?;
+    let entry = insert_quick_entry(&tx, &text)?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(entry)
+}
+
+fn insert_quick_entry(db: &Connection, text: &str) -> Result<QuickEntry, String> {
+    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
+    let entry = QuickEntry { id: uuid::Uuid::new_v4().to_string(), text: text.to_string() };
+    // 前十位属于面板。满十条后新片段从第十一位插入，先移动其后的已有片段。
+    // The panel uses the first ten slots. Once full, a new entry goes in slot eleven after existing entries there and below shift down.
+    let position: i64 = db.query_row("SELECT min(coalesce(max(position), 0) + 1, 11) FROM quick_entries", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    db.execute("UPDATE quick_entries SET position = position + 1 WHERE position >= ?1", params![position]).map_err(|error| error.to_string())?;
+    db.execute("INSERT INTO quick_entries (id, text, position) VALUES (?1, ?2, ?3)", params![entry.id, entry.text, position]).map_err(|error| error.to_string())?;
+    Ok(entry)
+}
+
+pub fn update_quick_entry(paths: &DataPaths, id: &str, text: &str) -> Result<QuickEntry, String> {
+    // 只用 trim 判空，正文原样写入，供面板复制及键入。
+    // Trim only to check for blank input and store the original body for panel copy and typing.
+    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
+    let db = conn(paths)?;
+    db.query_row("UPDATE quick_entries SET text = ?1 WHERE id = ?2 RETURNING id, text", params![text, id], row_to_quick_entry)
+        .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())
+}
+
+pub fn delete_quick_entry(paths: &DataPaths, id: &str) -> Result<(), String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let position: i64 = tx.query_row("DELETE FROM quick_entries WHERE id = ?1 RETURNING position", params![id], |row| row.get(0))
+        .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())?;
+    tx.execute("UPDATE quick_entries SET position = position - 1 WHERE position > ?1", params![position]).map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
+pub fn move_quick_entry(paths: &DataPaths, id: &str, before_id: Option<&str>) -> Result<(), String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let from = quick_entry_position(&tx, id)?;
+    let to = if let Some(before_id) = before_id {
+        let before = quick_entry_position(&tx, before_id)?;
+        before - i64::from(from < before)
+    } else {
+        tx.query_row("SELECT max(position) FROM quick_entries", [], |row| row.get(0)).map_err(|error| error.to_string())?
+    };
+    // 只移动被拖动片段跨过的区间，并在一次事务内提交整个顺序。
+    // Shift only the slots crossed by the dragged entry and commit the order in one transaction.
+    let shift = if from < to { -1 } else { 1 };
+    tx.execute(
+        "UPDATE quick_entries SET position = CASE WHEN id = ?1 THEN ?2 ELSE position + ?3 END
+         WHERE position BETWEEN ?4 AND ?5",
+        params![id, to, shift, from.min(to), from.max(to)],
+    ).map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
+fn quick_entry_position(db: &Connection, id: &str) -> Result<i64, String> {
+    db.query_row("SELECT position FROM quick_entries WHERE id = ?1", params![id], |row| row.get(0))
+        .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())
 }
 
 pub fn get(paths: &DataPaths, id: &str) -> Result<Option<HistoryRecord>, String> {
@@ -331,18 +464,82 @@ mod tests {
         }
     }
     #[test]
-    fn legacy_image_hash_gains_dimensions_without_changing_record_identity() {
+    fn moved_images_and_thumbnail_references_rebind_before_hashing_and_cleanup() {
         let store = TestStore::new();
-        let path = store.state.paths.resources.join("legacy.png");
+        let paths = &store.state.paths;
+        let path = paths.resources.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let missing = paths.resources.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let preview = resource_store::preview_path(&missing);
+        let legacy = paths.root.join("legacy").join("resources");
         image::RgbaImage::from_pixel(2, 4, image::Rgba([0, 0, 0, 0])).save(&path).unwrap();
+        fs::write(&preview, b"thumbnail").unwrap();
         let mut record = text("legacy-image", "unused", true);
-        record.kind = ClipKind::Image; record.text_content = None; record.image_path = Some(path.to_string_lossy().to_string());
+        record.kind = ClipKind::Image;
+        record.text_content = None;
+        record.image_path = Some(legacy.join(path.file_name().unwrap()).to_string_lossy().into_owned());
         record.content_hash = clipboard_service::content_hash_for_bytes("image", &[0; 32]);
-        insert_or_refresh(&store.state.paths, &record).unwrap();
-        init(&store.state.paths).unwrap(); init(&store.state.paths).unwrap();
-        let migrated = get(&store.state.paths, "legacy-image").unwrap().unwrap();
+        insert_or_refresh(paths, &record).unwrap();
+        record.id = "preview-only".into();
+        record.image_path = Some(legacy.join(missing.file_name().unwrap()).to_string_lossy().into_owned());
+        record.content_hash.clear();
+        insert_or_refresh(paths, &record).unwrap();
+
+        init(paths).unwrap();
+        init(paths).unwrap();
+        resource_store::cleanup_unreferenced(&store.state).unwrap();
+        let migrated = get(paths, "legacy-image").unwrap().unwrap();
         assert!(migrated.is_pinned);
+        assert_eq!(migrated.image_path.as_deref().map(Path::new), Some(path.as_path()));
         assert_eq!(migrated.content_hash, clipboard_service::content_hash_for_image(2, 4, &[0; 32]));
+        let preview_record = get(paths, "preview-only").unwrap().unwrap();
+        assert_eq!(preview_record.image_path.as_deref().map(Path::new), Some(missing.as_path()));
+        assert!(path.is_file() && preview.is_file());
+    }
+    #[test]
+    fn history_search_matches_body_and_decoded_paths_with_existing_filters() {
+        let store = TestStore::new();
+        let paths = &store.state.paths;
+        let mut long = text("body", &format!("{}body needle", "x".repeat(205)), true);
+        long.summary = long.summary.chars().take(200).collect();
+        insert_or_refresh(paths, &long).unwrap();
+        let mut file = text("file", "1 file", false);
+        file.kind = ClipKind::File;
+        file.text_content = None;
+        file.file_paths = vec![r"C:\Work\project\report.txt".into()];
+        file.content_hash = clipboard_service::content_hash_for_paths(&file.file_paths);
+        insert_or_refresh(paths, &file).unwrap();
+
+        assert_eq!(list(paths, "body needle", "favorite", 1).unwrap()[0].id, long.id);
+        assert_eq!(list(paths, r"C:\Work\project", "file", 1).unwrap()[0].file_paths, file.file_paths);
+        assert!(list(paths, r"C:\Work\project", "favorite", 1).unwrap().is_empty());
+        assert!(list(paths, "body needle", "file", 1).unwrap().is_empty());
+    }
+    #[test]
+    fn quick_entry_overflow_reordering_and_favorite_copy_preserve_the_original() {
+        let store = TestStore::new();
+        let paths = &store.state.paths;
+        let original = "  \nclipboard text  \n";
+        insert_or_refresh(paths, &text("favorite", original, true)).unwrap();
+        let first = create_quick_entry(paths, "first").unwrap();
+        for _ in 1..10 { create_quick_entry(paths, "repeat").unwrap(); }
+        let cloned = create_quick_entry_from_favorite(paths, "favorite").unwrap();
+        let newest = create_quick_entry(paths, "newest").unwrap();
+        assert_eq!(cloned.text, original);
+        assert_eq!(list_quick_entries(paths, None).unwrap()[10].id, newest.id);
+        assert_eq!(list_quick_entries(paths, None).unwrap()[11].id, cloned.id);
+
+        update_text_with_merge(paths, "favorite", "changed favorite").unwrap();
+        move_quick_entry(paths, &cloned.id, Some(&first.id)).unwrap();
+        let panel = list_quick_entries(paths, Some(10)).unwrap();
+        assert_eq!(panel.len(), 10);
+        assert_eq!(panel[0].id, cloned.id);
+        assert_eq!(panel[0].text, original);
+        assert_eq!(panel[1].id, first.id);
+        update_quick_entry(paths, &cloned.id, " edited \n").unwrap();
+        assert_eq!(list_quick_entries(paths, Some(10)).unwrap()[0].text, " edited \n");
+        let promoted = list_quick_entries(paths, None).unwrap()[10].id.clone();
+        delete_quick_entry(paths, &cloned.id).unwrap();
+        assert_eq!(list_quick_entries(paths, Some(10)).unwrap()[9].id, promoted);
     }
     #[test]
     fn editing_into_duplicate_preserves_edited_identity_and_favorite_union() {

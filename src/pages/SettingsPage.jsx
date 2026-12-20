@@ -17,7 +17,8 @@ const shortcutLabels = {
   toggle_main_window: 'shortcutMainWindow',
   enter_light_mode: 'shortcutLiteMode',
   toggle_theme_mode: 'shortcutThemeMode',
-  toggle_clipboard_pause: 'shortcutClipboardPause'
+  toggle_clipboard_pause: 'shortcutClipboardPause',
+  quick_entry: 'quickEntryTitle'
 };
 
 const defaultShortcuts = {
@@ -26,7 +27,8 @@ const defaultShortcuts = {
   toggle_main_window: 'Ctrl+Shift+X',
   enter_light_mode: 'Ctrl+Shift+L',
   toggle_theme_mode: 'Ctrl+Shift+T',
-  toggle_clipboard_pause: 'Ctrl+Shift+S'
+  toggle_clipboard_pause: 'Ctrl+Shift+S',
+  quick_entry: 'Ctrl+Alt+J'
 };
 
 const shortcutOrder = [
@@ -35,7 +37,8 @@ const shortcutOrder = [
   'toggle_main_window',
   'enter_light_mode',
   'toggle_theme_mode',
-  'toggle_clipboard_pause'
+  'toggle_clipboard_pause',
+  'quick_entry'
 ];
 
 function shortcutConflictMessage(conflict, t) {
@@ -160,7 +163,7 @@ function readMessageStatus(status, key) {
   };
 }
 
-export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
+export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {}, quickEntrySupported }) {
   const [settings, setSettings] = useState(() => normalizeSettings(boot.settings));
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -412,6 +415,14 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
 
   const updateShortcuts = (key, value) => update({ shortcuts: { [key]: value } });
   const isMac = /Mac|iPhone|iPad|iPod/i.test(window.navigator?.platform || '');
+
+  async function openQuickEntryAccessibility() {
+    try {
+      await api.openQuickEntryAccessibility();
+    } catch (error) {
+      showSettingsAlert(t('quickEntryOpenAccessibility'), String(error));
+    }
+  }
 
   async function updateLogRetentionDays(value) {
     const days = Math.min(90, Math.max(1, Math.floor(Number(value) || 7)));
@@ -891,7 +902,7 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
           <div className="settings-card wide shortcut-card">
             <h2><Keyboard size={18} /> {t('shortcuts')}</h2>
             <div className="shortcut-grid">
-              {shortcutOrder.map((key) => {
+              {shortcutOrder.filter((key) => key !== 'quick_entry' || quickEntrySupported).map((key) => {
                 const value = settings.shortcuts?.[key] || defaultShortcuts[key];
                 const warning = shortcutWarnings.get(key);
                 const warningMessage = shortcutConflictMessage(warning, t);
@@ -931,6 +942,12 @@ export default function SettingsPage({ t, boot, onBootChange, updateStatus, onCh
                 </label>
               ) : null}
             </div>
+            {quickEntrySupported && boot.capabilities?.platform === 'macos' ? (
+              <div className="quick-entry-accessibility">
+                <p>{t('quickEntryAccessibilityHint')}</p>
+                <button className="soft-button" onClick={openQuickEntryAccessibility}>{t('quickEntryOpenAccessibility')}</button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
