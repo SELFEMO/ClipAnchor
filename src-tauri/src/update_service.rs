@@ -369,6 +369,14 @@ fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<
         return Err("Update download metadata is incomplete".into());
     }
     let package = update_trust::trusted_update_package_path(paths, &local_path, &expected_hash)?;
+    #[cfg(target_os = "windows")]
+    {
+        let expected_name = installer_name(std::env::consts::OS, std::env::consts::ARCH)
+            .ok_or("Unsupported Windows application architecture")?;
+        if status.asset_name.as_deref() != Some(expected_name) || published_installer_file_name(&package) != expected_name {
+            return Err("Update installer does not match the Windows application architecture".into());
+        }
+    }
     let receipt: VerifiedDownload = fs::read(package.with_extension("verified.json"))
         .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| "Check for updates again to verify the release checksum".to_string())?;
@@ -544,6 +552,8 @@ fn select_newer_release<'a>(releases: &'a [GitHubRelease], current: &str) -> Opt
 fn installer_name(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
         ("windows", "x86_64") => Some("ClipAnchor_Windows_x64.exe"),
+        ("windows", "x86") => Some("ClipAnchor_Windows_x86.exe"),
+        ("windows", "aarch64") => Some("ClipAnchor_Windows_arm64.exe"),
         ("macos", "aarch64") => Some("ClipAnchor_macOS_arm64.dmg"),
         ("macos", "x86_64") => Some("ClipAnchor_macOS_x64.dmg"),
         ("linux", "x86_64") => {

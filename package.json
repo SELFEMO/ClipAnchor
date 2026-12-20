@@ -12,7 +12,10 @@
     "desktop:build:macos:all": "npm run desktop:build:macos-arm64 && npm run desktop:build:macos-x64",
     "desktop:build:macos-arm64": "node scripts/tauri-build.mjs --target aarch64-apple-darwin && node scripts/collect-release.mjs --target aarch64-apple-darwin",
     "desktop:build:macos-x64": "node scripts/tauri-build.mjs --target x86_64-apple-darwin && node scripts/collect-release.mjs --target x86_64-apple-darwin",
+    "desktop:build:windows:all": "npm run desktop:build:windows-x64 && npm run desktop:build:windows-arm64",
     "desktop:build:windows-x64": "node scripts/tauri-build.mjs --target x86_64-pc-windows-msvc && node scripts/collect-release.mjs --target x86_64-pc-windows-msvc",
+    "desktop:build:windows-x86": "node scripts/tauri-build.mjs --target i686-pc-windows-msvc && node scripts/collect-release.mjs --target i686-pc-windows-msvc",
+    "desktop:build:windows-arm64": "node scripts/tauri-build.mjs --target aarch64-pc-windows-msvc && node scripts/collect-release.mjs --target aarch64-pc-windows-msvc",
     "desktop:build:linux-x64": "node scripts/tauri-build.mjs --target x86_64-unknown-linux-gnu && node scripts/collect-release.mjs --target x86_64-unknown-linux-gnu",
     "clean": "node scripts/clean.mjs",
     "version:sync": "node scripts/app-version.mjs"

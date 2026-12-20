@@ -54,10 +54,13 @@
         "installerHooks": "./windows/nsis-language-selector.nsh"
       },
       "wix": {
-        "language": [
-          "en-US",
-          "zh-CN"
-        ]
+        "template": "./windows/main.wxs",
+        "language": {
+          "en-US": {},
+          "zh-CN": {
+            "localePath": "./windows/zh-CN.wxl"
+          }
+        }
       }
     }
   }

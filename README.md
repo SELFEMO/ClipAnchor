@@ -32,7 +32,8 @@ Before public release or production use, review the code, test every target plat
 | Platform | Status | Notes |
 |---|---|---|
 | Windows x64 | Verified | Basic desktop, tray, clipboard, history, update, and CLI smoke tests passed. |
-| Windows ARM64 | Pending | Needs real-device package and runtime verification. |
+| Windows x86 | Pending | The v2.0.1 native build and packaging succeeded. The installers passed offline integrity checks. Installation, runtime behavior, upgrades, and uninstallation on target systems remain unverified. |
+| Windows ARM64 | Pending | The v2.0.1 native build and packaging succeeded. The installers passed offline integrity checks. Installation, runtime behavior, upgrades, and uninstallation on target systems remain unverified. |
 | macOS ARM64 | Verified | Apple Silicon APP/DMG runtime smoke tests passed. |
 | macOS x64 | Pending | The Intel DMG is available in release-v1.0.2. Runtime verification on an Intel Mac is pending. |
 | Linux x64 | Verified | Ubuntu x64 compilation, desktop launch, tray, clipboard, history, Lite-mode autostart, and core settings have been verified. Global-shortcut and popup-position controls are intentionally hidden because Linux desktop and Wayland APIs cannot provide consistent behavior across environments. |
@@ -59,7 +60,7 @@ This table is a compact release checklist. Re-test long-running background behav
 
 ## Download and installation
 
-Download the installer for your platform from [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases). Windows and Linux packages target x64. macOS has separate Apple Silicon and Intel DMGs.
+Download the installer from [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases). For Windows, choose the matching x64, ARM64 or x86 installer from the assets available in that release. Linux packages target x64. macOS has separate Apple Silicon and Intel DMGs.
 
 1. Open the latest stable `release-vX.Y.Z` release.
 2. Download an asset that matches the operating system and CPU architecture.
@@ -100,21 +101,19 @@ Quit ClipAnchor completely and back up the active data folder. On macOS this is 
 
 ### Windows
 
-The [Windows x64 installer script](scripts/install-windows.ps1) selects the highest stable version, verifies the downloaded NSIS EXE against its GitHub SHA-256 digest, then installs silently into your chosen directory. It stops if the lookup or verification fails.
+For a first install, the [Windows installer script](scripts/install-windows.ps1) selects the NSIS EXE for the native Windows architecture from the highest stable version. It verifies the download against the asset’s GitHub SHA-256 digest before installing silently into your chosen directory. It stops if lookup or verification fails.
 
-PowerShell:
+Run the local script from the repository root in PowerShell or Command Prompt. The script on `main` may differ.
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SELFEMO/ClipAnchor/main/scripts/install-windows.ps1))) -Destination 'D:\ClipAnchor' -Package 'ClipAnchor_Windows_x64.exe'
+.\scripts\install-windows.ps1 -Destination 'D:\ClipAnchor'
 ```
-
-Command Prompt:
 
 ```cmd
-powershell -NoProfile -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SELFEMO/ClipAnchor/main/scripts/install-windows.ps1))) -Destination 'D:\ClipAnchor' -Package 'ClipAnchor_Windows_x64.exe'"
+powershell -NoProfile -File .\scripts\install-windows.ps1 -Destination D:\ClipAnchor
 ```
 
-`-Package` is optional. The script accepts only `ClipAnchor_Windows_x64.exe`. Use the localized MSI files for manual installation.
+Omit `-Package` for automatic selection. If supplied, it must exactly match the native architecture’s filename, such as `-Package 'ClipAnchor_Windows_arm64.exe'` on ARM64. If the EXE is missing, the script stops without switching architectures or using an MSI. Localized MSIs are available for manual installation.
 
 When no compatible package is available, build ClipAnchor from source. Back up important files under `data/` before upgrading or replacing a portable installation.
 
@@ -126,8 +125,48 @@ When no compatible package is available, build ClipAnchor from source. Back up i
 - Node.js and npm
 - Rust toolchain
 - Platform-specific dependencies required by Tauri
-- Microsoft Visual Studio Build Tools and WebView2 Runtime for Windows development
+- [Windows build tools](#windows-build-tools) for building from source on Windows
 - The appropriate native build environment for macOS or Linux packaging
+
+#### Windows build tools
+
+To use a prebuilt installer, see [Download and installation](#download-and-installation). The following steps cover [building Windows installers](#build-windows-installers) from source on an x64 Windows host.
+
+1. Install [Node.js LTS](https://nodejs.org/en/download) with npm. The locked Vite version supports Node.js 20.x from 20.19.0, or 22.12.0 and later. Use [rustup](https://rustup.rs/) to install stable Rust for MSVC. On x64, `rustc -vV` should report `host: x86_64-pc-windows-msvc`.
+2. Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**, the MSVC x86/x64 tools and a Windows 10 or 11 SDK. To add target-specific tools later, open **Modify → Individual components** in Visual Studio Installer.
+3. If the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) is missing, install it with the Evergreen Bootstrapper. For [WiX MSI packaging](https://v2.tauri.app/distribute/windows-installer/), check that VBScript is enabled in Windows Optional Features. Tauri may download NSIS and WiX on first use.
+
+| Architecture | Rust target | Native tools, including [AWS-LC requirements](https://aws.github.io/aws-lc-rs/requirements/windows) |
+| --- | --- | --- |
+| x64 | `x86_64-pc-windows-msvc` | MSVC x64. NASM is optional because the current rustls configuration allows prebuilt NASM objects on x64. |
+| x86 | `i686-pc-windows-msvc` | MSVC x86 and [NASM](https://www.nasm.us/). |
+| ARM64 | `aarch64-pc-windows-msvc` | MSVC ARM64 build tools and `clang-cl`. In Visual Studio Installer, select **C++ Clang Compiler for Windows** and optionally **MSBuild support for LLVM (clang-cl) toolset**. |
+
+For the default x64 and ARM64 build, run this in Command Prompt (`cmd.exe`) at the repository root. Neither `i686` nor NASM is required. For a single architecture, install only its target and tools.
+
+```cmd
+rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+```
+
+Only the optional x86 build requires these additional tools.
+
+```cmd
+rustup target add i686-pc-windows-msvc
+winget install --id NASM.NASM --exact --source winget
+```
+
+Check the installed toolchain and targets.
+
+```cmd
+node -v
+npm -v
+rustup show active-toolchain
+rustc -vV
+cargo -V
+rustup target list --installed
+```
+
+The build script respects explicit compiler settings and the current `PATH`. If a tool is missing from the terminal, it checks the saved Windows user and system paths, common NASM and LLVM installation directories (including versioned LLVM folders), and Visual Studio’s `clang-cl` directories. It adds the tool’s directory only to the build subprocesses. You can retry in the same terminal without editing `PATH`. See [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ### Development
 
@@ -163,10 +202,9 @@ On macOS and Linux, pass the same flags to the installed `clipanchor` binary. Th
 npm run desktop:build
 ```
 
-Target-specific build commands currently include:
+For macOS or Linux, choose the matching target below.
 
 ```bash
-npm run desktop:build:windows-x64
 npm run desktop:build:macos-arm64
 npm run desktop:build:macos-x64
 npm run desktop:build:linux-x64
@@ -180,6 +218,45 @@ sudo apt install -y build-essential curl wget file libssl-dev libgtk-3-dev libay
 rustup target add x86_64-unknown-linux-gnu
 npm run desktop:build:linux-x64
 ```
+
+#### Build Windows installers
+
+Install the [Windows build tools](#windows-build-tools), then run this command at the repository root in `cmd.exe` to build x64 and ARM64.
+
+```cmd
+npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:windows:all
+```
+
+The script builds and collects x64 first, then ARM64, for [six installers](#release-artifact-names) in `release/`. Each architecture gets one NSIS EXE with an English/Simplified Chinese language selector and two MSIs (`en-US` and `zh-CN`).
+
+To add three x86 installers after the default build, run `npm run desktop:build:windows-x86`. To build all nine from scratch, use this command instead. It cleans and installs dependencies only once.
+
+```cmd
+npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:windows:all && npm run desktop:build:windows-x86
+```
+
+The build stops on the first failure. `clean` deletes `node_modules/` and `src-tauri/target/` but preserves `release/`. In particular, a default build leaves any older x86 installers in place. Use this run’s `Copied` lines to identify the new files.
+
+With dependencies installed, run any single target directly without cleaning again. Use `npm run desktop:build` for the host architecture.
+
+```cmd
+npm run desktop:build:windows-x64
+npm run desktop:build:windows-x86
+npm run desktop:build:windows-arm64
+```
+
+##### Troubleshooting Windows builds
+
+Check the failing target and the final error from its build script. If `aws-lc-sys` reports `stdalign_check.c` or `D9025` warnings and then stops with `NASM command not found!`, fix NASM first.
+
+| Error | What to check |
+| --- | --- |
+| `requires nasm.exe` or `NASM command not found` | For x86, install [NASM](#windows-build-tools) or check the existing installation with `nasm -version` using its full path. Retry the x86 build. |
+| `requires clang-cl` | For ARM64, install the [Clang component](#windows-build-tools) or [LLVM for Windows](https://github.com/llvm/llvm-project/releases). |
+| `link.exe not found` or missing `kernel32.lib` | Check MSVC for the target and the Windows SDK in Visual Studio Installer. Run `where cl` and `where link` in the target’s Developer Command Prompt. A regular Command Prompt may miss installed tools. |
+| `can't find crate for core` | Check `rustup show active-toolchain` and add the missing [Rust target](#windows-build-tools) with `rustup target add`. |
+| `failed to run light.exe` | Read the preceding WiX error, check the WiX download and enable VBScript in Windows Optional Features. |
+| `Missing script: "desktop:build:windows:all"` | Confirm the current directory contains both `package.json` and `src-tauri/`. Check that this checkout’s `package.json` defines the script. |
 
 #### Build both macOS architectures
 
@@ -383,7 +460,7 @@ A foreground prompt appears only when a compatible package is ready to install. 
 
 **Check update** shows progress and the result. Only stable `release-vX.Y.Z` versions are eligible. You can download previews manually from [Releases](https://github.com/SELFEMO/ClipAnchor/releases).
 
-- Windows x64 uses `ClipAnchor_Windows_x64.exe` with `/S`. Portable layouts also pass `/D=` for the current directory. If an old WiX entry remains after an NSIS upgrade, uninstalling it can delete files in the portable folder.
+- Windows updates use the NSIS EXE matching the running app’s architecture (x64, ARM64 or x86) with `/S`. If it is missing, the updater does not switch architectures or use an MSI. Portable layouts also pass `/D=` for the current directory. If an old WiX entry remains after an NSIS upgrade, uninstalling it can delete files in the portable folder.
 - macOS selects the matching DMG and verifies the staged app before replacing the installed copy. It preserves any legacy in-bundle data under `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<attempt>`.
 - Linux system installations use the matching DEB or RPM. Unpacked copies require a manual update.
 - For Homebrew, use the upgrade command in the table above. ClipAnchor skips installer downloads when it identifies a managed copy from the Caskroom app link or Linux Cellar path.
@@ -414,6 +491,12 @@ The release collector uses these stable names for installers and local app copie
 ClipAnchor_Windows_x64_en-US.msi
 ClipAnchor_Windows_x64_zh-CN.msi
 ClipAnchor_Windows_x64.exe
+ClipAnchor_Windows_x86_en-US.msi
+ClipAnchor_Windows_x86_zh-CN.msi
+ClipAnchor_Windows_x86.exe
+ClipAnchor_Windows_arm64_en-US.msi
+ClipAnchor_Windows_arm64_zh-CN.msi
+ClipAnchor_Windows_arm64.exe
 ClipAnchor_macOS_arm64.app
 ClipAnchor_macOS_arm64.dmg
 ClipAnchor_macOS_x64.app
@@ -427,7 +510,7 @@ Actual output depends on the host operating system, CPU architecture, and instal
 ### Publishing to Homebrew
 
 1. Confirm `[package].version` in `src-tauri/Cargo.toml` and build each platform from the same commit. Check the macOS signature results. The clean script preserves `release/`, so select only this build’s installers.
-2. Create a draft with the matching `release-vX.Y.Z` tag. Upload the two DMGs, the NSIS EXE, both localized MSIs, the DEB and the RPM when available. Keep standalone apps local. No separate checksum file is needed.
+2. Create a draft with the matching `release-vX.Y.Z` tag. Upload the two DMGs, DEB and RPM when available. For each Windows architecture you publish (x64 and ARM64 by default, x86 optional), upload its NSIS EXE and both localized MSIs. Keep standalone apps local. No separate checksum file is needed.
 3. Confirm each [GitHub asset](https://docs.github.com/en/rest/releases/assets) has `state: uploaded` and a `sha256:` digest with 64 hexadecimal digits. Leave **Set as a pre-release** off and publish. For a preview, use `pre-release-vX.Y.Z` and select **Set as a pre-release**.
 4. Review the [Homebrew workflow](.github/workflows/homebrew.yml). On publication it reads the release by ID and checks the tag against Cargo. Both DMGs are required for the Cask. The Linux Formula uses the x64 DEB independently. Missing or unfinished packages leave the corresponding recipe untouched. An invalid digest on an uploaded target stops all writes.
 

@@ -32,7 +32,8 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 | 平台 | 状态 | 说明 |
 |---|---|---|
 | Windows x64 | 已验证 | 已通过桌面启动、托盘、剪贴板、历史记录、更新和命令行基础冒烟测试。 |
-| Windows ARM64 | 待验证 | 仍需真实设备安装包与运行验证。 |
+| Windows x86 | 待验证 | v2.0.1 原生构建和安装包生成成功，离线完整性校验已通过。实际安装、运行、升级和卸载待验证。 |
+| Windows ARM64 | 待验证 | v2.0.1 原生构建和安装包生成成功，离线完整性校验已通过。实际安装、运行、升级和卸载待验证。 |
 | macOS ARM64 | 已验证 | 已通过 Apple Silicon APP/DMG 基础运行验证。 |
 | macOS x64 | 待验证 | release-v1.0.2 已发布 Intel DMG，仍需在 Intel Mac 上验证运行情况。 |
 | Linux x64 | 已验证 | Ubuntu x64 编译、桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置均已验证。由于 Linux 桌面与 Wayland 接口无法保证跨环境一致性，全局快捷键和弹窗位置设置会在 Linux 中主动隐藏。 |
@@ -59,7 +60,7 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ## 下载与安装
 
-请从 [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases) 下载安装包。Windows 和 Linux 提供 x64 包，macOS 分别提供 Apple Silicon 和 Intel 版 DMG。
+请从 [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases) 下载安装包。Windows 请按该版本实际发布的资产选择匹配的 x64、ARM64 或 x86 包。Linux 提供 x64 包，macOS 分别提供 Apple Silicon 和 Intel 版 DMG。
 
 1. 打开最新的 `release-vX.Y.Z` 正式版。
 2. 下载与操作系统和 CPU 架构匹配的文件。
@@ -100,21 +101,19 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ### Windows
 
-[Windows x64 安装脚本](scripts/install-windows.ps1) 选择版本号最高的正式版，下载 NSIS EXE 并与该资产的 GitHub SHA-256 摘要比对。校验通过后才会静默安装到指定目录。查询或校验失败时停止安装。
+首次安装时，[Windows 安装脚本](scripts/install-windows.ps1) 从版本号最高的正式版选择与 Windows 原生架构匹配的 NSIS EXE，下载后与该资产的 GitHub SHA-256 摘要比对。校验通过后才会静默安装到指定目录。查询或校验失败时停止安装。
 
-PowerShell：
+请在仓库根目录用 PowerShell 或命令提示符执行本地脚本。远程 `main` 上的脚本可能与当前版本不同。
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SELFEMO/ClipAnchor/main/scripts/install-windows.ps1))) -Destination 'D:\ClipAnchor' -Package 'ClipAnchor_Windows_x64.exe'
+.\scripts\install-windows.ps1 -Destination 'D:\ClipAnchor'
 ```
-
-命令提示符：
 
 ```cmd
-powershell -NoProfile -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SELFEMO/ClipAnchor/main/scripts/install-windows.ps1))) -Destination 'D:\ClipAnchor' -Package 'ClipAnchor_Windows_x64.exe'"
+powershell -NoProfile -File .\scripts\install-windows.ps1 -Destination D:\ClipAnchor
 ```
 
-`-Package` 可以省略。脚本仅接受 `ClipAnchor_Windows_x64.exe`。不同语言的 MSI 可供手动安装。
+省略 `-Package` 时自动选择安装包。若指定，文件名须与系统原生架构对应的名称完全一致，例如 ARM64 上可用 `-Package 'ClipAnchor_Windows_arm64.exe'`。缺少对应 EXE 时脚本停止，不切换架构，也不改用 MSI。不同语言的 MSI 可供手动安装。
 
 若当前平台没有可用安装包，请从源码构建。升级或替换便携版前，建议先备份 `data/` 目录中的重要文件。
 
@@ -126,8 +125,48 @@ powershell -NoProfile -Command "& ([scriptblock]::Create((irm https://raw.github
 - Node.js 与 npm
 - Rust 工具链
 - Tauri 所需的平台编译依赖
-- Windows 开发所需的 Microsoft Visual Studio Build Tools 与 WebView2 Runtime
+- 在 Windows 上从源码构建所需的[开发工具](#windows-构建工具)
 - macOS 或 Linux 打包所需的对应原生构建环境
+
+#### Windows 构建工具
+
+直接使用成品安装包请参阅[下载与安装](#下载与安装)。以下以 x64 Windows 主机为例，说明如何从源码[构建 Windows 安装包](#windows-安装包构建)。
+
+1. 安装带 npm 的 [Node.js LTS](https://nodejs.org/en/download)。当前锁定的 Vite 支持 Node.js 20.x（从 20.19.0 起）或 22.12.0 及以上版本。通过 [rustup](https://rustup.rs/) 安装 MSVC 版 Rust 稳定工具链。在 x64 主机上，`rustc -vV` 应显示 `host: x86_64-pc-windows-msvc`。
+2. 安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，勾选 **使用 C++ 的桌面开发**（Desktop development with C++）、MSVC x86/x64 工具和 Windows 10 或 11 SDK。已有安装可通过 Visual Studio Installer 的 **修改 → 单个组件** 按目标架构补装工具。
+3. 如缺少 [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)，请用 Evergreen Bootstrapper 安装。使用 [WiX 打包 MSI](https://v2.tauri.app/distribute/windows-installer/) 时，请确认 Windows“可选功能”已启用 VBScript。Tauri 首次打包时可能需要下载 NSIS 和 WiX。
+
+| 架构 | Rust 目标 | 原生编译工具（含 [AWS-LC 依赖](https://aws.github.io/aws-lc-rs/requirements/windows)） |
+| --- | --- | --- |
+| x64 | `x86_64-pc-windows-msvc` | MSVC x64。当前 rustls 配置允许 x64 使用预编译的 NASM 对象文件，NASM 可选。 |
+| x86 | `i686-pc-windows-msvc` | MSVC x86 和 [NASM](https://www.nasm.us/)。 |
+| ARM64 | `aarch64-pc-windows-msvc` | MSVC ARM64 构建工具和 `clang-cl`。在 Visual Studio Installer 中勾选 **C++ Clang Compiler for Windows**，可选装 **MSBuild support for LLVM (clang-cl) toolset**。 |
+
+默认构建 x64 和 ARM64，无需 `i686` 或 NASM。在仓库根目录的命令提示符（`cmd.exe`）中执行以下命令。只构建单个架构时，按表安装对应目标和工具即可。
+
+```cmd
+rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+```
+
+仅在额外构建 x86 时安装以下工具。
+
+```cmd
+rustup target add i686-pc-windows-msvc
+winget install --id NASM.NASM --exact --source winget
+```
+
+检查已安装的工具链和目标。
+
+```cmd
+node -v
+npm -v
+rustup show active-toolchain
+rustc -vV
+cargo -V
+rustup target list --installed
+```
+
+构建脚本优先沿用显式指定的编译器和当前 `PATH`。若当前终端找不到工具，脚本会查找 Windows 已保存的用户和系统路径、NASM 和 LLVM 的常用安装目录（含带版本号的 LLVM 目录），以及 Visual Studio 的 `clang-cl` 目录。找到的工具目录仅加入构建子进程的环境，可在原终端重试，无需手动设置 `PATH`。另见 [Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)。
 
 ### 开发运行
 
@@ -163,10 +202,9 @@ macOS 和 Linux 使用安装后的 `clipanchor` 可执行文件并传入相同�
 npm run desktop:build
 ```
 
-当前项目还提供以下目标构建命令：
+macOS 和 Linux 请按目标架构选择下列命令。
 
 ```bash
-npm run desktop:build:windows-x64
 npm run desktop:build:macos-arm64
 npm run desktop:build:macos-x64
 npm run desktop:build:linux-x64
@@ -180,6 +218,45 @@ sudo apt install -y build-essential curl wget file libssl-dev libgtk-3-dev libay
 rustup target add x86_64-unknown-linux-gnu
 npm run desktop:build:linux-x64
 ```
+
+#### Windows 安装包构建
+
+先安装 [Windows 构建工具](#windows-构建工具)，再在仓库根目录用 `cmd.exe` 执行以下命令，默认构建 x64 和 ARM64。
+
+```cmd
+npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:windows:all
+```
+
+脚本先构建并收集 x64 产物，再构建 ARM64，共生成[六个安装包](#构建产物命名)，均写入 `release/`。每个架构包含一个可选择英语或简体中文的 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。
+
+默认构建完成后，可用 `npm run desktop:build:windows-x86` 追加三个 x86 安装包。若要从头构建全部九个安装包，直接使用以下命令，只清理一次、安装一次依赖。
+
+```cmd
+npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:windows:all && npm run desktop:build:windows-x86
+```
+
+任一步失败，构建即停止。`clean` 会删除 `node_modules/` 和 `src-tauri/target/`，保留 `release/`。默认构建会保留其中已有的 x86 安装包，请根据本次日志中的 `Copied` 记录识别新生成的文件。
+
+已安装依赖时，可直接执行以下任一单架构命令，无需重复清理。只构建本机架构时使用 `npm run desktop:build`。
+
+```cmd
+npm run desktop:build:windows-x64
+npm run desktop:build:windows-x86
+npm run desktop:build:windows-arm64
+```
+
+##### Windows 构建常见问题
+
+先确认失败的目标架构，再看对应构建脚本的最终错误。如果 `aws-lc-sys` 先报告 `stdalign_check.c` 或 `D9025` 警告，随后因 `NASM command not found!` 退出，请先解决 NASM 问题。
+
+| 报错 | 处理方法 |
+| --- | --- |
+| `requires nasm.exe` 或 `NASM command not found` | 安装 [NASM](#windows-构建工具)，或使用已安装的 `nasm.exe` 完整路径加 `-version` 确认其可用，再重试 x86 构建。 |
+| `requires clang-cl` | 构建 ARM64 时，安装 [Clang 组件](#windows-构建工具)或 Windows 版 [LLVM](https://github.com/llvm/llvm-project/releases)。 |
+| `link.exe not found` 或找不到 `kernel32.lib` | 在 Visual Studio Installer 中检查目标架构的 MSVC 和 Windows SDK。在对应架构的开发人员命令提示符中执行 `where cl` 和 `where link`。普通命令提示符可能找不到已安装的工具。 |
+| `can't find crate for core` | 用 `rustup show active-toolchain` 确认当前工具链，再用 `rustup target add` 补装缺少的 [Rust 目标](#windows-构建工具)。 |
+| `failed to run light.exe` | 查看前面的 WiX 报错，检查 WiX 是否下载成功，并在 Windows“可选功能”中启用 VBScript。 |
+| `Missing script: "desktop:build:windows:all"` | 确认当前目录同时包含 `package.json` 和 `src-tauri/`，并检查当前版本的 `package.json` 是否定义了该脚本。 |
 
 #### macOS 双架构构建
 
@@ -383,7 +460,7 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 
 点击 **检查更新** 可查看进度和结果。应用仅选择 `release-vX.Y.Z` 正式版。预发布版可从 [Releases](https://github.com/SELFEMO/ClipAnchor/releases) 手动下载。
 
-- Windows x64 使用 NSIS 安装包 `ClipAnchor_Windows_x64.exe`，传入 `/S`，便携布局再传入 `/D=` 指定当前目录。NSIS 升级后如果仍有旧 WiX 安装项，请勿直接卸载该项，以免删除便携目录内的文件。
+- Windows 更新按正在运行的应用架构（x64、ARM64 或 x86）选择 NSIS EXE，传入 `/S`，便携布局再传入 `/D=` 指定当前目录。缺少对应 EXE 时不切换架构，也不改用 MSI。NSIS 升级后如果仍有旧 WiX 安装项，请勿直接卸载该项，以免删除便携目录内的文件。
 - macOS 选择对应架构的 DMG，替换前验证暂存应用的完整签名。旧应用包内遗留的数据会备份到 `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<本次安装编号>`。
 - Linux 系统包根据发行版选择对应的 DEB 或 RPM。解压版请通过原渠道手动更新。
 - Homebrew 用户请使用上表的升级命令。应用通过 Caskroom 中的应用链接或 Linux Cellar 路径识别受管理的副本，识别后会跳过安装包下载。
@@ -414,6 +491,12 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 ClipAnchor_Windows_x64_en-US.msi
 ClipAnchor_Windows_x64_zh-CN.msi
 ClipAnchor_Windows_x64.exe
+ClipAnchor_Windows_x86_en-US.msi
+ClipAnchor_Windows_x86_zh-CN.msi
+ClipAnchor_Windows_x86.exe
+ClipAnchor_Windows_arm64_en-US.msi
+ClipAnchor_Windows_arm64_zh-CN.msi
+ClipAnchor_Windows_arm64.exe
 ClipAnchor_macOS_arm64.app
 ClipAnchor_macOS_arm64.dmg
 ClipAnchor_macOS_x64.app
@@ -427,7 +510,7 @@ ClipAnchor_Linux_x64.rpm
 ### 发布到 Homebrew
 
 1. 确认 `src-tauri/Cargo.toml` 的 `[package].version`，从同一提交构建各平台安装包，检查 macOS 签名结果。清理脚本保留 `release/`，请只选取本次构建的安装包。
-2. 创建与 Cargo 版本一致的 `release-vX.Y.Z` 草稿。按实际产物上传两个架构的 DMG、NSIS EXE、两个语言版本的 MSI、DEB 和 RPM。独立应用副本留在本地，无需生成或上传独立校验文件。
+2. 创建与 Cargo 版本一致的 `release-vX.Y.Z` 草稿。按实际产物上传两个架构的 DMG、DEB 和 RPM。每个发布的 Windows 架构（默认 x64 和 ARM64，可选 x86）分别上传一个 NSIS EXE 和两个语言版本的 MSI。独立应用副本留在本地，无需生成或上传独立校验文件。
 3. 确认每个 [GitHub 发布资产](https://docs.github.com/en/rest/releases/assets) 的状态为 `uploaded`，摘要为 `sha256:` 加 64 位十六进制值。正式版不要勾选 **Set as a pre-release**。预发布版使用 `pre-release-vX.Y.Z` 并勾选该选项。
 4. 发布后查看 [Homebrew 工作流](.github/workflows/homebrew.yml)。工作流通过 Release ID 读取资产并核对标签与 Cargo 版本。两个 DMG 齐备才能更新 Cask，Linux Formula 单独使用 x64 DEB。缺包或上传未完成时保留对应配方。已上传的目标资产摘要无效时，整次停止写入。
 

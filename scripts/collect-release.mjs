@@ -10,12 +10,14 @@ const platformMap = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' };
 const archMap = { x64: 'x64', arm64: 'arm64', ia32: 'x86' };
 const targetTriple = readTargetTriple();
 const platform = targetTriple ? platformFromTriple(targetTriple) : (platformMap[process.platform] || process.platform);
-const arch = targetTriple ? archFromTriple(targetTriple) : (archMap[process.arch] || process.arch);
 const macVersion = platform === 'macOS' ? readCargoPackageVersion() : null;
 const bundleRoot = targetTriple
   ? path.join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle')
   : path.join(root, 'src-tauri', 'target', 'release', 'bundle');
-const wanted = new Set(['.exe', '.msi', '.deb', '.rpm']);
+const arch = platform === 'Windows'
+  ? windowsArch()
+  : targetTriple ? archFromTriple(targetTriple) : (archMap[process.arch] || process.arch);
+const wanted = new Set(['.deb', '.rpm']);
 
 function readTargetTriple() {
   const targetIndex = process.argv.indexOf('--target');
@@ -50,21 +52,22 @@ function walk(dir) {
   return entries;
 }
 
-function languageSuffix(file) {
-  const name = path.basename(file).toLowerCase();
-  const knownLanguages = [
-    ['en-us', 'en-US'],
-    ['zh-cn', 'zh-CN'],
-    ['zh_hans', 'zh-CN'],
-    ['simpchinese', 'zh-CN'],
-    ['english', 'en-US']
-  ];
-
-  for (const [needle, suffix] of knownLanguages) {
-    if (name.includes(needle)) return `_${suffix}`;
+function windowsArch() {
+  if (targetTriple && !/^(x86_64|i686|aarch64)-pc-windows-msvc$/.test(targetTriple)) {
+    throw new Error(`Unsupported Windows release target: ${targetTriple}`);
   }
-
-  return '';
+  const exe = path.join(path.dirname(bundleRoot), 'clipanchor.exe');
+  const image = fs.readFileSync(exe);
+  const offset = image.length >= 64 ? image.readUInt32LE(0x3c) : 0;
+  if (offset < 64 || offset + 6 > image.length || image.readUInt16LE(0) !== 0x5a4d || image.readUInt32LE(offset) !== 0x4550) {
+    throw new Error(`Invalid PE header in ${exe}`);
+  }
+  const machine = image.readUInt16LE(offset + 4);
+  const cpu = { 0x8664: 'x64', 0x014c: 'x86', 0xaa64: 'arm64' }[machine];
+  if (!cpu || (targetTriple && cpu !== archFromTriple(targetTriple))) {
+    throw new Error(`Unexpected PE machine 0x${machine.toString(16)} in ${exe}`);
+  }
+  return cpu;
 }
 
 function verifyMacApp(app) {
@@ -89,7 +92,24 @@ function verifyMacApp(app) {
 
 fs.mkdirSync(releaseDir, { recursive: true });
 let artifacts;
-if (platform === 'macOS') {
+if (platform === 'Windows') {
+  const versionPrefix = `ClipAnchor_${readCargoPackageVersion()}_`;
+  const prefix = versionPrefix + arch;
+  const expected = new Set([
+    path.join(bundleRoot, 'nsis', `${prefix}-setup.exe`),
+    path.join(bundleRoot, 'msi', `${prefix}_en-US.msi`),
+    path.join(bundleRoot, 'msi', `${prefix}_zh-CN.msi`)
+  ]);
+  artifacts = ['nsis', 'msi'].flatMap((dir) => walk(path.join(bundleRoot, dir)))
+    .filter((file) => path.basename(file).startsWith(versionPrefix) && /\.(exe|msi)$/i.test(file));
+  for (const file of artifacts) {
+    const stat = fs.lstatSync(file);
+    if (!expected.delete(file) || !stat.isFile() || !stat.size) {
+      throw new Error(`Unexpected, duplicate or empty Windows installer: ${file}`);
+    }
+  }
+  if (expected.size) throw new Error(`Missing Windows installers: ${[...expected].join(', ')}`);
+} else if (platform === 'macOS') {
   const dmgArch = arch === 'arm64' ? 'aarch64' : arch;
   const app = path.join(bundleRoot, 'macos', 'ClipAnchor.app');
   const dmg = path.join(bundleRoot, 'dmg', `ClipAnchor_${macVersion}_${dmgArch}.dmg`);
@@ -122,7 +142,7 @@ for (const artifact of artifacts) {
   const ext = path.extname(artifact);
   // 中文：交叉构建会把产物写入 target/<triple>/release/bundle，因此命名必须优先使用目标 triple 而不是当前机器架构。
   // English: Cross builds write artifacts under target/<triple>/release/bundle, so naming must prefer the target triple rather than the host architecture.
-  const suffix = ext.toLowerCase() === '.msi' ? languageSuffix(artifact) : '';
+  const suffix = ext === '.msi' ? `_${path.basename(artifact, ext).split('_').at(-1)}` : '';
   const target = path.join(releaseDir, `ClipAnchor_${platform}_${arch}${suffix}${ext}`);
   if (ext === '.app') {
     fs.rmSync(target, { recursive: true, force: true });

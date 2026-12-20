@@ -1,19 +1,23 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveNodeBinary } from './node-tool.mjs';
-import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain } from './toolchain.mjs';
+import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, prepareWindowsBuildEnv } from './toolchain.mjs';
 import { syncNpmPackageVersion } from './app-version.mjs';
 
+const targetIndex = process.argv.indexOf('--target');
+const targetTriple = targetIndex >= 0 ? process.argv[targetIndex + 1] || '' : '';
+const normalizedTarget = targetTriple.toLowerCase();
+const isWindowsTarget = targetTriple ? normalizedTarget.includes('windows') : process.platform === 'win32';
+const targetLabel = targetTriple || 'Windows host';
+let stage = 'preflight';
+
 function main() {
-  ensureRustToolchain();
+  const host = ensureRustToolchain(process.platform === 'win32' && isWindowsTarget);
+  const buildEnv = prepareWindowsBuildEnv(targetTriple, host);
   ensureCargoLock();
-  syncNpmPackageVersion();
-  const targetIndex = process.argv.indexOf('--target');
-  const targetTriple = targetIndex >= 0 ? process.argv[targetIndex + 1] : '';
-  const normalizedTarget = String(targetTriple).toLowerCase();
+  const { version } = syncNpmPackageVersion();
   const isMacTarget = process.platform === 'darwin' || normalizedTarget.includes('apple-darwin');
-  const isWindowsTarget = process.platform === 'win32' || normalizedTarget.includes('windows');
   const isLinuxTarget = process.platform === 'linux' || normalizedTarget.includes('linux');
   const hostLinuxBuild = process.platform === 'linux' && (!targetTriple || normalizedTarget.includes('linux'));
   if (hostLinuxBuild) ensureLinuxBuildDependencies();
@@ -53,17 +57,45 @@ function main() {
     tauriArgs.push('--target', targetTriple);
   }
 
+  const previous = new Map();
+  const statOptions = { bigint: true, throwIfNoEntry: false };
+  if (isWindowsTarget) {
+    const bundle = join(process.cwd(), 'src-tauri', 'target', targetTriple, 'release', 'bundle');
+    const prefix = `ClipAnchor_${version}_`;
+    for (const format of bundleTargets) {
+      const dir = join(bundle, format);
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir)) {
+        if (!name.startsWith(prefix) || !/\.(exe|msi)$/i.test(name)) continue;
+        const file = join(dir, name);
+        const before = statSync(file, statOptions);
+        if (before?.isFile()) previous.set(file, before);
+      }
+    }
+  }
+
+  stage = 'Tauri build';
   const result = spawnSync(process.execPath, tauriArgs, {
-    env: isMacTarget ? { ...process.env, TAURI_BUNDLER_DMG_IGNORE_CI: 'true' } : process.env,
+    env: isMacTarget ? { ...process.env, TAURI_BUNDLER_DMG_IGNORE_CI: 'true' } : buildEnv,
     stdio: 'inherit',
     windowsHide: true
   });
 
   if (result.error) {
-    console.error(`Failed to start the Tauri build: ${result.error.message}`);
-    process.exit(1);
+    throw new Error(`Failed to start the Tauri build: ${result.error.message}`);
   }
-  process.exit(result.status ?? 1);
+  if (result.status !== 0) {
+    if (isWindowsTarget) console.error(`[${targetLabel}] ${stage} failed (${result.signal || `exit code ${result.status}`})`);
+    process.exit(result.status ?? 1);
+  }
+
+  stage = 'installer freshness check';
+  for (const [file, before] of previous) {
+    const after = statSync(file, statOptions);
+    if (after?.isFile() && after.ino === before.ino && after.size === before.size && after.mtimeNs === before.mtimeNs) {
+      throw new Error(`Installer was not regenerated: ${file}`);
+    }
+  }
 }
 
 try {
@@ -71,6 +103,7 @@ try {
 } catch (error) {
   // 构建前置错误只输出一条可执行信息，是为了避免 Node 堆栈掩盖真正缺失的工具或文件。
   // Build preflight failures print one actionable line so a Node stack trace cannot obscure the missing tool or file.
-  console.error(error instanceof Error ? error.message : String(error));
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(isWindowsTarget ? `[${targetLabel}] ${stage} failed: ${message}` : message);
   process.exit(1);
 }

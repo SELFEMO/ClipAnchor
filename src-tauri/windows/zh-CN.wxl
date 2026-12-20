@@ -1,0 +1,6 @@
+<WixLocalization Culture="zh-CN" Codepage="936" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="LaunchApp">启动 ClipAnchor</String>
+  <String Id="DowngradeErrorMessage">已安装更高版本的 ClipAnchor。</String>
+  <String Id="InstallAppFeature">安装 ClipAnchor。</String>
+  <String Id="PathEnvVarFeature">将 ClipAnchor 安装目录添加到系统 PATH 环境变量，以便从任意目录调用 ClipAnchor。</String>
+</WixLocalization>

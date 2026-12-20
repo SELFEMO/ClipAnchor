@@ -1,19 +1,23 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-function probe(command) {
-  return spawnSync(command, ['--version'], {
+function probe(command, args = ['--version']) {
+  return spawnSync(command, args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
   });
 }
 
-export function ensureRustToolchain() {
+export function ensureRustToolchain(readHost = false) {
   for (const command of ['cargo', 'rustc']) {
-    const result = probe(command);
-    if (!result.error && result.status === 0) continue;
+    const verbose = readHost && command === 'rustc';
+    const result = probe(command, verbose ? ['-vV'] : undefined);
+    if (!result.error && result.status === 0) {
+      if (verbose) return result.stdout.match(/^host:\s*(\S+)/m)?.[1];
+      continue;
+    }
 
     const detail = result.error?.code === 'ENOENT'
       ? `${command} was not found in PATH`
@@ -25,6 +29,92 @@ export function ensureRustToolchain() {
   }
 }
 
+function* windowsToolDirectories(clang) {
+  const env = process.env;
+  if (/^[a-z]:[\\/]/i.test(env.SystemRoot)) {
+    const reg = join(env.SystemRoot, 'System32', 'reg.exe');
+    for (const key of ['HKCU\\Environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment']) {
+      const result = probe(reg, ['query', key, '/v', 'Path']);
+      const entry = result.stdout?.match(/^\s*Path\s+(REG_(?:EXPAND_)?SZ)\s+(.+)$/im);
+      if (!entry) continue;
+      const path = entry[1].toUpperCase() === 'REG_EXPAND_SZ'
+        ? entry[2].replace(/%([^%]+)%/g, (token, name) => env[name] ?? token)
+        : entry[2];
+      yield* path.split(';');
+    }
+  }
+
+  const programs = env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'Programs');
+  const roots = new Set([env.ProgramW6432, env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean));
+  if (!clang) {
+    if (env.LOCALAPPDATA) yield join(env.LOCALAPPDATA, 'bin', 'NASM');
+    if (programs) yield join(programs, 'NASM');
+    for (const root of roots) yield join(root, 'NASM');
+    return;
+  }
+
+  if (programs && existsSync(programs)) {
+    yield join(programs, 'LLVM', 'bin');
+    const versions = readdirSync(programs).filter(name => /^LLVM-\d+(\.\d+)*$/i.test(name));
+    for (const name of versions.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))) {
+      yield join(programs, name, 'bin');
+    }
+  }
+  for (const root of roots) yield join(root, 'LLVM', 'bin');
+
+  const installations = new Set([env.VSINSTALLDIR].filter(Boolean));
+  const installerRoot = env['ProgramFiles(x86)'] || env.ProgramFiles;
+  if (/^[a-z]:[\\/]/i.test(installerRoot)) {
+    const vswhere = join(installerRoot, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+    const result = probe(vswhere, ['-products', '*', '-prerelease', '-property', 'installationPath', '-utf8']);
+    for (const dir of result.stdout?.trim().split(/\r?\n/) || []) {
+      if (dir) installations.add(dir);
+    }
+  }
+  for (const root of installations) {
+    for (const arch of ['ARM64', 'x64']) yield join(root, 'VC', 'Tools', 'Llvm', arch, 'bin');
+  }
+}
+
+export function prepareWindowsBuildEnv(targetTriple = '', host = '') {
+  const env = process.env;
+  const target = (targetTriple || env.CARGO_BUILD_TARGET || host).toLowerCase();
+  if (process.platform !== 'win32' || !/^(i686|x86_64|aarch64)-pc-windows-msvc$/.test(target)) return env;
+
+  const clang = target.startsWith('aarch64');
+  if (clang) {
+    const suffix = target.replaceAll('-', '_');
+    for (const key of [target === host ? 'HOST_CC' : 'TARGET_CC', 'CC']) {
+      const scoped = `AWS_LC_SYS_${key}`;
+      const compiler = env[`${scoped}_${suffix}`] || env[scoped]
+        || env[`${key}_${suffix}`] || env[`${key}_${target}`] || env[key];
+      if (!compiler) continue;
+      if (!/^clang-cl(?:\.exe)?$/i.test(compiler)) return env;
+      break;
+    }
+  }
+
+  const tool = clang ? 'clang-cl.exe' : 'nasm.exe';
+  const args = [clang ? '--version' : '-version'];
+  const current = probe(tool, args);
+  if (current.status === 0) return env;
+  if (current.error?.code === 'ENOENT') {
+    for (const candidate of windowsToolDirectories(clang)) {
+      const dir = candidate.trim().replace(/^"(.*)"$/, '$1');
+      if (!/^[a-z]:[\\/]/i.test(dir)) continue;
+      const file = join(dir, tool);
+      if (!existsSync(file) || probe(file, args).status !== 0) continue;
+      const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'Path';
+      return { ...env, [pathKey]: [env[pathKey], dir].filter(Boolean).join(';') };
+    }
+  }
+  if (target.startsWith('x86_64')) return env;
+  const detail = current.error?.code === 'ENOENT' ? 'not found'
+    : current.error?.message || current.stderr?.trim() || current.signal || `exit code ${current.status}`;
+  const fix = clang ? 'Install LLVM or the Visual Studio C++ Clang Compiler for Windows component.'
+    : 'Install NASM with winget install --id NASM.NASM --exact --source winget.';
+  throw new Error(`Windows ${clang ? 'ARM64' : 'x86'} requires ${tool}. ${tool} ${args[0]}: ${detail}. ${fix}`);
+}
 
 export function ensureCargoLock() {
   const manifestPath = join(process.cwd(), 'src-tauri', 'Cargo.toml');

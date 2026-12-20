@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Destination,
-    [string]$Package = 'ClipAnchor_Windows_x64.exe'
+    [string]$Package
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,10 +10,29 @@ $Destination = $Destination.Trim().TrimEnd('\')
 if ([string]::IsNullOrWhiteSpace($Destination)) {
     throw 'Destination is required.'
 }
-$cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-if ($cpu -ne 'AMD64' -or $Package -cne 'ClipAnchor_Windows_x64.exe') {
-    throw "Only ClipAnchor_Windows_x64.exe on Windows x64 is supported. Requested $Package on $cpu."
+if (-not ('ClipAnchor.NativeSystem' -as [type])) {
+    Add-Type -Namespace ClipAnchor -Name NativeSystem -MemberDefinition @'
+[DllImport("kernel32.dll")]
+public static extern IntPtr GetCurrentProcess();
+[DllImport("kernel32.dll")]
+public static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
+'@
 }
+[uint16]$processMachine = 0
+[uint16]$nativeMachine = 0
+if (-not [ClipAnchor.NativeSystem]::IsWow64Process2([ClipAnchor.NativeSystem]::GetCurrentProcess(), [ref]$processMachine, [ref]$nativeMachine)) {
+    throw 'IsWow64Process2 failed to identify the native Windows architecture.'
+}
+$expectedPackage = switch ($nativeMachine) {
+    0x014C { 'ClipAnchor_Windows_x86.exe' }
+    0x8664 { 'ClipAnchor_Windows_x64.exe' }
+    0xAA64 { 'ClipAnchor_Windows_arm64.exe' }
+    default { throw "Unsupported native Windows machine: $nativeMachine." }
+}
+if ($PSBoundParameters.ContainsKey('Package') -and -not [string]::Equals($Package, $expectedPackage, [StringComparison]::Ordinal)) {
+    throw "Expected $expectedPackage for this Windows architecture."
+}
+$Package = $expectedPackage
 
 $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/SELFEMO/ClipAnchor/releases' -Headers @{
     Accept = 'application/vnd.github+json'
