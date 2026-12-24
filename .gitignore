@@ -44,6 +44,7 @@ ClipAnchor.md
 extension-locales/
 
 # Portable runtime data must stay local because it may contain private clipboard content.
+/portable/
 data/*
 !data/.gitkeep
 *.db

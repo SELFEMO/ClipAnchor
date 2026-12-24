@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 function probe(command, args = ['--version']) {
@@ -164,35 +165,136 @@ export function ensureCargoLock() {
   throw new Error(`Cargo.lock could not be synchronized: ${detail}`);
 }
 
+const LINUX_TARGETS = [
+  { triple: 'x86_64-unknown-linux-gnu', arch: 'x64', machine: 62, deb: 'amd64', rpm: 'x86_64', loader: '/lib64/ld-linux-x86-64.so.2' },
+  { triple: 'aarch64-unknown-linux-gnu', arch: 'arm64', machine: 183, deb: 'arm64', rpm: 'aarch64', loader: '/lib/ld-linux-aarch64.so.1' }
+];
+
+export function linuxReleaseTarget(targetTriple) {
+  if (process.platform !== 'linux') throw new Error('Linux packages require a Linux build host.');
+  for (const key of ['CARGO_BUILD_TARGET', 'TAURI_TARGET_TRIPLE']) {
+    if (process.env[key] && process.env[key] !== targetTriple) {
+      throw new Error(`${key}=${process.env[key]} conflicts with ${targetTriple || 'the default host build'}.`);
+    }
+  }
+  const targetDir = process.env.CARGO_TARGET_DIR;
+  if (targetDir && targetDir !== join(process.cwd(), 'src-tauri', 'target')) {
+    throw new Error(`CARGO_TARGET_DIR=${targetDir} conflicts with the project's src-tauri/target directory.`);
+  }
+  const cpu = LINUX_TARGETS.find(({ triple, arch }) => targetTriple ? triple === targetTriple : arch === process.arch);
+  if (!cpu) throw new Error(`Unsupported Linux target: ${targetTriple || process.arch}`);
+  return cpu;
+}
+
+export function readLinuxElf(file, cpu, sharedLibrary = false) {
+  const image = readFileSync(file);
+  const types = sharedLibrary ? [3] : [2, 3];
+  if (image.length < 64 || image.readUInt32BE() !== 0x7f454c46 || image[4] !== 2 || image[5] !== 1 ||
+      !types.includes(image.readUInt16LE(16)) || image.readUInt16LE(18) !== cpu.machine) {
+    throw new Error(`Expected a little-endian ${cpu.rpm} ELF64 ${sharedLibrary ? 'shared library' : 'executable'} in ${file}`);
+  }
+  return image;
+}
+
 const LINUX_PKG_CONFIG_MODULES = [
   'glib-2.0',
   'gobject-2.0',
-  'gtk+-3.0',
-  'webkit2gtk-4.1',
+  'gtk+-3.0 >= 3.24',
+  'webkit2gtk-4.1 >= 2.40',
+  'dbus-1',
   'ayatana-appindicator3-0.1',
   'librsvg-2.0'
 ];
 
-export function ensureLinuxBuildDependencies() {
+function linuxBuildEnvironments(target, host) {
+  const env = process.env;
+  const suffix = target.replaceAll('-', '_');
+  const cargoTarget = `CARGO_TARGET_${suffix.toUpperCase()}`;
+  const rustflags = ['CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS'].find(key => env[key] !== undefined) ?? `${cargoTarget}_RUSTFLAGS`;
+  const rustSource = env[rustflags] === undefined ? 'CARGO_BUILD_RUSTFLAGS' : rustflags;
+  const separator = rustflags === 'CARGO_ENCODED_RUSTFLAGS' ? '\x1f' : ' ';
+  const buildEnv = {
+    ...env,
+    [rustflags]: [env[rustSource], `--remap-path-prefix=${env.CARGO_HOME || join(homedir(), '.cargo')}=/cargo`,
+      `--remap-path-prefix=${process.cwd()}=/clipanchor`].filter(Boolean).join(separator)
+  };
+  if (target === host) return { buildEnv };
+  if (host !== 'x86_64-unknown-linux-gnu' || target !== 'aarch64-unknown-linux-gnu') {
+    throw new Error(`Unsupported Linux cross build: ${host} -> ${target}.`);
+  }
+
+  const root = join(process.cwd(), '.cache', 'linux-arm64');
+  const bin = join(root, 'toolchain/usr/bin');
+  const gcc = join(bin, 'aarch64-linux-gnu-gcc');
+  const sysroot = join(root, 'sysroot');
+  const libdir = join(sysroot, 'usr/lib/aarch64-linux-gnu');
+  const pkgConfig = {
+    PKG_CONFIG_PATH: '',
+    PKG_CONFIG_LIBDIR: `${libdir}/pkgconfig:${sysroot}/usr/share/pkgconfig`,
+    PKG_CONFIG_SYSROOT_DIR: sysroot
+  };
+  buildEnv.PATH = `${bin}:${env.PATH}`;
+  buildEnv.LD_LIBRARY_PATH = [join(root, 'toolchain/usr/lib/x86_64-linux-gnu'), env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+  buildEnv.PKG_CONFIG_FDO_SYSROOT_RULES = '1';
+  buildEnv[`${cargoTarget}_LINKER`] = gcc;
+  const bundleEnv = { ...env, ...pkgConfig, PKG_CONFIG_FDO_SYSROOT_RULES: '1' };
+
+  const tools = { CC: gcc, AR: join(bin, 'aarch64-linux-gnu-ar'), PKG_CONFIG: 'pkg-config', ...pkgConfig };
+  for (const [name, value] of Object.entries(tools)) {
+    for (const key of [`${name}_${target}`, `${name}_${suffix}`]) {
+      if (env[key] !== undefined && env[key] !== value) throw new Error(`${key} conflicts with the Linux ARM64 toolchain.`);
+    }
+    buildEnv[`${name}_${suffix}`] = value;
+  }
+
+  const ccOverrides = ['AWS_LC_SYS_TARGET_', 'TARGET_', 'AWS_LC_SYS_'];
+  const compilers = ccOverrides.flatMap(prefix => [`${prefix}CC_${suffix}`, `${prefix}CC`]);
+  for (const key of [`${cargoTarget}_LINKER`, ...compilers]) {
+    if (env[key] !== undefined && env[key] !== gcc) throw new Error(`${key} conflicts with the Linux ARM64 compiler.`);
+  }
+
+  const cflags = `CFLAGS_${suffix}`;
+  const awsFlags = ccOverrides.flatMap(prefix => [`${prefix}${cflags}`, `${prefix}CFLAGS`]).find(key => env[key] !== undefined);
+  for (const key of ['CPATH', 'C_INCLUDE_PATH', 'LIBRARY_PATH']) {
+    if (env[key]) throw new Error(`${key} adds unscoped search paths to the Linux ARM64 compiler.`);
+  }
+  for (const key of ['CFLAGS', 'TARGET_CFLAGS', cflags, `CFLAGS_${target}`, awsFlags, rustSource]) {
+    if (key && /(?:^|[\s\x1f=])(?:-B|(?:-C)?linker=|--target[=\s]|-isysroot)|(?:^|[\s\x1f=,])--sysroot|\/x86_64-linux-gnu\b/.test(env[key])) {
+      throw new Error(`${key} overrides the Linux ARM64 target, linker or sysroot.`);
+    }
+  }
+  buildEnv[cflags] = [env[cflags], `--sysroot=${sysroot}`].filter(Boolean).join(' ');
+  if (awsFlags) {
+    buildEnv[`AWS_LC_SYS_TARGET_${cflags}`] = [awsFlags === 'TARGET_CFLAGS' ? '' : env[awsFlags], buildEnv[cflags]].filter(Boolean).join(' ');
+  }
+  buildEnv[rustflags] = [buildEnv[rustflags], `-Clink-arg=--sysroot=${sysroot}`, `-Clink-arg=-B${libdir}/`].join(separator);
+
+  const machine = spawnSync(gcc, ['-dumpmachine'], { env: buildEnv, encoding: 'utf8' });
+  if (machine.status !== 0 || machine.stdout.trim() !== 'aarch64-linux-gnu') {
+    const detail = machine.error?.message || machine.stderr.trim() || machine.stdout.trim();
+    throw new Error(`Linux ARM64 cross compiler unavailable (${detail}). Run bash scripts/prepare-linux-arm64.sh.`);
+  }
+  return { buildEnv, bundleEnv };
+}
+
+export function ensureLinuxBuildDependencies(targetTriple = '', host = '') {
   if (process.platform !== 'linux') return;
 
-  const missing = [];
-  for (const moduleName of LINUX_PKG_CONFIG_MODULES) {
-    const result = spawnSync('pkg-config', ['--exists', moduleName], {
-      stdio: 'ignore',
-      windowsHide: true
-    });
-    if (result.error?.code === 'ENOENT') {
-      throw new Error('pkg-config was not found in PATH. Install it with: sudo apt install -y pkg-config');
-    }
-    if (result.status !== 0) missing.push(moduleName);
+  const linuxEnv = targetTriple || host ? linuxBuildEnvironments(targetTriple || host, host) : undefined;
+  const result = spawnSync('pkg-config', ['--exists', '--print-errors', ...LINUX_PKG_CONFIG_MODULES], {
+    env: linuxEnv?.bundleEnv,
+    encoding: 'utf8'
+  });
+  if (result.error?.code === 'ENOENT') {
+    throw new Error('pkg-config was not found in PATH. Install it with: sudo apt install -y pkg-config');
   }
-  if (missing.length === 0) return;
+  if (result.status === 0) return linuxEnv;
 
   // 在 cargo 编译前检查这些 .pc，是为了避免缺库时先编到一半，再被 gobject-sys 的 pkg-config 输出淹没。
   // Checking these .pc files before cargo compiles avoids a mid-build failure buried in gobject-sys pkg-config output.
   throw new Error(
-    `Linux build dependencies are missing (${missing.join(', ')}). `
-    + 'Install them with: sudo apt update; sudo apt install -y build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev'
+    `Linux dependency check failed: ${result.error?.message || result.stderr.trim() || result.stdout.trim() || result.signal || result.status}\n`
+    + (linuxEnv?.bundleEnv ? 'Run bash scripts/prepare-linux-arm64.sh.'
+      : 'Ubuntu packages: build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev libdbus-1-dev')
   );
 }

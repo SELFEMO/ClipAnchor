@@ -36,8 +36,10 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 | Windows ARM64 | 待验证 | v2.0.1 原生构建和安装包生成成功，离线完整性校验已通过。实际安装、运行、升级和卸载待验证。 |
 | macOS ARM64 | 已验证 | 已通过 Apple Silicon APP/DMG 基础运行验证。 |
 | macOS x64 | 待验证 | release-v1.0.2 已发布 Intel DMG，仍需在 Intel Mac 上验证运行情况。 |
-| Linux x64 | 已验证 | Ubuntu x64 编译、桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置均已验证。由于 Linux 桌面与 Wayland 接口无法保证跨环境一致性，全局快捷键和弹窗位置设置会在 Linux 中主动隐藏。 |
-| Linux ARM64 | 待验证 | 仍需 ARM64 Linux 安装包与运行验证。 |
+| Linux x64 | 离线校验通过 | v2.0.1 已在 Ubuntu x64 上原生构建。此前的 Ubuntu x64 验证覆盖了桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置。 |
+| Linux ARM64 | 离线校验通过 | v2.0.1 已在 Ubuntu x64 上完成交叉编译和链接。ARM64 真机运行待验证。 |
+
+v2.0.1 的两个 Linux 架构均完成了 DEB、RPM 和便携目录的离线检查，核对了文件完整性及架构。实际安装、桌面运行、应用内更新、Homebrew 安装和卸载仍需在目标系统验证。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
 
 该表仅作为精简发布检查清单。每次发布前仍应复测长时间后台运行、开机轻量模式、安装器交接和更新分发。
 
@@ -60,12 +62,29 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ## 下载与安装
 
-请从 [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases) 下载安装包。Windows 请按该版本实际发布的资产选择匹配的 x64、ARM64 或 x86 包。Linux 提供 x64 包，macOS 分别提供 Apple Silicon 和 Intel 版 DMG。
+请从 [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases) 下载安装包。Windows 请按该版本实际发布的资产选择匹配的 x64、ARM64 或 x86 包。Linux 请按[处理器架构和包型](#linux-安装包)选择。macOS 分别提供 Apple Silicon 和 Intel 版 DMG。
 
 1. 打开最新的 `release-vX.Y.Z` 正式版。
 2. 下载与操作系统和 CPU 架构匹配的文件。
 3. 安装软件。macOS 用户请打开 DMG，将左侧的 **ClipAnchor** 拖到右侧的 **Applications（应用程序）** 文件夹。复制完成后推出磁盘映像，再从“应用程序”打开 ClipAnchor。
 4. 启动 ClipAnchor，并在设置中配置隐私过滤、外观、语言、数据清理策略，以及受支持平台的快捷键。
+
+### Linux 安装包
+
+ClipAnchor 面向使用 glibc 的 GNU/Linux。在目标机器上运行 `uname -m`，`x86_64` 选 **x64**，`aarch64` 选 **ARM64**。请按检测结果核对[官网下载页](https://selfemo.github.io/ClipAnchor/#download)的预选架构。若浏览器无法识别，请手动选择。按发行版选择 DEB 或 RPM，升级时保持原包型。
+
+请核对所选版本实际发布的文件。例如，[release-v1.0.2](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v1.0.2) 的 Linux 安装包仅有 x64 版。若缺少所需架构或包型，请[从源码构建](#linux-安装包构建)或等待对应文件发布。
+
+在下载目录运行 `sha256sum ./ClipAnchor_Linux_x64.deb`，将文件名换成实际下载的文件名。逐位比对该文件的 GitHub SHA-256 摘要，摘要缺失或不一致时停止安装。升级或卸载前请完全退出 ClipAnchor，并备份[实际使用的数据目录](#数据位置)。
+
+| 包管理器 | 安装 x64 版 | 安装 ARM64 版 | 卸载 |
+|---|---|---|---|
+| [APT](https://ubuntu.com/server/docs/how-to/software/package-management/) | `sudo apt install ./ClipAnchor_Linux_x64.deb` | `sudo apt install ./ClipAnchor_Linux_arm64.deb` | `sudo apt remove clip-anchor` |
+| [DNF](https://dnf.readthedocs.io/en/latest/command_ref.html) | `sudo dnf install ./ClipAnchor_Linux_x64.rpm` | `sudo dnf install ./ClipAnchor_Linux_arm64.rpm` | `sudo dnf remove clip-anchor` |
+
+两种安装包的软件包名均为 `clip-anchor`，主程序均安装到 `/usr/bin/clipanchor`。请勿混装不同渠道的副本，保留包管理器的依赖和签名检查。桌面运行需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator，各发行版的软件包名称可能不同。
+
+**兼容性。** 在 Ubuntu 26.04.1 LTS（glibc 2.43）上构建的两个 v2.0.1 主程序均需要 `GLIBC_2.39` 符号版本，旧系统可能无法加载。目前尚未确定各发行版的最低支持版本。面向旧系统构建时请参考 [Tauri 构建环境选择说明](https://v2.tauri.app/distribute/debian/)。
 
 ### macOS 首次启动
 
@@ -80,7 +99,7 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 [SELFEMO Homebrew Tap](https://github.com/SELFEMO/homebrew-tap) 提供 ClipAnchor 正式版。安装前可查看对应的 [macOS Cask](https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb) 或 [Linux Formula](https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb)。
 
-| 操作 | macOS · Apple Silicon / Intel | Linux · x86_64 |
+| 操作 | macOS · Apple Silicon / Intel | Linux · x64 / ARM64（以配方为准） |
 |---|---|---|
 | 安装 | `brew install --cask selfemo/tap/clipanchor` | `brew install --formula selfemo/tap/clipanchor` |
 | 升级 | `brew upgrade --cask selfemo/tap/clipanchor` | `brew upgrade --formula selfemo/tap/clipanchor` |
@@ -89,7 +108,7 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 也可先执行 `brew tap selfemo/tap` 注册仓库。使用完整名称安装时，Homebrew 只信任该安装项。如需[显式授予信任](https://docs.brew.sh/Tap-Trust)，macOS 使用 `brew trust --cask selfemo/tap/clipanchor`，Linux 使用 `brew trust --formula selfemo/tap/clipanchor`。
 
 - **macOS** — Intel 安装需要统一 Tap 中的双架构 Cask。如果配方仍仅列出 ARM64，请先使用 Intel DMG。普通卸载会保留用户数据，使用 `--zap` 则会清理应用数据和登录相关文件。
-- **Linux** — 启动前请安装 `libwebkit2gtk-4.1-0`、`libgtk-3-0` 和 `libayatana-appindicator3-1` 或发行版对应的等价库。
+- **Linux** — 安装前请检查上方链接中的 Formula 是否列出本机架构。[配方模板](.github/homebrew/formula.rb.in)按 CPU 选取 x64 或 ARM64 DEB，并核对程序架构。两个架构的可用性和版本可能不同。解包需要 `ar` 和 `tar`。启动前请安装 `libwebkit2gtk-4.1-0`、`libgtk-3-0` 和 `libayatana-appindicator3-1` 或发行版对应的等价库。
 
 #### 从 selfemo/clipanchor 切换
 
@@ -126,7 +145,7 @@ powershell -NoProfile -File .\scripts\install-windows.ps1 -Destination D:\ClipAn
 - Rust 工具链
 - Tauri 所需的平台编译依赖
 - 在 Windows 上从源码构建所需的[开发工具](#windows-构建工具)
-- macOS 或 Linux 打包所需的对应原生构建环境
+- macOS 原生构建环境或 [Linux 构建依赖](#linux-安装包构建)
 
 #### Windows 构建工具
 
@@ -177,7 +196,7 @@ npm install
 npm run desktop:dev
 ```
 
-必须在克隆后的 `ClipAnchor` 目录内执行 `npm install` 和 `npm run desktop:dev`。若在上级目录执行，会因找不到 `package.json` 出现 `Could not read package.json` 错误。
+所有项目命令都在 ClipAnchor 仓库根目录执行，目录中应同时存在 `package.json` 和 `src-tauri/`。若 npm 报 `Missing script: "clean"` 或找不到 `package.json`，请检查 `pwd` 和 `npm pkg get name`，包名应为 `clipanchor`。可用 `npm run` 列出当前检出版本的脚本。
 
 需要干净重建时，请执行：
 
@@ -202,22 +221,100 @@ macOS 和 Linux 使用安装后的 `clipanchor` 可执行文件并传入相同�
 npm run desktop:build
 ```
 
-macOS 和 Linux 请按目标架构选择下列命令。
+此命令构建宿主机架构。macOS 单独构建某一架构时，请选择以下对应命令。
 
 ```bash
 npm run desktop:build:macos-arm64
 npm run desktop:build:macos-x64
-npm run desktop:build:linux-x64
 ```
 
-在 Ubuntu 上首次构建 Linux x64 包前，请先安装 Tauri 原生依赖：
+#### Linux 安装包构建
+
+请在 GNU/Linux 主机上安装 [Node.js LTS](https://nodejs.org/en/download)、npm 和 [Rust 稳定工具链](https://rustup.rs/)。当前锁定的 Vite 支持 Node.js 20.x（从 20.19.0 起）或 22.12.0 及以上版本。以下命令均在仓库根目录执行。
+
+| 目标架构 | Rust 目标 | DEB | RPM | 单架构构建 |
+|---|---|---|---|---|
+| x64 | `x86_64-unknown-linux-gnu` | `amd64` | `x86_64` | `npm run desktop:build:linux-x64` |
+| ARM64 | `aarch64-unknown-linux-gnu` | `arm64` | `aarch64` | `npm run desktop:build:linux-arm64` |
+
+**原生依赖。** 在 Ubuntu 上安装宿主机开发库及两种包型的离线检查工具。其他发行版的软件包名称可能不同，详见 [Tauri 环境要求](https://v2.tauri.app/start/prerequisites/)。
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev
-rustup target add x86_64-unknown-linux-gnu
-npm run desktop:build:linux-x64
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev \
+  binutils dpkg tar rpm rpm2cpio cpio
 ```
+
+检查当前工具链、已安装的 Rust 目标和宿主机原生库。`pkg-config --exists` 检查成功时退出码为 0。
+
+```bash
+node -v
+npm -v
+rustup show active-toolchain
+rustc -vV
+cargo -V
+rustup target list --installed
+pkg-config --print-errors --exists glib-2.0 gobject-2.0 'gtk+-3.0 >= 3.24' \
+  'webkit2gtk-4.1 >= 2.40' ayatana-appindicator3-0.1 librsvg-2.0 dbus-1
+```
+
+原生构建时请选择与宿主机架构匹配的一行。若缺少该 Rust 目标，请执行 `rustup target add`，参数使用表中完整的 Rust 目标名称。执行一次 `npm install --registry=https://registry.npmmirror.com`，再执行表中的单架构构建命令。ARM64 主机可直接构建 ARM64 版。双架构命令需要 x64 主机。
+
+**在 Ubuntu x64 上交叉编译 ARM64。** 首次使用时，以普通用户身份准备交叉编译器和目标库。仅构建本机架构时可跳过。
+
+```bash
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+bash scripts/prepare-linux-arm64.sh
+```
+
+[准备脚本](scripts/prepare-linux-arm64.sh)从宿主机配置的 Ubuntu 软件源下载 GNU 交叉工具。脚本使用独立的 APT 索引和 Ubuntu 归档密钥环，从清华大学 Ubuntu Ports 镜像下载与宿主机发行版对应的 ARM64 依赖。工具链和 sysroot 解包到 `.cache/linux-arm64/`，不会修改系统 APT 源、启用外部架构或替换宿主机开发库。仅安装 Rust 目标无法提供这些原生库。
+
+交叉构建时，脚本为 ARM64 目标设置 C 编译器、归档工具和链接器，内置 SQLite 与 AWS-LC 也使用目标工具链。Tauri 先编译，再使用目标架构的 `pkg-config` 路径打包。请勿全局设置交叉编译变量，也不要用 `PKG_CONFIG_ALLOW_CROSS=1` 跳过依赖检查。
+
+准备完成后，若只需在 x64 上构建 ARM64 版，请按上文安装 npm 依赖，再运行 `npm run desktop:build:linux-arm64`。
+
+**双架构构建。** 清理步骤会删除 `node_modules/` 和 `src-tauri/target/`。请先备份 `src-tauri/target/` 下需要保留的开发数据。
+
+```bash
+npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:linux:all
+```
+
+此命令只清理一次、安装一次 npm 依赖，先构建并收集 x64，再构建并收集 ARM64。依赖已就绪时，直接执行 `npm run desktop:build:linux:all` 即可再次构建两个架构，无需清理。任一步失败即停止。ARM64 构建失败时，已完成的 x64 包仍保留在 `release/`。清理步骤保留两个锁文件、`.cache/linux-arm64/` 和 `release/`。
+
+每个架构必须为当前 Cargo 版本新生成一个 DEB 和一个 RPM。收集脚本检查包元数据、文件清单、权限、图标、桌面入口和包内 ELF。包内主程序与 Cargo 原件之间只允许存在 Tauri 写入的包型标记差异。`release/` 可能留有历史文件，请按本轮日志中的 SHA-256 确认[四个产物](#构建产物命名)。
+
+##### Linux 构建排错
+
+| 现象 | 检查方法 |
+|---|---|
+| npm 提示缺少脚本 | 检查[当前目录](#开发运行)，确认 `package.json` 列出了两个 Linux 架构的构建入口。 |
+| `can't find crate for core` | 检查当前 Rust 工具链，用 `rustup target add` 安装缺少的目标。 |
+| 找不到 GTK 或 WebKitGTK | 按上方命令检查宿主机模块。交叉编译时按下方命令检查 ARM64 sysroot。WebKitGTK 须提供 `webkit2gtk-4.1.pc`。 |
+| 缺少 ARM64 编译器、`Scrt1.o` 或库架构不兼容 | 重新执行准备脚本。按报错中的目标架构检查 `CC`、`CFLAGS`、`RUSTFLAGS` 和库搜索路径是否冲突。 |
+| 收集阶段找不到工具 | 确认 `PATH` 中有 `dpkg-deb`、`rpm`、`rpmkeys`、`rpm2cpio`、`cpio`、`ar`、`tar` 和 `readelf`。 |
+
+在仓库根目录检查 ARM64 搜索路径。头文件和库路径应指向 sysroot，若出现 x86_64 库路径，请检查交叉编译配置。
+
+```bash
+sysroot="$PWD/.cache/linux-arm64/sysroot"
+PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR="$sysroot" PKG_CONFIG_FDO_SYSROOT_RULES=1 \
+  PKG_CONFIG_LIBDIR="$sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig" \
+  pkg-config --cflags --libs gtk+-3.0 webkit2gtk-4.1 ayatana-appindicator3-0.1 librsvg-2.0 dbus-1
+```
+
+##### Linux 便携版打包
+
+先构建所需架构，再在下次清理前执行对应的打包命令。以下命令分别只读取 `src-tauri/target/<target-triple>/release/` 下对应目标的产物。
+
+```bash
+sh scripts/package-portable.sh --target x86_64-unknown-linux-gnu
+sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu
+```
+
+输出目录分别为 `release/portable/ClipAnchor_Linux_x64/` 和 `release/portable/ClipAnchor_Linux_arm64/`。若使用 `npm run desktop:build` 构建本机架构，请执行不带目标的 `sh scripts/package-portable.sh`，从 `src-tauri/target/release/` 打包到 `portable/ClipAnchor/`。
+
+打包脚本核对主程序和随附 `.so` 库的架构，复制已有资源并新建空的 `data/` 目录。便携版仍需 [Linux 桌面运行库](#linux-安装包)。脚本拒绝覆盖已有目录。需要指定新目录时，可执行 `sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu release/portable/arm64-next`。
 
 #### Windows 安装包构建
 
@@ -421,7 +518,7 @@ ClipAnchor 会将扩展语言包与当前英文界面文案进行比较：
 请在完全退出 ClipAnchor 后备份整个活动数据目录。便携布局使用可执行文件同级的 `data/`。Homebrew 安装的数据保存在软件包外。
 
 - macOS 使用 `~/Library/Application Support/ClipAnchor`。
-- Linux Homebrew 使用 `CLIPANCHOR_DATA_DIR`，默认路径为 `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`。
+- Linux 显式指定便携模式（`--portable` 或 `CLIPANCHOR_PORTABLE=1`）时使用程序同级的 `data/`。否则优先使用非空的 `CLIPANCHOR_DATA_DIR`，其次使用可写的同级 `data/`，最后使用 `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`。Homebrew 启动脚本默认将 `CLIPANCHOR_DATA_DIR` 设为该用户目录，并保留已有的显式设置。
 
 下图展示数据目录中的内容。
 
@@ -440,7 +537,7 @@ data/
 
 日志会在当前文件过大时自动轮转。设置 → 日志管理中提供日志占用、保留天数、打开日志目录、刷新和清理入口。
 
-迁移便携版时，请一并复制程序和同级 `data/` 目录，替换前先备份。
+迁移便携版时，请一并复制程序和同级 `data/` 目录，替换前先备份。Git 会忽略本仓库中默认的 `portable/` 和 `release/portable/` 目录。自定义输出目录及其中的数据也请勿提交。
 
 ## 隐私与数据安全
 
@@ -462,12 +559,14 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 
 - Windows 更新按正在运行的应用架构（x64、ARM64 或 x86）选择 NSIS EXE，传入 `/S`，便携布局再传入 `/D=` 指定当前目录。缺少对应 EXE 时不切换架构，也不改用 MSI。NSIS 升级后如果仍有旧 WiX 安装项，请勿直接卸载该项，以免删除便携目录内的文件。
 - macOS 选择对应架构的 DMG，替换前验证暂存应用的完整签名。旧应用包内遗留的数据会备份到 `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<本次安装编号>`。
-- Linux 系统包根据发行版选择对应的 DEB 或 RPM。解压版请通过原渠道手动更新。
+- Linux 系统包更新要求运行中的程序架构（x64 或 ARM64）、Tauri 的 DEB/RPM 标记、发行版 `ID` 或 `ID_LIKE` 和已安装的 `clip-anchor` 软件包记录一致。ClipAnchor 解析主程序真实路径，并通过 `dpkg-query` 或 `rpm` 核对归属。归属不明或缺少对应资产时停止自动更新，不切换架构或包型。便携版请手动更新。
 - Homebrew 用户请使用上表的升级命令。应用通过 Caskroom 中的应用链接或 Linux Cellar 路径识别受管理的副本，识别后会跳过安装包下载。
 
 **从 1.0.2 升级**。该版本客户端仍依赖独立校验文件。首次升级到不附带该文件的版本时，请使用 Homebrew 或手动安装对应安装包。此后新客户端会直接使用 GitHub 提供的摘要。
 
-若 `data/updates/` 中已有资产 URL 指纹、服务端预期大小和 SHA-256 均一致的完整安装包，才会直接复用。下载只允许 HTTPS GitHub 主机，并先写入同目录临时文件再重命名。用户点击 **立即更新** 时，安装路径必须位于 `data/updates/` 且与下载元数据一致；后端再通过独立平台脚本交接安装，并在支持的平台上于覆盖成功后重启 ClipAnchor。
+复用 `data/updates/` 中的完整安装包前，应用会核对资产 URL 指纹、预期大小和 SHA-256。下载只允许通过 HTTPS 访问指定的 GitHub 主机，文件先写入同目录临时文件，校验通过后再重命名。点击 **立即更新** 时，若安装包路径超出 `data/updates/` 或与下载记录不符，应用将拒绝安装。在支持自动安装的平台上，独立助手会执行替换并重启应用。
+
+Linux 端会在 **立即更新** 时重新核对安装渠道、缓存文件名、校验收据、SHA-256 及软件包名称、版本和架构。用户确认后，安装助手再次校验暂存副本，仅通过 `pkexec` 提权执行 `dpkg` 或 `rpm`。助手以当前桌面用户身份重启 ClipAnchor，并等待目标程序确认启动。若缺少 `pkexec`，ClipAnchor 会请求 `xdg-open` 打开已校验的安装包并保持运行，请手动完成安装和重启。
 
 ## 项目结构
 
@@ -481,7 +580,9 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 | `docs/index.html` | 独立官网页面，用于 GitHub Pages 或静态托管，不参与桌面应用运行。 |
 | `docs/i18n/` | 可公开发布的扩展语言包说明与 JSON 模板。 |
 | `scripts/` | 开发、校验、清理、构建产物收集和便携包打包脚本。 |
-| `release/` | 构建收集的安装包及 macOS 独立应用副本。 |
+| `.cache/linux-arm64/` | 本地 APT 元数据、GNU 交叉工具链和 ARM64 sysroot。 |
+| `portable/` | 未显式指定目标时的便携版默认输出目录。 |
+| `release/` | 收集的安装包和 macOS 独立应用副本。按架构打包的 Linux 便携版位于 `release/portable/`。 |
 
 ## 构建产物命名
 
@@ -503,6 +604,8 @@ ClipAnchor_macOS_x64.app
 ClipAnchor_macOS_x64.dmg
 ClipAnchor_Linux_x64.deb
 ClipAnchor_Linux_x64.rpm
+ClipAnchor_Linux_arm64.deb
+ClipAnchor_Linux_arm64.rpm
 ```
 
 实际输出取决于当前操作系统、CPU 架构和已安装的 Tauri 打包工具链。
@@ -510,13 +613,13 @@ ClipAnchor_Linux_x64.rpm
 ### 发布到 Homebrew
 
 1. 确认 `src-tauri/Cargo.toml` 的 `[package].version`，从同一提交构建各平台安装包，检查 macOS 签名结果。清理脚本保留 `release/`，请只选取本次构建的安装包。
-2. 创建与 Cargo 版本一致的 `release-vX.Y.Z` 草稿。按实际产物上传两个架构的 DMG、DEB 和 RPM。每个发布的 Windows 架构（默认 x64 和 ARM64，可选 x86）分别上传一个 NSIS EXE 和两个语言版本的 MSI。独立应用副本留在本地，无需生成或上传独立校验文件。
+2. 创建与 Cargo 版本一致的 `release-vX.Y.Z` 草稿。上传两种架构的 macOS DMG，并为每个发布的 Linux 架构上传 DEB 和 RPM。每个发布的 Windows 架构（默认 x64 和 ARM64，可选 x86）分别上传一个 NSIS EXE 和两个语言版本的 MSI。请勿上传本地应用副本或便携数据目录，无需另行生成校验文件。
 3. 确认每个 [GitHub 发布资产](https://docs.github.com/en/rest/releases/assets) 的状态为 `uploaded`，摘要为 `sha256:` 加 64 位十六进制值。正式版不要勾选 **Set as a pre-release**。预发布版使用 `pre-release-vX.Y.Z` 并勾选该选项。
-4. 发布后查看 [Homebrew 工作流](.github/workflows/homebrew.yml)。工作流通过 Release ID 读取资产并核对标签与 Cargo 版本。两个 DMG 齐备才能更新 Cask，Linux Formula 单独使用 x64 DEB。缺包或上传未完成时保留对应配方。已上传的目标资产摘要无效时，整次停止写入。
+4. 发布后查看 [Homebrew 工作流](.github/workflows/homebrew.yml)。工作流会核对发布标签与 Cargo 版本。两个 DMG 齐备才能更新 Cask。Linux Formula 按架构独立记录 DEB 的版本、URL 和 SHA-256。ARM64 缺包或上传未完成时保留其原有记录，首次发布缺包则暂不提供该架构。x64 配方条目和 macOS Cask 仍可更新。同名资产重复、已上传目标的 URL 异常或摘要无效，都会在写入任何配方前中止同步。
 
 工作流以 `contents: read` 读取 ClipAnchor。现有 `HOMEBREW_TAP_TOKEN` 仅需对 `SELFEMO/homebrew-tap` 具有 **Contents → Read and write** 权限。工作流使用本仓库的[模板](.github/homebrew/)，只向 Tap 的 `main` 推送有变化的 ClipAnchor 配方。根目录旧配方继续冻结，等待安装与迁移验收。
 
-**手动补同步**。补齐资产或处理推送冲突后，打开 [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml)，选择 **Run workflow** 和 `main` 分支，在 `release_tag` 填写原标签，例如 `release-v1.0.2`。工作流使用当前同步逻辑和原标签的 Cargo 版本。各配方分别跳过历史版本，内容不变时不提交。
+**手动补同步**。补齐资产或处理推送冲突后，打开 [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml)，选择 **Run workflow** 和 `main` 分支，在 `release_tag` 填写原标签，例如 `release-v1.0.2`。工作流使用当前同步逻辑和原标签的 Cargo 版本，分别为 Cask 和每个 Linux 架构跳过旧版本，内容不变时不提交。
 
 禁止替换正式标签下的同名安装包。修复时请提升补丁版本号。同一标签已写入配方的摘要发生变化时，同步会失败。GitHub 摘要用于验证下载内容与上传资产一致，无法证明开发者身份，也无法单独防范发布账号失陷。
 

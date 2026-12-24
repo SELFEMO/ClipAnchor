@@ -2,31 +2,51 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveNodeBinary } from './node-tool.mjs';
-import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, prepareWindowsBuildEnv } from './toolchain.mjs';
+import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, linuxReleaseTarget, prepareWindowsBuildEnv } from './toolchain.mjs';
 import { syncNpmPackageVersion } from './app-version.mjs';
 
 const targetIndex = process.argv.indexOf('--target');
 const targetTriple = targetIndex >= 0 ? process.argv[targetIndex + 1] || '' : '';
 const normalizedTarget = targetTriple.toLowerCase();
 const isWindowsTarget = targetTriple ? normalizedTarget.includes('windows') : process.platform === 'win32';
-const targetLabel = targetTriple || 'Windows host';
+const isMacTarget = process.platform === 'darwin' || normalizedTarget.includes('apple-darwin');
+const isLinuxTarget = normalizedTarget.includes('linux') || (process.platform === 'linux' && !isWindowsTarget && !isMacTarget);
+let targetLabel = targetTriple || (isLinuxTarget ? `Linux ${process.arch} host` : 'Windows host');
 let stage = 'preflight';
 
+function runTauri(args, env) {
+  const result = spawnSync(process.execPath, args, { env, stdio: 'inherit', windowsHide: true });
+  if (result.error) throw new Error(`Failed to start Tauri: ${result.error.message}`);
+  if (result.status !== 0) {
+    if (isWindowsTarget || isLinuxTarget) console.error(`[${targetLabel}] ${stage} failed (${result.signal || `exit code ${result.status}`})`);
+    process.exit(result.status ?? 1);
+  }
+}
+
 function main() {
-  const host = ensureRustToolchain(process.platform === 'win32' && isWindowsTarget);
+  const host = ensureRustToolchain(isLinuxTarget || (process.platform === 'win32' && isWindowsTarget));
+  if (isLinuxTarget) {
+    if (process.argv.length !== 2 && (targetIndex !== 2 || !targetTriple || process.argv.length !== 4)) {
+      throw new Error('Expected no arguments or --target <triple>');
+    }
+    const cpu = linuxReleaseTarget(targetTriple);
+    if (!targetTriple && host !== cpu.triple) {
+      throw new Error(`The Rust host ${host} does not match the Linux GNU ${cpu.arch} host build.`);
+    }
+    targetLabel = targetTriple || host;
+  }
   const buildEnv = prepareWindowsBuildEnv(targetTriple, host);
   ensureCargoLock();
   const { version } = syncNpmPackageVersion();
-  const isMacTarget = process.platform === 'darwin' || normalizedTarget.includes('apple-darwin');
-  const isLinuxTarget = process.platform === 'linux' || normalizedTarget.includes('linux');
-  const hostLinuxBuild = process.platform === 'linux' && (!targetTriple || normalizedTarget.includes('linux'));
-  if (hostLinuxBuild) ensureLinuxBuildDependencies();
+  if (isLinuxTarget) stage = 'native dependency check';
+  const linuxEnv = isLinuxTarget && ensureLinuxBuildDependencies(targetTriple, host);
   const cargoLockPath = join(process.cwd(), 'src-tauri', 'Cargo.lock');
 
   if (!existsSync(cargoLockPath)) {
     throw new Error('Missing src-tauri/Cargo.lock. Restore it from Git before building: git restore src-tauri/Cargo.lock');
   }
 
+  if (isLinuxTarget) stage = 'Tauri CLI resolution';
   const tauriEntry = resolveNodeBinary('@tauri-apps/cli', 'tauri');
   // 构建脚本始终使用 CI 模式，是为了避免 npm run 在无人值守或重定向终端中触发交互提示及相关警告。
   // The build script always uses CI mode so npm run cannot trigger interactive prompts or related warnings in unattended or redirected terminals.
@@ -39,7 +59,9 @@ function main() {
         ? ['deb', 'rpm']
         : [];
 
-  if (bundleTargets.length) {
+  if (linuxEnv?.bundleEnv) {
+    tauriArgs.push('--no-bundle');
+  } else if (bundleTargets.length) {
     // 每个平台只请求其支持的安装包，是为了避免 Tauri 在 npm run 构建期间为其他平台目标输出无意义警告。
     // Requesting only the installers supported by the selected platform prevents Tauri from printing irrelevant cross-platform target warnings during npm run builds.
     tauriArgs.push('--bundles', bundleTargets.join(','));
@@ -59,14 +81,15 @@ function main() {
 
   const previous = new Map();
   const statOptions = { bigint: true, throwIfNoEntry: false };
-  if (isWindowsTarget) {
+  if (isWindowsTarget || isLinuxTarget) {
+    stage = 'installer snapshot';
     const bundle = join(process.cwd(), 'src-tauri', 'target', targetTriple, 'release', 'bundle');
-    const prefix = `ClipAnchor_${version}_`;
     for (const format of bundleTargets) {
       const dir = join(bundle, format);
       if (!existsSync(dir)) continue;
+      const prefix = format === 'rpm' ? `ClipAnchor-${version}-` : `ClipAnchor_${version}_`;
       for (const name of readdirSync(dir)) {
-        if (!name.startsWith(prefix) || !/\.(exe|msi)$/i.test(name)) continue;
+        if (!name.startsWith(prefix) || !(isLinuxTarget ? name.endsWith(`.${format}`) : /\.(exe|msi)$/i.test(name))) continue;
         const file = join(dir, name);
         const before = statSync(file, statOptions);
         if (before?.isFile()) previous.set(file, before);
@@ -75,18 +98,10 @@ function main() {
   }
 
   stage = 'Tauri build';
-  const result = spawnSync(process.execPath, tauriArgs, {
-    env: isMacTarget ? { ...process.env, TAURI_BUNDLER_DMG_IGNORE_CI: 'true' } : buildEnv,
-    stdio: 'inherit',
-    windowsHide: true
-  });
-
-  if (result.error) {
-    throw new Error(`Failed to start the Tauri build: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    if (isWindowsTarget) console.error(`[${targetLabel}] ${stage} failed (${result.signal || `exit code ${result.status}`})`);
-    process.exit(result.status ?? 1);
+  runTauri(tauriArgs, isMacTarget ? { ...process.env, TAURI_BUNDLER_DMG_IGNORE_CI: 'true' } : linuxEnv?.buildEnv || buildEnv);
+  if (linuxEnv?.bundleEnv) {
+    stage = 'Tauri bundle';
+    runTauri([tauriEntry, 'bundle', '--ci', '--bundles', bundleTargets.join(','), '--target', targetTriple], linuxEnv.bundleEnv);
   }
 
   stage = 'installer freshness check';
@@ -104,6 +119,6 @@ try {
   // 构建前置错误只输出一条可执行信息，是为了避免 Node 堆栈掩盖真正缺失的工具或文件。
   // Build preflight failures print one actionable line so a Node stack trace cannot obscure the missing tool or file.
   const message = error instanceof Error ? error.message : String(error);
-  console.error(isWindowsTarget ? `[${targetLabel}] ${stage} failed: ${message}` : message);
+  console.error(isWindowsTarget || isLinuxTarget ? `[${targetLabel}] ${stage} failed: ${message}` : message);
   process.exit(1);
 }

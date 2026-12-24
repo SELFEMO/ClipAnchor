@@ -36,8 +36,10 @@ Before public release or production use, review the code, test every target plat
 | Windows ARM64 | Pending | The v2.0.1 native build and packaging succeeded. The installers passed offline integrity checks. Installation, runtime behavior, upgrades, and uninstallation on target systems remain unverified. |
 | macOS ARM64 | Verified | Apple Silicon APP/DMG runtime smoke tests passed. |
 | macOS x64 | Pending | The Intel DMG is available in release-v1.0.2. Runtime verification on an Intel Mac is pending. |
-| Linux x64 | Verified | Ubuntu x64 compilation, desktop launch, tray, clipboard, history, Lite-mode autostart, and core settings have been verified. Global-shortcut and popup-position controls are intentionally hidden because Linux desktop and Wayland APIs cannot provide consistent behavior across environments. |
-| Linux ARM64 | Pending | Needs ARM64 Linux package and runtime verification. |
+| Linux x64 | Offline checks passed | v2.0.1 built natively on Ubuntu x64. Earlier Ubuntu x64 checks covered startup, the tray, clipboard, history, Lite-mode autostart and core settings. |
+| Linux ARM64 | Offline checks passed | v2.0.1 cross-compiled and linked on Ubuntu x64. Runtime verification on an ARM64 device is pending. |
+
+The v2.0.1 DEB, RPM and portable directory passed offline checks on both architectures. These checks cover package integrity and architecture. Installation, desktop use, in-app updates, Homebrew installation and removal still need testing on target systems. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
 
 This table is a compact release checklist. Re-test long-running background behavior, autostart Lite mode, installer handoff, and update delivery before publishing a new build.
 
@@ -60,12 +62,29 @@ This table is a compact release checklist. Re-test long-running background behav
 
 ## Download and installation
 
-Download the installer from [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases). For Windows, choose the matching x64, ARM64 or x86 installer from the assets available in that release. Linux packages target x64. macOS has separate Apple Silicon and Intel DMGs.
+Download the installer from [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases). For Windows, choose the matching x64, ARM64 or x86 installer from the assets available in that release. For Linux, select the [CPU architecture and package format](#linux-packages). macOS has separate Apple Silicon and Intel DMGs.
 
 1. Open the latest stable `release-vX.Y.Z` release.
 2. Download an asset that matches the operating system and CPU architecture.
 3. Install the package. On macOS, drag **ClipAnchor** to **Applications** in the DMG, wait for the copy to finish, eject the disk image and open the installed app.
 4. Start ClipAnchor and configure privacy filtering, appearance, language, cleanup behavior, and shortcuts where supported.
+
+### Linux packages
+
+ClipAnchor targets GNU/Linux with glibc. Run `uname -m` on the destination machine. Choose **x64** for `x86_64` or **ARM64** for `aarch64`. Check any suggestion on the [download page](https://selfemo.github.io/ClipAnchor/#download) against this result. If the CPU is unknown, select it manually. Choose DEB or RPM for your distribution and keep the same format when upgrading.
+
+Use a file listed in the selected release. For example, the Linux assets in [release-v1.0.2](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v1.0.2) are x64 only. If your combination is missing, [build from source](#build-linux-installers) or wait for a matching asset.
+
+From the download directory, run `sha256sum ./ClipAnchor_Linux_x64.deb` with your actual filename. Compare the full result with the GitHub SHA-256 for that file. Stop if the digest is missing or differs. Quit ClipAnchor and back up the [active data folder](#data-location) before upgrading or removing it.
+
+| Package manager | Install on x64 | Install on ARM64 | Uninstall |
+|---|---|---|---|
+| [APT](https://ubuntu.com/server/docs/how-to/software/package-management/) | `sudo apt install ./ClipAnchor_Linux_x64.deb` | `sudo apt install ./ClipAnchor_Linux_arm64.deb` | `sudo apt remove clip-anchor` |
+| [DNF](https://dnf.readthedocs.io/en/latest/command_ref.html) | `sudo dnf install ./ClipAnchor_Linux_x64.rpm` | `sudo dnf install ./ClipAnchor_Linux_arm64.rpm` | `sudo dnf remove clip-anchor` |
+
+Both packages install `/usr/bin/clipanchor` under the package name `clip-anchor`. Use one channel at a time and keep the package manager’s dependency and signature checks enabled. The desktop requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator. Package names vary by distribution.
+
+**Compatibility.** Both v2.0.1 executables built on Ubuntu 26.04.1 LTS (glibc 2.43) require the `GLIBC_2.39` symbol version. Older systems may fail to load them. No minimum distribution release has been verified. For older systems, follow [Tauri’s guidance on choosing a build environment](https://v2.tauri.app/distribute/debian/).
 
 ### First launch on macOS
 
@@ -80,7 +99,7 @@ New builds use Ad-hoc signing. They have no Developer ID signature or Apple nota
 
 [SELFEMO Homebrew Tap](https://github.com/SELFEMO/homebrew-tap) distributes stable ClipAnchor releases. Review the [macOS Cask](https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb) or [Linux Formula](https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb) before installing.
 
-| Task | macOS · Apple Silicon / Intel | Linux · x86_64 |
+| Task | macOS · Apple Silicon / Intel | Linux · x64 / ARM64 (when listed) |
 |---|---|---|
 | Install | `brew install --cask selfemo/tap/clipanchor` | `brew install --formula selfemo/tap/clipanchor` |
 | Upgrade | `brew upgrade --cask selfemo/tap/clipanchor` | `brew upgrade --formula selfemo/tap/clipanchor` |
@@ -89,7 +108,7 @@ New builds use Ad-hoc signing. They have no Developer ID signature or Apple nota
 You can register the tap first with `brew tap selfemo/tap`. Installing by full name trusts just that item. To grant [explicit trust](https://docs.brew.sh/Tap-Trust), use `brew trust --cask selfemo/tap/clipanchor` on macOS or `brew trust --formula selfemo/tap/clipanchor` on Linux.
 
 - **macOS** — Intel support requires a Cask that lists both architectures. If the tap still lists only ARM64, use the Intel DMG. A normal uninstall keeps user data. `--zap` also removes the app’s data and login files.
-- **Linux** — Install `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `libayatana-appindicator3-1` or their distribution equivalents before launching.
+- **Linux** — Check the linked Formula for your CPU before installing. The [Formula template](.github/homebrew/formula.rb.in) selects the matching x64 or ARM64 DEB and verifies the executable’s architecture. Availability and version can differ by CPU. The Formula uses `ar` and `tar` to unpack the DEB. Install `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `libayatana-appindicator3-1` or their distribution equivalents before launching.
 
 #### Moving from selfemo/clipanchor
 
@@ -126,7 +145,7 @@ When no compatible package is available, build ClipAnchor from source. Back up i
 - Rust toolchain
 - Platform-specific dependencies required by Tauri
 - [Windows build tools](#windows-build-tools) for building from source on Windows
-- The appropriate native build environment for macOS or Linux packaging
+- The native macOS build environment or the [Linux build dependencies](#build-linux-installers)
 
 #### Windows build tools
 
@@ -177,7 +196,7 @@ npm install
 npm run desktop:dev
 ```
 
-Run `npm install` and `npm run desktop:dev` inside the cloned `ClipAnchor` directory. Running them from the parent directory causes a `Could not read package.json` error.
+Run project commands in the ClipAnchor repository root. It contains both `package.json` and `src-tauri/`. If npm reports `Missing script: "clean"` or cannot read `package.json`, check `pwd` and `npm pkg get name`. The package name must be `clipanchor`. Use `npm run` to list the scripts available in this checkout.
 
 Use the following command when a clean rebuild is needed:
 
@@ -202,22 +221,100 @@ On macOS and Linux, pass the same flags to the installed `clipanchor` binary. Th
 npm run desktop:build
 ```
 
-For macOS or Linux, choose the matching target below.
+This builds the host architecture. To select a macOS target, run one of these commands.
 
 ```bash
 npm run desktop:build:macos-arm64
 npm run desktop:build:macos-x64
-npm run desktop:build:linux-x64
 ```
 
-On Ubuntu, install Tauri's native build dependencies before the first Linux x64 build:
+#### Build Linux installers
+
+Use a GNU/Linux host with [Node.js LTS](https://nodejs.org/en/download), npm and [stable Rust](https://rustup.rs/). The locked Vite version supports Node.js 20.x from 20.19.0, or 22.12.0 and later. Run all commands from the repository root.
+
+| Target | Rust target | DEB | RPM | Single build |
+|---|---|---|---|---|
+| x64 | `x86_64-unknown-linux-gnu` | `amd64` | `x86_64` | `npm run desktop:build:linux-x64` |
+| ARM64 | `aarch64-unknown-linux-gnu` | `arm64` | `aarch64` | `npm run desktop:build:linux-arm64` |
+
+**Native dependencies.** On Ubuntu, install the host development libraries and the tools used to inspect both package formats. Other distributions may use different package names. See [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev
-rustup target add x86_64-unknown-linux-gnu
-npm run desktop:build:linux-x64
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev \
+  binutils dpkg tar rpm rpm2cpio cpio
 ```
+
+Check the active toolchain, installed targets and host libraries. A successful `pkg-config --exists` check exits with code 0.
+
+```bash
+node -v
+npm -v
+rustup show active-toolchain
+rustc -vV
+cargo -V
+rustup target list --installed
+pkg-config --print-errors --exists glib-2.0 gobject-2.0 'gtk+-3.0 >= 3.24' \
+  'webkit2gtk-4.1 >= 2.40' ayatana-appindicator3-0.1 librsvg-2.0 dbus-1
+```
+
+For a native build, use the row that matches your host. If the target is missing, run `rustup target add` followed by the Rust target in that row. Install npm dependencies once with `npm install --registry=https://registry.npmmirror.com`, then run the single build command. An ARM64 host can build ARM64 directly. The combined command requires an x64 host.
+
+**Cross-compile ARM64 on Ubuntu x64.** Prepare the cross compiler and target libraries once, as a regular user. Skip this step for native builds.
+
+```bash
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+bash scripts/prepare-linux-arm64.sh
+```
+
+The [preparation script](scripts/prepare-linux-arm64.sh) downloads GNU cross tools from the host’s Ubuntu repositories. It uses a separate APT index and the Ubuntu archive keyring to fetch ARM64 libraries from the Tsinghua Ubuntu Ports mirror for the host release. It unpacks the tools and sysroot under `.cache/linux-arm64/` without changing system APT sources, enabling a foreign architecture or replacing host libraries. Installing the Rust target alone does not provide these libraries.
+
+When cross-compiling, the build script configures the target C compiler, archiver and linker for ARM64, including the bundled SQLite and AWS-LC builds. Tauri compiles first, then bundles with the target’s `pkg-config` paths. Avoid global compiler overrides and never use `PKG_CONFIG_ALLOW_CROSS=1` to bypass a missing dependency.
+
+To build only ARM64 on x64 after setup, install npm dependencies as above and run `npm run desktop:build:linux-arm64`.
+
+**Build both architectures.** The clean step removes `node_modules/` and `src-tauri/target/`. Back up any development data under the latter first.
+
+```bash
+npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:linux:all
+```
+
+The command cleans once, installs npm dependencies once, then builds and collects x64 followed by ARM64. With dependencies in place, `npm run desktop:build:linux:all` repeats both builds without cleaning. The first error stops the sequence. An ARM64 failure leaves the completed x64 packages in `release/`. Cleaning preserves both lockfiles, `.cache/linux-arm64/` and `release/`.
+
+For each architecture the collector requires one new DEB and one new RPM for the Cargo version. It checks package metadata, file lists, permissions, icons, desktop entries and the ELF in each package. The only permitted difference from the Cargo executable is Tauri’s package type marker. Use the SHA-256 values printed for this run to identify the [four output files](#release-artifact-names). Older files can remain in `release/`.
+
+##### Troubleshooting Linux builds
+
+| Symptom | What to check |
+|---|---|
+| Missing npm script | Check the [working directory](#development) and confirm `package.json` lists both Linux targets. |
+| `can't find crate for core` | Check the active Rust toolchain and add the missing target with `rustup target add`. |
+| GTK or WebKitGTK lookup fails | Check the host modules above. For ARM64 cross-builds, check the sysroot below. WebKitGTK must provide `webkit2gtk-4.1.pc`. |
+| Missing ARM64 compiler, `Scrt1.o` or incompatible library | Run the preparation script again. Check for conflicting `CC`, `CFLAGS`, `RUSTFLAGS` and library search paths. Use the target named in the error. |
+| Collection cannot find a tool | Check that `dpkg-deb`, `rpm`, `rpmkeys`, `rpm2cpio`, `cpio`, `ar`, `tar` and `readelf` are in `PATH`. |
+
+To inspect ARM64 search paths, run the following from the repository root. The include and library paths should point into the sysroot. An x86_64 library path indicates a configuration error.
+
+```bash
+sysroot="$PWD/.cache/linux-arm64/sysroot"
+PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR="$sysroot" PKG_CONFIG_FDO_SYSROOT_RULES=1 \
+  PKG_CONFIG_LIBDIR="$sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig" \
+  pkg-config --cflags --libs gtk+-3.0 webkit2gtk-4.1 ayatana-appindicator3-0.1 librsvg-2.0 dbus-1
+```
+
+##### Package a Linux portable directory
+
+After building the desired target, run its packaging command before the next clean. Each command reads only `src-tauri/target/<target-triple>/release/`.
+
+```bash
+sh scripts/package-portable.sh --target x86_64-unknown-linux-gnu
+sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu
+```
+
+The outputs are `release/portable/ClipAnchor_Linux_x64/` and `release/portable/ClipAnchor_Linux_arm64/`. After a host build with `npm run desktop:build`, use `sh scripts/package-portable.sh` without a target to copy from `src-tauri/target/release/` into `portable/ClipAnchor/`.
+
+The packager checks the executable and any bundled `.so` files against the target architecture, copies available resources and creates an empty `data/`. The [Linux desktop libraries](#linux-packages) are still required. The packager refuses to overwrite an existing output directory. To choose a fresh directory, run a command such as `sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu release/portable/arm64-next`.
 
 #### Build Windows installers
 
@@ -421,7 +518,7 @@ The incremental-update policy is:
 Back up the entire active data directory with ClipAnchor closed. Portable layouts use `data/` beside the executable. Homebrew keeps these files outside the installed package.
 
 - macOS uses `~/Library/Application Support/ClipAnchor`.
-- Linux Homebrew uses `CLIPANCHOR_DATA_DIR`, which defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`.
+- On Linux, `--portable` or `CLIPANCHOR_PORTABLE=1` forces the use of `data/` beside the executable. Otherwise, ClipAnchor checks `CLIPANCHOR_DATA_DIR`, then tries a writable `data/` beside the executable, and finally uses `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`. The Homebrew launcher sets `CLIPANCHOR_DATA_DIR` to that user directory unless you have already set it.
 
 The following tree shows the contents of that directory.
 
@@ -440,7 +537,7 @@ data/
 
 Logs rotate automatically when the active file grows too large. Settings → Log management provides log-size information, configurable retention, access to the log directory, refresh, and cleanup controls.
 
-For a portable installation, move the application and its `data/` directory together. Keep a backup before replacing either.
+For a portable installation, move the application and its `data/` directory together. Keep a backup before replacing either. Git ignores the default `portable/` and `release/portable/` directories in this repository. Keep custom output directories and their contents out of commits.
 
 ## Privacy and data safety
 
@@ -462,12 +559,14 @@ A foreground prompt appears only when a compatible package is ready to install. 
 
 - Windows updates use the NSIS EXE matching the running app’s architecture (x64, ARM64 or x86) with `/S`. If it is missing, the updater does not switch architectures or use an MSI. Portable layouts also pass `/D=` for the current directory. If an old WiX entry remains after an NSIS upgrade, uninstalling it can delete files in the portable folder.
 - macOS selects the matching DMG and verifies the staged app before replacing the installed copy. It preserves any legacy in-bundle data under `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<attempt>`.
-- Linux system installations use the matching DEB or RPM. Unpacked copies require a manual update.
+- Linux system updates require the running architecture (x64 or ARM64), Tauri’s DEB/RPM marker, the distribution’s `ID` or `ID_LIKE` and the installed `clip-anchor` package record to agree. ClipAnchor resolves the executable path and checks ownership with `dpkg-query` or `rpm`. Ambiguous ownership or a missing asset stops automatic updates. It never substitutes another architecture or format. Update portable copies manually.
 - For Homebrew, use the upgrade command in the table above. ClipAnchor skips installer downloads when it identifies a managed copy from the Caskroom app link or Linux Cellar path.
 
 **Upgrading from 1.0.2.** That client requires a separate checksum file. For the first release without one, upgrade once via Homebrew or install the matching package manually. Subsequent builds use the GitHub digest directly.
 
-A complete package under `data/updates/` is reused only when its release-asset fingerprint, expected size, and SHA-256 hash match. Downloads use HTTPS GitHub hosts only and are written to a temporary sibling file before rename. **Install now** refuses paths outside `data/updates/` or status metadata that does not match the downloaded file, then uses a detached platform handoff and restarts ClipAnchor after a successful replacement when supported.
+ClipAnchor reuses a complete file in `data/updates/` only if the asset URL fingerprint, expected size and SHA-256 match. It downloads over HTTPS from approved GitHub hosts, writes to a temporary file and renames it after verification. **Install now** rejects paths outside `data/updates/` and files that do not match the download record. On supported platforms a separate helper performs the replacement and restarts the app.
+
+On Linux, **Install now** rechecks the channel, cache filename, receipt, SHA-256 and package name, version and architecture. After you confirm, the helper checks the staged copy and uses `pkexec` only for `dpkg` or `rpm`. It restarts ClipAnchor as your desktop user and waits for the target executable to confirm startup. Without `pkexec`, ClipAnchor asks `xdg-open` to open the verified package and stays open. Complete the installation and restart manually.
 
 ## Project layout
 
@@ -481,7 +580,9 @@ A complete package under `data/updates/` is reused only when its release-asset f
 | `docs/index.html` | Standalone website for GitHub Pages or static hosting; it is not part of the desktop runtime. |
 | `docs/i18n/` | Public extension-language documentation and JSON template. |
 | `scripts/` | Development, validation, cleanup, release collection, and portable-package scripts. |
-| `release/` | Collected installers and standalone macOS app copies. |
+| `.cache/linux-arm64/` | Local APT metadata, GNU cross tools and the ARM64 sysroot. |
+| `portable/` | Default output for portable packaging without an explicit target. |
+| `release/` | Collected installers, standalone macOS app copies and target-specific Linux portable directories under `release/portable/`. |
 
 ## Release artifact names
 
@@ -503,6 +604,8 @@ ClipAnchor_macOS_x64.app
 ClipAnchor_macOS_x64.dmg
 ClipAnchor_Linux_x64.deb
 ClipAnchor_Linux_x64.rpm
+ClipAnchor_Linux_arm64.deb
+ClipAnchor_Linux_arm64.rpm
 ```
 
 Actual output depends on the host operating system, CPU architecture, and installed Tauri bundling toolchain.
@@ -510,13 +613,13 @@ Actual output depends on the host operating system, CPU architecture, and instal
 ### Publishing to Homebrew
 
 1. Confirm `[package].version` in `src-tauri/Cargo.toml` and build each platform from the same commit. Check the macOS signature results. The clean script preserves `release/`, so select only this build’s installers.
-2. Create a draft with the matching `release-vX.Y.Z` tag. Upload the two DMGs, DEB and RPM when available. For each Windows architecture you publish (x64 and ARM64 by default, x86 optional), upload its NSIS EXE and both localized MSIs. Keep standalone apps local. No separate checksum file is needed.
+2. Create a draft with the matching `release-vX.Y.Z` tag. Upload both macOS DMGs and the DEB and RPM for each Linux architecture you publish. For each Windows architecture you publish (x64 and ARM64 by default, x86 optional), upload its NSIS EXE and both localized MSIs. Keep local app copies and portable data directories out of the release. No separate checksum file is needed.
 3. Confirm each [GitHub asset](https://docs.github.com/en/rest/releases/assets) has `state: uploaded` and a `sha256:` digest with 64 hexadecimal digits. Leave **Set as a pre-release** off and publish. For a preview, use `pre-release-vX.Y.Z` and select **Set as a pre-release**.
-4. Review the [Homebrew workflow](.github/workflows/homebrew.yml). On publication it reads the release by ID and checks the tag against Cargo. Both DMGs are required for the Cask. The Linux Formula uses the x64 DEB independently. Missing or unfinished packages leave the corresponding recipe untouched. An invalid digest on an uploaded target stops all writes.
+4. Review the [Homebrew workflow](.github/workflows/homebrew.yml). It checks the release tag against Cargo. The Cask requires both DMGs. The Formula tracks each Linux DEB’s version, URL and SHA-256 independently. A missing or unfinished ARM64 upload leaves its previous entry intact, or omits it on first publication. The x64 Formula entry and the Cask can still advance. Duplicate assets, unexpected URLs or invalid digests on uploaded targets stop the sync before any recipe is written.
 
 The workflow reads ClipAnchor with `contents: read`. The existing `HOMEBREW_TAP_TOKEN` needs **Contents → Read and write** only on `SELFEMO/homebrew-tap`. It pushes only changed ClipAnchor recipes from the [templates](.github/homebrew/) to `main`. The old root recipes remain frozen pending installation and migration checks.
 
-**Manual sync.** After adding missing assets or resolving a push conflict, open [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original `release_tag` (for example, `release-v1.0.2`). This uses the current logic and the tagged Cargo version. Reruns skip older versions per recipe and produce no commit for unchanged files.
+**Manual sync.** After adding missing assets or resolving a push conflict, open [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original `release_tag` (for example, `release-v1.0.2`). This uses the current logic and the tagged Cargo version. It skips older versions independently for the Cask and each Linux architecture. Unchanged recipes produce no commit.
 
 Never replace an existing installer under a published tag. Bump the patch version for fixes. Sync rejects a changed digest already pinned under the same tag. GitHub digests verify file contents against the uploaded assets. They do not authenticate the developer or protect against a compromised publishing account.
 

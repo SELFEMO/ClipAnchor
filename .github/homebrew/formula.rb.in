@@ -1,18 +1,34 @@
 class Clipanchor < Formula
   desc "Portable clipboard pinning tool"
   homepage "https://selfemo.github.io/ClipAnchor/"
-  url "@URL@"
-  version "@VERSION@"
-  sha256 "@SHA256@"
 
-  depends_on arch: :x86_64
+  on_intel do
+    url "@URL@"
+    version "@VERSION@"
+    sha256 "@SHA256@"
+  end
+  on_arm do
+    url "@URL@"
+    version "@VERSION@"
+    sha256 "@SHA256@"
+  end
   depends_on :linux
 
   def install
-    system "ar", "x", cached_download
+    system "ar", "x", cached_download, "data.tar.gz"
     system "tar", "xf", "data.tar.gz"
 
-    libexec.install "usr/bin/clipanchor"
+    binary = Pathname("usr/bin/clipanchor")
+    odie "Missing ClipAnchor executable" unless binary.file? && !binary.symlink? && binary.executable?
+
+    header = binary.binread(20)
+    type, machine = header.unpack("@16v2")
+    expected = { x86_64: 62, arm64: 183 }.fetch(Hardware::CPU.arch)
+    unless header.start_with?("\x7FELF\x02\x01".b) && [2, 3].include?(type) && machine == expected
+      odie "Expected a Linux #{Hardware::CPU.arch} ELF64 executable in the ClipAnchor DEB"
+    end
+
+    libexec.install binary
     share.install "usr/share/icons"
 
     (share/"applications/ClipAnchor.desktop").write <<~EOS

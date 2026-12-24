@@ -219,6 +219,11 @@
     .platforms button { flex: 1; height: 44px; font-size: 16px; }
     .chips { margin-top: 16px; }
     .chips button { border: 1px solid var(--line); }
+    #linuxOptions .chips { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 10px; }
+    #linuxOptions strong { grid-column: 1 / -1; }
+    #linuxOptions button { flex-direction: column; gap: 2px; height: auto; padding: 8px 4px; line-height: 1.35; font-size: 15px; }
+    #linuxOptions button:hover,#linuxOptions [aria-pressed="true"] { border-color: var(--blue); }
+    #linuxOptions small { font-size: 12px; font-weight: 500; color: var(--body); }
     .packages p { margin-top: 20px; }
     .release-links { margin-top: 21px; gap: 20px; flex-wrap: wrap; }
     #packages a { display: flex; gap: 14px; padding: 12px 15px; border-radius: 12px; align-items: center; margin-top: 10px; justify-content: space-between; font-weight: 600; font-size: 15px; border: 1px solid var(--line); }
@@ -342,6 +347,7 @@
     }
     @media (max-width: 370px) {
       .btn { font-size: 13px; padding-inline: 10px; }
+      .platforms button { flex-basis: auto; white-space: nowrap; }
       #favorite span { display: none; }
       .clip-tools #favorite { width: 35px; }
       .hint { font-size: 10px; left: 0; }
@@ -514,6 +520,18 @@
             <div class="chips" id="chips" hidden>
               <button data-arch="arm64">Apple Silicon</button>
               <button data-arch="x64">Intel</button>
+            </div>
+            <div id="linuxOptions" hidden>
+              <div class="chips" role="group" aria-labelledby="linuxArchLabel">
+                <strong id="linuxArchLabel" data-zh="处理器架构">CPU architecture</strong>
+                <button data-linux-arch="x64">x64<small>x86_64</small></button>
+                <button data-linux-arch="arm64">ARM64<small>aarch64</small></button>
+              </div>
+              <div class="chips" role="group" aria-labelledby="linuxFormatLabel">
+                <strong id="linuxFormatLabel" data-zh="安装包格式">Package format</strong>
+                <button data-linux-format="deb">DEB<small>Debian · Ubuntu</small></button>
+                <button data-linux-format="rpm">RPM<small>Fedora · openSUSE</small></button>
+              </div>
             </div>
             <p id="releaseStatus" role="status"></p>
             <div id="packages"></div>
@@ -721,7 +739,7 @@
       let best;
       let latest;
       for (const candidate of releases) {
-        if (candidate.draft || candidate.prerelease) continue;
+        if (!candidate || candidate.draft || candidate.prerelease || typeof candidate.tag_name !== 'string') continue;
         const match = /^release-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(candidate.tag_name);
         if (!match) continue;
         const parts = match.slice(1).map(Number);
@@ -736,12 +754,20 @@
 
     const platformButtons = document.querySelectorAll('[data-os]');
     const chipButtons = document.querySelectorAll('[data-arch]');
+    const linuxArchButtons = document.querySelectorAll('[data-linux-arch]');
+    const linuxFormatButtons = document.querySelectorAll('[data-linux-format]');
     const ua = navigator.userAgent;
     const mobile = /android|iphone|ipad|ipod|mobile/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const detectedOS = mobile ? '' : /windows/i.test(ua) ? 'windows' : /macintosh|mac os/i.test(ua) ? 'macos' : /linux/i.test(ua) ? 'linux' : '';
     let os = detectedOS;
     let arch = /arm64|aarch64/i.test(ua) ? 'arm64' : '';
     let macChip = os === 'macos' ? arch : '';
+    let linuxArch = '';
+    let linuxFormat = '';
+    if (detectedOS === 'linux' && !navigator.userAgentData?.getHighEntropyValues) {
+      if (/\b(?:arm64|aarch64)\b/i.test(ua)) linuxArch = 'arm64';
+      else if (!/\b(?:Chrome|Chromium)\//i.test(ua) && /\b(?:x86_64|amd64|x64)\b/i.test(ua)) linuxArch = 'x64';
+    }
     let manualPlatform = false;
     let release;
     let loading = true;
@@ -749,8 +775,10 @@
     function renderDownload() {
       for (const button of platformButtons) press(button, os === button.dataset.os);
       for (const button of chipButtons) press(button, macChip === button.dataset.arch);
+      for (const button of linuxArchButtons) press(button, linuxArch === button.dataset.linuxArch);
+      for (const button of linuxFormatButtons) press(button, linuxFormat === button.dataset.linuxFormat);
       $('chips').hidden = $('macNote').hidden = os !== 'macos';
-      $('linuxNote').hidden = os !== 'linux';
+      $('linuxOptions').hidden = $('linuxNote').hidden = os !== 'linux';
       const list = $('packages');
       list.replaceChildren();
       const status = $('releaseStatus');
@@ -758,7 +786,7 @@
         status.textContent = tr('Checking GitHub Releases…','正在获取发布信息…');
         return;
       }
-      if (!release) {
+      if (!Array.isArray(release?.assets)) {
         status.textContent = tr('Release details are unavailable. Check all releases on GitHub.','暂时无法获取发布信息，请前往 GitHub 查看全部版本。');
         return;
       }
@@ -768,21 +796,43 @@
         status.textContent = version + ' · ' + prompt;
         return;
       }
+      const linuxCpu = linuxArch === 'arm64' ? 'ARM64' : linuxArch;
+      const linuxPrefix = 'ClipAnchor_Linux_' + linuxArch + '.';
+      if (os === 'linux' && !linuxArch) {
+        status.textContent = version + ' · ' + tr('Choose your CPU architecture. Run uname -m to check it.','请选择处理器架构。可在终端运行 uname -m 查看。');
+        return;
+      }
+      if (os === 'linux' && !linuxFormat) {
+        const available = release.assets.some(asset => asset?.name === linuxPrefix + 'deb' || asset?.name === linuxPrefix + 'rpm');
+        status.textContent = version + ' · ' + (available
+          ? tr('Choose a package format for your distribution.','请选择适合你所用发行版的安装包格式。')
+          : tr('No Linux ' + linuxCpu + ' packages in this release.','此版本尚未发布 Linux ' + linuxCpu + ' 安装包。'));
+        return;
+      }
       const names = {
         macos: ['ClipAnchor_macOS_' + macChip + '.dmg'],
-        windows: ['ClipAnchor_Windows_x64.exe', 'ClipAnchor_Windows_x64_en-US.msi', 'ClipAnchor_Windows_x64_zh-CN.msi'],
-        linux: ['ClipAnchor_Linux_x64.deb', 'ClipAnchor_Linux_x64.rpm']
+        windows: !manualPlatform && arch === 'arm64' ? [] : ['ClipAnchor_Windows_x64.exe', 'ClipAnchor_Windows_x64_en-US.msi', 'ClipAnchor_Windows_x64_zh-CN.msi'],
+        linux: [linuxPrefix + linuxFormat]
       };
-      const matches = !manualPlatform && arch === 'arm64' && os !== 'macos' ? [] : names[os]
-        .map(name => release.assets.find(asset => asset.name === name))
-        .filter(asset => asset?.state === 'uploaded' &&
-          asset.browser_download_url === releasesPageUrl + '/download/' + version + '/' + asset.name);
-      status.textContent = version + (matches.length ? '' : tr(' · No matching installer in this release.',' · 此版本没有匹配的安装包。'));
-      for (const asset of matches) {
-        const digest = /^sha256:([0-9a-fA-F]{64})$/.exec(asset.digest);
+      status.textContent = version;
+      for (const name of names[os]) {
+        const matches = release.assets.filter(asset => asset?.name === name);
+        if (!matches.length) continue;
+        const asset = matches[0];
+        const digest = typeof asset.digest === 'string' && /^sha256:([0-9a-fA-F]{64})$/.exec(asset.digest);
+        let problem;
+        if (matches.length !== 1) problem = tr('Duplicate assets with this name.','此版本包含多个同名资产。');
+        else if (asset.state !== 'uploaded') problem = tr('Upload incomplete.','安装包尚未上传完成。');
+        else if (asset.browser_download_url !== releasesPageUrl + '/download/' + version + '/' + name) {
+          problem = tr('Unexpected GitHub download URL.','GitHub 下载地址与此版本不符。');
+        } else if (!digest) problem = tr('Missing or invalid GitHub SHA-256 digest.','GitHub SHA-256 摘要缺失或无效。');
         const note = document.createElement('small');
-        if (!digest) {
-          note.textContent = asset.name + tr(' · Missing or invalid GitHub SHA-256 digest.',' · GitHub SHA-256 摘要缺失或无效。');
+        if (problem) {
+          if (os === 'linux') {
+            status.textContent = version + ' · ' + problem;
+            return;
+          }
+          note.textContent = name + ' · ' + problem;
           list.append(note);
           continue;
         }
@@ -796,6 +846,12 @@
         note.append('GitHub SHA-256 · ', hash);
         list.append(link, note);
       }
+      if (!list.childElementCount) {
+        const selection = 'Linux ' + linuxCpu + ' ' + linuxFormat.toUpperCase();
+        status.textContent = version + ' · ' + (os === 'linux'
+          ? tr('No ' + selection + ' package in this release.','此版本尚未发布 ' + selection + ' 安装包。')
+          : tr('No matching installer in this release.','此版本没有匹配的安装包。'));
+      }
     }
 
     for (const button of platformButtons) button.onclick = () => {
@@ -808,15 +864,26 @@
       manualPlatform = true;
       renderDownload();
     };
+    for (const button of linuxArchButtons) button.onclick = () => {
+      linuxArch = button.dataset.linuxArch;
+      renderDownload();
+    };
+    for (const button of linuxFormatButtons) button.onclick = () => {
+      linuxFormat = button.dataset.linuxFormat;
+      renderDownload();
+    };
 
     async function initializeDownloads() {
       if (detectedOS && navigator.userAgentData?.getHighEntropyValues) {
         try {
           const info = await navigator.userAgentData.getHighEntropyValues(['architecture', 'bitness']);
-          if (!manualPlatform && info.bitness === '64') {
-            if (info.architecture === 'arm') arch = 'arm64';
-            if (info.architecture === 'x86') arch = 'x64';
-            if (os === 'macos') macChip = arch;
+          if (info.bitness === '64') {
+            const cpu = info.architecture === 'arm' ? 'arm64' : info.architecture === 'x86' ? 'x64' : '';
+            if (detectedOS === 'linux' && !linuxArch) linuxArch = cpu;
+            if (!manualPlatform && cpu) {
+              arch = cpu;
+              if (os === 'macos') macChip = arch;
+            }
           }
         } catch {}
       }

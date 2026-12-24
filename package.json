@@ -16,7 +16,9 @@
     "desktop:build:windows-x64": "node scripts/tauri-build.mjs --target x86_64-pc-windows-msvc && node scripts/collect-release.mjs --target x86_64-pc-windows-msvc",
     "desktop:build:windows-x86": "node scripts/tauri-build.mjs --target i686-pc-windows-msvc && node scripts/collect-release.mjs --target i686-pc-windows-msvc",
     "desktop:build:windows-arm64": "node scripts/tauri-build.mjs --target aarch64-pc-windows-msvc && node scripts/collect-release.mjs --target aarch64-pc-windows-msvc",
+    "desktop:build:linux:all": "npm run desktop:build:linux-x64 && npm run desktop:build:linux-arm64",
     "desktop:build:linux-x64": "node scripts/tauri-build.mjs --target x86_64-unknown-linux-gnu && node scripts/collect-release.mjs --target x86_64-unknown-linux-gnu",
+    "desktop:build:linux-arm64": "node scripts/tauri-build.mjs --target aarch64-unknown-linux-gnu && node scripts/collect-release.mjs --target aarch64-unknown-linux-gnu",
     "clean": "node scripts/clean.mjs",
     "version:sync": "node scripts/app-version.mjs"
   },

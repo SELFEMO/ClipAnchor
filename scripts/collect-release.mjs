@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { readCargoPackageVersion } from './app-version.mjs';
+import { linuxReleaseTarget, readLinuxElf } from './toolchain.mjs';
 
 const root = process.cwd();
 const releaseDir = path.join(root, 'release');
@@ -17,11 +19,11 @@ const bundleRoot = targetTriple
 const arch = platform === 'Windows'
   ? windowsArch()
   : targetTriple ? archFromTriple(targetTriple) : (archMap[process.arch] || process.arch);
-const wanted = new Set(['.deb', '.rpm']);
 
 function readTargetTriple() {
   const targetIndex = process.argv.indexOf('--target');
   if (targetIndex >= 0 && process.argv[targetIndex + 1]) return process.argv[targetIndex + 1];
+  if (process.platform === 'linux') return '';
   return process.env.TAURI_TARGET_TRIPLE || process.env.CARGO_BUILD_TARGET || '';
 }
 
@@ -90,8 +92,207 @@ function verifyMacApp(app) {
   }
 }
 
-fs.mkdirSync(releaseDir, { recursive: true });
-let artifacts;
+function inspect(command, args, options = {}) {
+  const result = spawnSync(command, args, {
+    env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...options
+  });
+  if (result.error) throw result.error;
+  if (result.stderr?.length) process.stderr.write(result.stderr);
+  if (result.status !== 0 || /^error:/m.test(result.stderr)) {
+    const detail = typeof result.stdout === 'string' ? result.stdout.trim() : '';
+    throw new Error(`${command} ${args.join(' ')} failed (${result.signal || 'exit ' + result.status}) ${detail}`.trim());
+  }
+  return result.stdout;
+}
+
+function linuxElf(file, cpu) {
+  const image = readLinuxElf(file, cpu);
+  const info = inspect('readelf', ['-W', '-l', '-d', '-V', file]);
+  const loader = info.match(/Requesting program interpreter: ([^\]]+)/)?.[1];
+  const needed = [...info.matchAll(/\(NEEDED\).*?\[([^\]]+)\]/g)].map((match) => match[1]);
+  const paths = info.match(/^.*\((?:RPATH|RUNPATH)\).*$/gm) || [];
+  if (loader !== cpu.loader || !needed.length || needed.some((lib) => lib.includes('/')) || paths.length) {
+    throw new Error(`Invalid ELF loader, dependencies or search paths in ${file}: ${loader}, ${needed}, ${paths}`);
+  }
+  const buildPaths = [root, process.env.CARGO_HOME || path.join(homedir(), '.cargo')];
+  if (cpu.arch === 'arm64') buildPaths.push('/usr/lib/x86_64-linux-gnu');
+  const leaked = buildPaths.find((dir) => image.includes(dir + '/'));
+  if (leaked) throw new Error(`Build host path ${leaked} embedded in ${file}`);
+  const needs = info.split('Version needs section')[1] || '';
+  const versions = [...needs.matchAll(/Name: ((?:GLIBC|GLIBCXX|CXXABI)_\S+)/g)].map((match) => match[1]);
+  if (!versions.some((version) => version.startsWith('GLIBC_'))) throw new Error(`Missing GLIBC requirements in ${file}`);
+  versions.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  console.log(`${file}: ELF64 ${cpu.rpm} interpreter=${loader} NEEDED=${needed} RPATH/RUNPATH=none versions=${versions}`);
+  return image;
+}
+
+const executable = 'usr/bin/clipanchor';
+const desktop = 'usr/share/applications/ClipAnchor.desktop';
+const icons = new Map([
+  ['32x32', '32x32.png'], ['128x128', '128x128.png'], ['256x256@2', '128x128@2x.png']
+].map(([size, source]) => [`usr/share/icons/hicolor/${size}/apps/clipanchor.png`, source]));
+const payload = [executable, desktop, ...icons.keys()];
+
+function verifyManifest(listing, files) {
+  const missing = new Set(files);
+  for (const line of listing.trimEnd().split('\n')) {
+    const fields = line.split(/\s+/);
+    const mode = fields[0];
+    const name = fields.at(-1).replace(/^\.\//, '').replace(/\/$/, '');
+    const ownedByRoot = ['root/root', '0/0'].includes(fields[1]) || (fields[2] === '0' && fields[3] === '0');
+    if (!ownedByRoot) throw new Error(`Unexpected package ownership: ${line}`);
+    if (mode.startsWith('d') && (name === '' || files.some((file) => file.startsWith(name + '/')))) continue;
+    if (!missing.delete(name) || !/^-rw[x-]r[w-][x-]r-[x-]$/.test(mode) ||
+        (name === executable && !/^-rwxr[w-]xr-x$/.test(mode))) {
+      throw new Error(`Unexpected package member or mode: ${line}`);
+    }
+  }
+  if (missing.size) throw new Error(`Missing package members: ${[...missing].join(', ')}`);
+}
+
+function hashFile(file, algorithm = 'sha256') {
+  return createHash(algorithm).update(fs.readFileSync(file)).digest('hex');
+}
+
+function unpackDeb(file, dir, version, cpu) {
+  if (inspect('ar', ['t', file]).trim() !== 'debian-binary\ncontrol.tar.gz\ndata.tar.gz') {
+    throw new Error(`Unexpected DEB archive layout: ${file}`);
+  }
+  const control = inspect('dpkg-deb', ['--ctrl-tarfile', file], { encoding: 'buffer' });
+  verifyManifest(inspect('tar', ['-tvf', '-'], { input: control }), ['control', 'md5sums']);
+  const fields = inspect('dpkg-deb', ['--field', file, 'Package', 'Version', 'Architecture', 'Maintainer', 'Installed-Size', 'Depends']);
+  const meta = Object.fromEntries([...fields.matchAll(/^([\w-]+): (.*)$/gm)].map(([, key, value]) => [key, value]));
+  const deps = meta.Depends?.split(/,\s*/) || [];
+  if (meta.Package !== 'clip-anchor' || meta.Version !== version || meta.Architecture !== cpu.deb ||
+      !meta.Maintainer?.trim() || !/^[1-9]\d*$/.test(meta['Installed-Size']) ||
+      deps.some((dep) => dep.includes('/')) ||
+      !['libgtk-3-0', 'libwebkit2gtk-4.1-0', 'libayatana-appindicator3-1'].every((dep) => deps.includes(dep))) {
+    throw new Error(`Unexpected DEB metadata:\n${fields}`);
+  }
+  verifyManifest(inspect('dpkg-deb', ['--contents', file]), payload);
+  inspect('dpkg-deb', ['--extract', file, dir]);
+  const missing = new Set(payload);
+  for (const line of inspect('dpkg-deb', ['--info', file, 'md5sums']).trimEnd().split('\n')) {
+    const [sum, name] = line.split('  ');
+    if (!missing.delete(name) || hashFile(path.join(dir, name), 'md5') !== sum) throw new Error(`Invalid DEB md5sums: ${line}`);
+  }
+  if (missing.size) throw new Error(`Missing DEB md5sums: ${[...missing]}`);
+  console.log(fields.trimEnd(), '\nDEB md5sums OK (unsigned)');
+}
+
+function unpackRpm(file, dir, version, cpu) {
+  const [keyring, dbPath] = inspect('rpm', ['--eval', '%{_keyring}\n%{_dbpath}']).trim().split('\n');
+  const emptyDatabase = keyring === 'rpmdb' && path.isAbsolute(dbPath) &&
+    (!fs.statSync(dbPath, { throwIfNoEntry: false }) || fs.readdirSync(dbPath).length === 0);
+  const dbArgs = emptyDatabase ? ['--dbpath', fs.mkdtempSync(dir + '.rpmdb-')] : [];
+  const query = (...args) => inspect('rpm', [...dbArgs, '-qp', ...args, file]);
+  const check = inspect('rpmkeys', [...dbArgs, '--checksig', file]).trimEnd();
+  if (!/: digests(?: signatures)? OK$/.test(check)) throw new Error(`RPM integrity check failed: ${check}`);
+  console.log(check, check.endsWith(' signatures OK') ? '(signed)' : '(no verified signature)');
+  const identity = query('--qf', '%{NAME} %{VERSION} %{RELEASE} %{ARCH}');
+  const deps = query('--requires').trimEnd().split('\n');
+  if (identity !== `clip-anchor ${version} 1 ${cpu.rpm}` || deps.some((dep) => dep.includes('/')) ||
+      !['libgtk-3.so.0', 'libwebkit2gtk-4.1.so.0', 'libayatana-appindicator3.so.1'].every((lib) => deps.includes(lib + '()(64bit)'))) {
+    throw new Error(`Unexpected RPM metadata: ${identity}, Requires: ${deps}`);
+  }
+  console.log(`RPM ${identity}, Requires: ${deps}`);
+  if (query('--scripts', '--triggers', '--filetriggers').trim()) {
+    throw new Error(`Unexpected RPM scripts or triggers: ${file}`);
+  }
+  const members = query('--qf', '[%{FILEMODES:perms} %{FILEUSERNAME}/%{FILEGROUPNAME} %{FILENAMES}\n]');
+  verifyManifest(members.replaceAll(' /', ' '), payload);
+  const archive = dir + '.cpio';
+  const fd = fs.openSync(archive, 'wx');
+  try {
+    inspect('rpm2cpio', [file], { stdio: ['ignore', fd, 'inherit'] });
+  } finally {
+    fs.closeSync(fd);
+  }
+  verifyManifest(inspect('cpio', ['-itvn', '--quiet', '-F', archive]), payload);
+  fs.mkdirSync(dir);
+  inspect('cpio', ['-id', '--quiet', '--no-absolute-filenames', '--no-preserve-owner', '-F', archive], { cwd: dir });
+}
+
+function collectLinux() {
+  if (process.argv.length !== 2 && (process.argv.length !== 4 || !targetTriple)) {
+    throw new Error('Expected no arguments or --target <triple>');
+  }
+  const cpu = linuxReleaseTarget(targetTriple);
+  const { arch } = cpu;
+  const version = readCargoPackageVersion();
+  const files = [
+    path.join(bundleRoot, 'deb', `ClipAnchor_${version}_${cpu.deb}.deb`),
+    path.join(bundleRoot, 'rpm', `ClipAnchor-${version}-1.${cpu.rpm}.rpm`)
+  ];
+  const missing = new Set(files);
+  for (const file of ['deb', 'rpm'].flatMap((format) => walk(path.join(bundleRoot, format)))) {
+    const name = path.basename(file);
+    if (!/\.(deb|rpm)$/i.test(name)) continue;
+    if (/^ClipAnchor[_-]\d+\.\d+\.\d+[_-]/.test(name) &&
+        !name.startsWith(`ClipAnchor_${version}_`) && !name.startsWith(`ClipAnchor-${version}-`)) continue;
+    const stat = fs.lstatSync(file);
+    if (!missing.delete(file) || !stat.isFile() || !stat.size) throw new Error(`Unexpected or empty Linux installer: ${file}`);
+  }
+  if (missing.size) throw new Error(`Missing Linux installers: ${[...missing].join(', ')}`);
+
+  linuxStage = 'release ELF';
+  const binary = path.join(path.dirname(bundleRoot), 'clipanchor');
+  const stat = fs.lstatSync(binary);
+  if (!stat.isFile() || !(stat.mode & 0o100)) throw new Error(`Invalid release executable: ${binary}`);
+  const expected = linuxElf(binary, cpu);
+  const offset = expected.indexOf('__TAURI_BUNDLE_TYPE_VAR_UNK');
+  if (offset < 0) throw new Error(`Missing Tauri bundle type marker in ${binary}`);
+
+  fs.mkdirSync(releaseDir, { recursive: true });
+  const work = fs.mkdtempSync(path.join(releaseDir, `.linux-${arch}-`));
+  try {
+    const staged = [];
+    for (const file of files) {
+      const format = path.extname(file).slice(1);
+      linuxStage = `${format} integrity and metadata`;
+      const dir = path.join(work, format);
+      if (format === 'deb') unpackDeb(file, dir, version, cpu);
+      else unpackRpm(file, dir, version, cpu);
+
+      linuxStage = `${format} payload`;
+      const entry = fs.readFileSync(path.join(dir, desktop), 'utf8');
+      const launch = entry.match(/^(?:Exec|Icon|TryExec|Path|DBusActivatable)=.*$/gm) || [];
+      if (!entry.startsWith('[Desktop Entry]\n') || launch.length !== 2 || !launch.includes('Exec=clipanchor') ||
+          !launch.includes('Icon=clipanchor') || !/^Type=Application$/m.test(entry) || !/^Name=ClipAnchor$/m.test(entry)) {
+        throw new Error(`Invalid ${desktop}`);
+      }
+      for (const [name, source] of icons) {
+        if (!fs.readFileSync(path.join(dir, name)).equals(fs.readFileSync(path.join(root, 'src-tauri', 'icons', source)))) {
+          throw new Error(`Unexpected icon: ${name}`);
+        }
+      }
+      const packaged = linuxElf(path.join(dir, executable), cpu);
+      expected.write(`__TAURI_BUNDLE_TYPE_VAR_${format.toUpperCase()}`, offset, 'ascii');
+      if (!packaged.equals(expected)) throw new Error(`Bundled ${executable} differs from the expected Tauri-patched ELF`);
+    }
+
+    linuxStage = 'release SHA-256';
+    for (const file of files) {
+      const name = `ClipAnchor_Linux_${arch}${path.extname(file)}`;
+      const copy = path.join(work, name);
+      fs.copyFileSync(file, copy);
+      const hash = hashFile(file);
+      if (hashFile(copy) !== hash) throw new Error(`SHA-256 mismatch copying ${file}`);
+      staged.push({ copy, name, hash });
+    }
+    linuxStage = 'publish';
+    for (const { copy, name, hash } of staged) {
+      fs.renameSync(copy, path.join(releaseDir, name));
+      console.log(`release/${name} SHA-256 ${hash}`);
+    }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+let linuxStage = 'Linux target and installers';
+if (platform !== 'Linux') fs.mkdirSync(releaseDir, { recursive: true });
+let artifacts = [];
 if (platform === 'Windows') {
   const versionPrefix = `ClipAnchor_${readCargoPackageVersion()}_`;
   const prefix = versionPrefix + arch;
@@ -128,14 +329,15 @@ if (platform === 'Windows') {
     if (fs.existsSync(mount)) fs.rmdirSync(mount);
   }
   artifacts = [app, dmg];
+} else if (platform === 'Linux') {
+  try {
+    collectLinux();
+  } catch (error) {
+    console.error(`[${targetTriple || process.arch}] ${linuxStage} failed: ${error.message}`);
+    process.exitCode = 1;
+  }
 } else {
-  artifacts = walk(bundleRoot).filter((file) => wanted.has(path.extname(file).toLowerCase()));
-}
-if (!artifacts.length) {
-  // 构建成功后却找不到安装包属于发布失败而不是可忽略警告，返回非零状态可避免 CI 误报成功。
-  // Missing installers after a successful build is a release failure rather than an ignorable warning, so a nonzero status prevents false-positive CI success.
-  console.error(`No installer artifacts found under ${bundleRoot}`);
-  process.exit(1);
+  throw new Error(`Unsupported release platform: ${platform}`);
 }
 
 for (const artifact of artifacts) {

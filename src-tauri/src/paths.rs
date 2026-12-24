@@ -95,7 +95,7 @@ fn select_linux_data_dir(portable: bool, custom_dir: Option<&str>, sibling: &Pat
 }
 
 #[cfg(target_os = "linux")]
-fn portable_mode_requested() -> bool {
+pub(crate) fn portable_mode_requested() -> bool {
     env::args().any(|arg| arg == "--portable")
         || env::var("CLIPANCHOR_PORTABLE").map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES")).unwrap_or(false)
 }

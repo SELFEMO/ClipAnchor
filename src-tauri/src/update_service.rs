@@ -4,7 +4,7 @@ use crate::fs_guard;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Stdio;
@@ -177,6 +177,15 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
             .ok().and_then(|bytes| serde_json::from_slice::<InstallAttempt>(&bytes).ok());
         let result = fs::read(paths.data.join(UPDATE_DIR).join("install-result.json"))
             .ok().and_then(|bytes| serde_json::from_slice::<InstallResult>(&bytes).ok());
+        #[cfg(target_os = "linux")]
+        let target_process = attempt.as_ref().is_some_and(|attempt| {
+            status.latest_version.as_deref() == Some(attempt.target_version.as_str())
+                && LinuxInstaller::current().is_ok_and(|installer| {
+                    status.asset_name.as_deref() == Some(installer.asset)
+                        && attempt_targets_executable(attempt, &installer.executable)
+                })
+        });
+        #[cfg(not(target_os = "linux"))]
         let target_process = std::env::current_exe().ok().is_some_and(|executable| attempt.as_ref().is_some_and(|attempt| attempt_targets_executable(attempt, &executable)));
         if let Some(attempt) = attempt.as_ref() {
             if target_process && !attempt.id.is_empty() && attempt.id.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
@@ -184,7 +193,10 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
             {
                 // 新进程确认目标版本已经启动，避免安装助手靠进程名误认另一个旧副本。
                 // The new process acknowledges its target version so helpers cannot mistake another old copy for a successful restart.
-                let _ = fs::write(paths.data.join(UPDATE_DIR).join(format!("install-result.json.started-{}", attempt.id)), b"started");
+                let started = paths.data.join(UPDATE_DIR).join(format!("install-result.json.started-{}", attempt.id));
+                if let Err(error) = crate::atomic_file::write(&started, b"started") {
+                    app_log::warn(paths, "update", format!("Cannot acknowledge update restart: {error}"));
+                }
             }
         }
         let matched = result.filter(|result| attempt.as_ref().map(|attempt| attempt.id == result.attempt_id).unwrap_or(false));
@@ -196,6 +208,11 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
             .as_deref()
             .map(|path| Path::new(path).is_file())
             .unwrap_or(false);
+        #[cfg(target_os = "linux")]
+        let package_still_present = package_still_present && target_process
+            && status.latest_version.as_deref().is_some_and(|version| !reached_version(&current_version(), version));
+        #[cfg(target_os = "linux")]
+        let target_process = target_process && matched.is_some();
         let reconciled = reconcile_installing_status(
             status,
             &current_version(),
@@ -283,7 +300,7 @@ pub fn open_manual_download(paths: &DataPaths) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("open");
     #[cfg(target_os = "linux")]
-    let mut command = Command::new("xdg-open");
+    let mut command = Command::new("/usr/bin/xdg-open");
     command.arg(url).spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
@@ -302,6 +319,15 @@ pub fn install_downloaded_update(app: &AppHandle, paths: &DataPaths) -> Result<U
         return Err("Wait for the update check to finish before installing".into());
     }
     let result = install_downloaded_update_once(app, paths);
+    #[cfg(target_os = "linux")]
+    let result = result.or_else(|error| {
+        app_log::warn(paths, "update", format!("Linux install handoff refused: {error}"));
+        let mut failed = failed_status("install", true, "update_install_failed");
+        failed.current_version = Some(current_version());
+        failed.attention_required = true;
+        save_status(paths, &failed)?;
+        Ok::<_, String>((failed, false))
+    });
     match result {
         Ok((status, quit_after_launch)) => {
             if quit_after_launch {
@@ -334,6 +360,7 @@ fn attempt_targets_executable(attempt: &InstallAttempt, executable: &Path) -> bo
     !attempt.target_executable.is_empty() && normalized_executable_path(Path::new(&attempt.target_executable)) == normalized_executable_path(executable)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn installation_target_executable() -> Result<PathBuf, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
@@ -377,22 +404,53 @@ fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<
             return Err("Update installer does not match the Windows application architecture".into());
         }
     }
-    let receipt: VerifiedDownload = fs::read(package.with_extension("verified.json"))
+    let receipt_path = package.with_extension("verified.json");
+    #[cfg(target_os = "linux")]
+    if !fs::symlink_metadata(&receipt_path).is_ok_and(|meta| meta.is_file()) {
+        return Err("Missing or unsafe Linux download receipt".into());
+    }
+    let receipt: VerifiedDownload = fs::read(receipt_path)
         .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| "Check for updates again to verify the release checksum".to_string())?;
     if receipt.asset_url != recorded_url || receipt.sha256 != expected_hash {
         return Err("Update package has no matching published checksum receipt".into());
     }
+    #[cfg(target_os = "linux")]
+    let installer = LinuxInstaller::current()?;
+    #[cfg(target_os = "linux")]
+    let expected_version = {
+        let _ = app;
+        installer.verify_cache(paths, &status, &package, &recorded_url)?
+    };
+    #[cfg(not(target_os = "linux"))]
     let expected_version = status.latest_version.clone().unwrap_or_else(current_version);
     let attempt = InstallAttempt {
         id: format!("{}-{}", Utc::now().timestamp_millis(), std::process::id()),
         target_version: expected_version.clone(),
+        #[cfg(target_os = "linux")]
+        target_executable: installer.executable.to_string_lossy().into_owned(),
+        #[cfg(not(target_os = "linux"))]
         target_executable: installation_target_executable()?.to_string_lossy().to_string(),
         started_at: Utc::now().timestamp(),
     };
-    let update_dir = paths.data.join(UPDATE_DIR);
-    let _ = fs::remove_file(update_dir.join("install-result.json"));
-    crate::atomic_file::write(&update_dir.join("install-attempt.json"), &serde_json::to_vec(&attempt).map_err(|error| error.to_string())?)?;
+    #[cfg(target_os = "linux")]
+    let package_ui = !Path::new("/usr/bin/pkexec").try_exists().map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    let package_ui = false;
+    if !package_ui {
+        let update_dir = paths.data.join(UPDATE_DIR);
+        let _ = fs::remove_file(update_dir.join("install-result.json"));
+        crate::atomic_file::write(&update_dir.join("install-attempt.json"), &serde_json::to_vec(&attempt).map_err(|error| error.to_string())?)?;
+    }
+    #[cfg(target_os = "linux")]
+    let quit_after_launch = if package_ui {
+        Command::new("/usr/bin/xdg-open").arg(&package).spawn().map_err(|error| error.to_string())?;
+        false
+    } else {
+        install_linux_package_update(paths, &installer, &package, &expected_hash, &attempt.id)?;
+        true
+    };
+    #[cfg(not(target_os = "linux"))]
     let quit_after_launch = open_installer_path(app, paths, &package, &expected_version, &expected_hash, &attempt.id)?;
 
     // 只有独立覆盖脚本真正接管时才进入 installing；系统包管理器或发布页仅被打开时仍保留可安装状态，避免界面永久卡在忙碌态。
@@ -467,21 +525,25 @@ fn perform_update_check(paths: &DataPaths, source: &str, interactive: bool) -> U
 
     let release_page = format!("{}/tag/{}", update_trust::RELEASES_URL, release.tag_name);
     #[cfg(target_os = "linux")]
-    {
-        let exe = std::env::current_exe().ok();
-        if !exe.as_deref().is_some_and(linux_system_package_layout) {
-            status.status = "manual_update".into();
-            if exe.as_deref().is_some_and(|path| path.ends_with("libexec/clipanchor")
-                && path.ancestors().nth(3).is_some_and(|root| root.ends_with("Cellar/clipanchor"))) {
-                status.message = Some("homebrew_formula_update".into());
+    let installer = match LinuxInstaller::current() {
+        Ok(installer) => installer,
+        Err(reason) => {
+            status.message = Some(reason.into());
+            if reason == "asset_unavailable" {
+                status.status = "asset_unavailable".into();
+                status.update_failed = true;
             } else {
-                status.message = Some("manual_update_required".into());
-                status.asset_url = Some(release_page);
+                status.status = "manual_update".into();
+                if reason == "manual_update_required" {
+                    status.asset_url = Some(release_page);
+                }
             }
             return status;
         }
-    }
-
+    };
+    #[cfg(target_os = "linux")]
+    let name = installer.asset;
+    #[cfg(not(target_os = "linux"))]
     let Some(name) = installer_name(std::env::consts::OS, std::env::consts::ARCH) else {
         status.status = "asset_unavailable".into();
         status.update_failed = true;
@@ -507,7 +569,14 @@ fn perform_update_check(paths: &DataPaths, source: &str, interactive: bool) -> U
     status.message = Some("downloading_package".into());
     let _ = save_status(paths, &status);
 
-    match download_asset(paths, asset, published_hash) {
+    let download = download_asset(paths, asset, published_hash).and_then(|(path, sha256)| {
+        #[cfg(target_os = "linux")]
+        installer.verify_package(&path, version)?;
+        save_verified_download(&path, asset, &sha256)?;
+        prune_update_packages(&path)?;
+        Ok((path, sha256))
+    });
+    match download {
         Ok((path, sha256)) => {
             app_log::info(paths, "update", format!("update package downloaded: {}", path.to_string_lossy()));
             status.status = "downloaded".into();
@@ -549,6 +618,7 @@ fn select_newer_release<'a>(releases: &'a [GitHubRelease], current: &str) -> Opt
         .map(|(release, version, _)| (release, version))
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn installer_name(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
         ("windows", "x86_64") => Some("ClipAnchor_Windows_x64.exe"),
@@ -556,16 +626,6 @@ fn installer_name(os: &str, arch: &str) -> Option<&'static str> {
         ("windows", "aarch64") => Some("ClipAnchor_Windows_arm64.exe"),
         ("macos", "aarch64") => Some("ClipAnchor_macOS_arm64.dmg"),
         ("macos", "x86_64") => Some("ClipAnchor_macOS_x64.dmg"),
-        ("linux", "x86_64") => {
-            let distro = fs::read_to_string("/etc/os-release").ok()?.to_lowercase();
-            if ["fedora", "rhel", "centos", "suse", "rpm"].iter().any(|id| distro.contains(*id)) {
-                Some("ClipAnchor_Linux_x64.rpm")
-            } else if distro.contains("debian") || distro.contains("ubuntu") {
-                Some("ClipAnchor_Linux_x64.deb")
-            } else {
-                None
-            }
-        }
         _ => None,
     }
 }
@@ -585,11 +645,8 @@ fn select_installer<'a>(release: &'a GitHubRelease, name: &str) -> Result<(&'a G
     Ok((asset, sha))
 }
 
-fn prune_update_packages(paths: &DataPaths, keep: &Path) -> Result<(), String> {
-    let dir = paths.data.join(UPDATE_DIR);
-    if !dir.exists() {
-        return Ok(());
-    }
+fn prune_update_packages(keep: &Path) -> Result<(), String> {
+    let dir = keep.parent().ok_or("Missing update directory")?;
     for entry in fs::read_dir(&dir).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
@@ -606,15 +663,15 @@ fn prune_update_packages(paths: &DataPaths, keep: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn update_asset_cache_name(asset: &GitHubAsset) -> String {
+fn update_asset_cache_name(asset_url: &str, name: &str) -> String {
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in asset.browser_download_url.as_bytes() {
+    for byte in asset_url.as_bytes() {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
     // GitHub 不同 Release 可能复用同一个安装包文件名；把资产 URL 指纹写入缓存名可防止同名同体积旧包被下一版本误复用。
     // Different GitHub Releases may reuse one installer filename; adding the asset URL fingerprint prevents an older same-name, same-size package from being reused for a newer release.
-    format!("{:016x}-{}", hash, asset.name)
+    format!("{:016x}-{}", hash, name)
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -647,15 +704,19 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str)
     // Cache reuse validates the asset URL fingerprint, server size, and SHA-256 so complete packages are reused while empty, interrupted, or swapped files cannot be treated as installable.
     let dir = paths.data.join(UPDATE_DIR);
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let target = dir.join(update_asset_cache_name(asset));
+    #[cfg(target_os = "linux")]
+    let dir = linux_update_directory(paths)?;
+    let target = dir.join(update_asset_cache_name(&asset.browser_download_url, &asset.name));
+    #[cfg(target_os = "linux")]
+    if fs::symlink_metadata(&target).is_ok_and(|meta| !meta.is_file()) {
+        return Err("Linux update cache entry is not a regular file".into());
+    }
     if target.exists() {
         if let Ok(existing_hash) = update_trust::hex_sha256_file(&target) {
             let size_ok = target.metadata().ok().map(|metadata| metadata.len()).unwrap_or(0) > 0
                 && asset.size.map(|expected| expected == target.metadata().map(|metadata| metadata.len()).unwrap_or(0)).unwrap_or(true);
             let hash_ok = expected_sha256.eq_ignore_ascii_case(&existing_hash);
             if size_ok && hash_ok {
-                save_verified_download(&target, asset, &existing_hash)?;
-                let _ = prune_update_packages(paths, &target);
                 return Ok((target, existing_hash));
             }
         }
@@ -692,15 +753,12 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str)
     // 先下载到临时文件再同目录重命名，是为了让状态文件永远不会引用只写了一半的安装包。
     // Downloading to a sibling temporary file before rename ensures the status file never points at a half-written installer.
     fs::rename(&partial, &target).map_err(|error| error.to_string())?;
-    save_verified_download(&target, asset, &sha256)?;
-    prune_update_packages(paths, &target)?;
     Ok((target, sha256))
 }
 
 fn save_verified_download(target: &Path, asset: &GitHubAsset, sha256: &str) -> Result<(), String> {
     let receipt = VerifiedDownload { asset_url: asset.browser_download_url.clone(), sha256: sha256.into() };
-    fs::write(target.with_extension("verified.json"), serde_json::to_vec(&receipt).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())
+    crate::atomic_file::write(&target.with_extension("verified.json"), &serde_json::to_vec(&receipt).map_err(|error| error.to_string())?)
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
@@ -749,23 +807,208 @@ fn download_url_to_path(url: &str, target: &Path) -> Result<(), String> {
     }
     // 直接流式落盘，避免整个安装包同时驻留内存导致大包更新耗尽应用内存。
     // Stream directly to disk so a large installer cannot exhaust application memory by buffering the whole package.
-    let mut output = fs::File::create(target).map_err(|error| error.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(target).map_err(|error| error.to_string())?;
     let mut response = response;
     std::io::copy(&mut response, &mut output).map_err(|error| error.to_string())?;
     output.sync_all().map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "linux")]
-fn command_status(program: &str, args: &[&str]) -> Result<(), String> {
-    let mut command = Command::new(program);
-    command.args(args);
-    configure_silent_child_process(&mut command);
-    let output = command.output().map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxPackage {
+    Deb,
+    Rpm,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_distribution_package() -> Option<LinuxPackage> {
+    let release = match fs::read_to_string("/etc/os-release") {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read_to_string("/usr/lib/os-release").ok()?,
+        Err(_) => return None,
+    };
+    let mut id = "";
+    let mut like = "";
+    for line in release.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else { continue };
+        let value = value.trim();
+        let value = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)).unwrap_or(""),
+            _ => value,
+        };
+        match key.trim() {
+            "ID" => id = value,
+            "ID_LIKE" => like = value,
+            _ => {}
+        }
     }
+    let family = |value: &str| match value {
+        "debian" | "ubuntu" => Some(LinuxPackage::Deb),
+        "fedora" | "rhel" | "centos" | "suse" | "sles" | "sled" | "opensuse" |
+        "opensuse-leap" | "opensuse-tumbleweed" => Some(LinuxPackage::Rpm),
+        _ => None,
+    };
+    let mut package = family(id);
+    for candidate in like.split_ascii_whitespace().filter_map(family) {
+        if package.is_some_and(|kind| kind != candidate) { return None; }
+        package = Some(candidate);
+    }
+    package
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxInstaller {
+    kind: LinuxPackage,
+    arch: &'static str,
+    asset: &'static str,
+    executable: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxInstaller {
+    const DEB_FIELDS: &'static str = "--showformat=${Package}\t${Version}\t${Architecture}\n";
+    const RPM_FIELDS: &'static str = "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n";
+
+    fn current() -> Result<Self, &'static str> {
+        use tauri::utils::config::BundleType;
+
+        let manual = "manual_update_required";
+        let executable = std::env::current_exe().and_then(fs::canonicalize).map_err(|_| manual)?;
+        if executable.ends_with("libexec/clipanchor")
+            && executable.ancestors().nth(3).is_some_and(|root| root.ends_with("Cellar/clipanchor")) {
+            return Err("homebrew_formula_update");
+        }
+        if crate::paths::portable_mode_requested() || !linux_system_package_layout(&executable) {
+            return Err(manual);
+        }
+        let kind = match tauri::utils::platform::bundle_type() {
+            Some(BundleType::Deb) => LinuxPackage::Deb,
+            Some(BundleType::Rpm) => LinuxPackage::Rpm,
+            _ => return Err(manual),
+        };
+        let (arch, asset) = match (std::env::consts::ARCH, kind) {
+            ("x86_64", LinuxPackage::Deb) => ("amd64", "ClipAnchor_Linux_x64.deb"),
+            ("x86_64", LinuxPackage::Rpm) => ("x86_64", "ClipAnchor_Linux_x64.rpm"),
+            ("aarch64", LinuxPackage::Deb) => ("arm64", "ClipAnchor_Linux_arm64.deb"),
+            ("aarch64", LinuxPackage::Rpm) => ("aarch64", "ClipAnchor_Linux_arm64.rpm"),
+            _ => return Err("asset_unavailable"),
+        };
+        let target = Self { kind, arch, asset, executable };
+        if linux_distribution_package() != Some(kind)
+            || target.deb_owner() != Some(kind == LinuxPackage::Deb)
+            || target.rpm_owner() != Some(kind == LinuxPackage::Rpm) {
+            return Err(manual);
+        }
+        Ok(target)
+    }
+
+    fn identity(&self, version: &str) -> String {
+        match self.kind {
+            LinuxPackage::Deb => format!("clip-anchor\t{version}\t{}\n", self.arch),
+            LinuxPackage::Rpm => format!("clip-anchor\t0\t{version}\t1\t{}\n", self.arch),
+        }
+    }
+
+    fn verify_cache(&self, paths: &DataPaths, status: &UpdateStatusPayload, package: &Path, url: &str) -> Result<String, String> {
+        let version = status.latest_version.as_deref().ok_or("Missing Linux update version")?;
+        let newer = version_parts(version).zip(version_parts(&current_version()))
+            .is_some_and(|(target, current)| target > current);
+        if !status.install_ready || !matches!(status.status.as_str(), "downloaded" | "update_failed")
+            || !newer || status.release_tag.as_deref().and_then(|tag| tag.strip_prefix("release-v")) != Some(version) {
+            return Err("Linux update does not identify a newer stable release".into());
+        }
+        let expected = linux_update_directory(paths)?.join(update_asset_cache_name(url, self.asset));
+        if status.asset_name.as_deref() != Some(self.asset) || package != expected
+            || status.downloaded_path.as_deref().map(Path::new) != Some(package) {
+            return Err("Linux update cache does not match the running architecture and installation channel".into());
+        }
+        let size = fs::metadata(package).map_err(|error| error.to_string())?.len();
+        if size == 0 || status.downloaded_bytes != Some(size) || status.total_bytes.is_some_and(|total| total != size) {
+            return Err("Linux update size does not match the download record".into());
+        }
+        self.verify_package(package, version)?;
+        Ok(version.to_string())
+    }
+
+    fn verify_package(&self, path: &Path, version: &str) -> Result<(), String> {
+        let output = match self.kind {
+            LinuxPackage::Deb => linux_query("/usr/bin/dpkg-deb")
+                .args(["--show", Self::DEB_FIELDS]).arg(path).output(),
+            LinuxPackage::Rpm => linux_query("/usr/bin/rpm")
+                .current_dir(path.parent().ok_or("Missing RPM cache directory")?)
+                .args(["-qp", "--nomanifest", "--noglob", "--qf", Self::RPM_FIELDS])
+                .arg(Path::new(".").join(path.file_name().ok_or("Missing RPM file name")?)).output(),
+        }.map_err(|error| format!("Cannot read Linux package metadata: {error}"))?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(format!("Linux package query failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        if output.stdout != self.identity(version).as_bytes() {
+            return Err("Linux package name, version or architecture does not match the release".into());
+        }
+        Ok(())
+    }
+
+    fn deb_owner(&self) -> Option<bool> {
+        let program = "/usr/bin/dpkg-query";
+        if !Path::new(program).try_exists().ok()? { return Some(false); }
+        let path = self.executable.to_str()?;
+        let output = linux_query(program).args(["-S", path]).output().ok()?;
+        if output.status.code() == Some(1) && output.stdout.is_empty()
+            && output.stderr == format!("dpkg-query: no path found matching pattern {path}\n").as_bytes() {
+            return Some(false);
+        }
+        if !output.status.success() || !output.stderr.is_empty() { return None; }
+        let owners = std::str::from_utf8(&output.stdout).ok()?;
+        let owner = owners.strip_suffix(&format!(": {path}\n"))?;
+        if owner != "clip-anchor" && owner != format!("clip-anchor:{}", self.arch) { return None; }
+        let query = Self::DEB_FIELDS.to_owned() + "${Status}\n";
+        let installed = linux_query(program).args(["-W", &query, owner]).output().ok()?;
+        (installed.status.success() && installed.stderr.is_empty()
+            && installed.stdout == (self.identity(&current_version()) + "install ok installed\n").as_bytes()).then_some(true)
+    }
+
+    fn rpm_owner(&self) -> Option<bool> {
+        let program = "/usr/bin/rpm";
+        if !Path::new(program).try_exists().ok()? { return Some(false); }
+        let db = linux_query(program).args(["--eval", "%{_dbpath}"]).output().ok()?;
+        if !db.status.success() || !db.stderr.is_empty() { return None; }
+        let db = Path::new(std::str::from_utf8(&db.stdout).ok()?.trim());
+        if !db.is_absolute() { return None; }
+        if !db.try_exists().ok()? || fs::read_dir(db).ok()?.next().is_none() { return Some(false); }
+        let path = self.executable.to_str()?;
+        let query = format!("{}[%{{INSTFILENAMES}}\n]", Self::RPM_FIELDS);
+        let output = linux_query(program).args(["-qf", "--qf", &query, path]).output().ok()?;
+        if !output.stderr.is_empty() { return None; }
+        if output.status.code() == Some(1) && output.stdout == format!("file {path} is not owned by any package\n").as_bytes() {
+            return Some(false);
+        }
+        if !output.status.success() { return None; }
+        let files = std::str::from_utf8(&output.stdout).ok()?.strip_prefix(&self.identity(&current_version()))?;
+        (files.lines().all(|line| line.starts_with('/')) && files.lines().any(|line| line == path)).then_some(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_update_directory(paths: &DataPaths) -> Result<PathBuf, String> {
+    let dir = fs::canonicalize(&paths.data).map_err(|error| error.to_string())?.join(UPDATE_DIR);
+    if !fs::symlink_metadata(&dir).map_err(|error| error.to_string())?.is_dir() {
+        return Err("Invalid Linux update directory".into());
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_query(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().env("PATH", "/usr/bin:/bin").env("LC_ALL", "C").env("HOME", "/");
+    command
 }
 
 #[cfg(target_os = "windows")]
@@ -776,22 +1019,16 @@ fn spawn_silent_child_process(mut command: Command) -> Result<(), String> {
     command.spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "windows")]
 fn configure_silent_child_process(command: &mut Command) {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = command;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        // 安装脚本通过隐藏子进程启动，是为了避免覆盖更新时弹出控制台窗口打断用户。
-        // Installer helpers launch as hidden child processes so replacement updates do not flash a console window.
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    // 安装脚本通过隐藏子进程启动，是为了避免覆盖更新时弹出控制台窗口打断用户。
+    // Installer helpers launch as hidden child processes so replacement updates do not flash a console window.
+    command.creation_flags(CREATE_NO_WINDOW);
 }
 
+#[cfg(not(target_os = "linux"))]
 fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected_version: &str, expected_hash: &str, attempt_id: &str) -> Result<bool, String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -817,24 +1054,6 @@ fn open_installer_path(app: &AppHandle, paths: &DataPaths, path: &Path, expected
         Command::new("open").arg(path).spawn().map_err(|error| error.to_string())?;
         return Ok(false);
     }
-
-    #[cfg(target_os = "linux")]
-    {
-        let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        // 系统包安装只能更新系统包路径，不能混装 Homebrew 或便携副本后重启旧程序。
-        // System packages may update only system package paths, avoiding mixed Homebrew or portable installs that restart an old executable.
-        if !linux_system_package_layout(&current_exe) {
-            return Err("This installation requires a manual update through Homebrew or its original portable package. The application remains open.".into());
-        }
-        if command_status("/bin/sh", &["-c", "command -v pkexec >/dev/null 2>&1"]).is_err() {
-            // 缺少图形提权代理时退回系统包管理器界面，是为了不在无 pkexec 的桌面环境中直接退出应用并留下未安装状态。
-            // When no graphical privilege agent is available, falling back to the system package UI avoids quitting the app with an update that was never installed.
-            Command::new("xdg-open").arg(path).spawn().map_err(|error| error.to_string())?;
-            return Ok(false);
-        }
-        install_linux_package_update(paths, path, expected_hash, attempt_id)?;
-        return Ok(true);
-    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -843,40 +1062,25 @@ fn linux_system_package_layout(executable: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn install_linux_package_update(paths: &DataPaths, installer_path: &Path, expected_hash: &str, attempt_id: &str) -> Result<(), String> {
-    let extension = installer_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    if !matches!(extension.as_str(), "deb" | "rpm") {
-        return Err("Linux update package must be a DEB or RPM installer".into());
-    }
-
-    let installer_path = installer_path.canonicalize().unwrap_or_else(|_| installer_path.to_path_buf());
-    let update_dir = paths.data.join(UPDATE_DIR);
-    fs::create_dir_all(&update_dir).map_err(|error| error.to_string())?;
-    let script_path = update_dir.join("apply_linux_update.sh");
-    let log_path = paths.logs.join("linux-update.log");
-    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-
-    fs::write(
-        &script_path,
-        linux_installer_script(&installer_path, &current_exe, &log_path, std::process::id(), &extension, expected_hash, attempt_id, &update_dir.join("install-result.json")),
-    )
-    .map_err(|error| error.to_string())?;
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).map_err(|error| error.to_string())?;
+fn install_linux_package_update(paths: &DataPaths, installer: &LinuxInstaller, installer_path: &Path, expected_hash: &str, attempt_id: &str) -> Result<(), String> {
+    let package_kind = match installer.kind {
+        LinuxPackage::Deb => "deb",
+        LinuxPackage::Rpm => "rpm",
+    };
+    let script = linux_installer_script(
+        installer_path, &installer.executable, &paths.logs.join("linux-update.log"),
+        std::process::id(), package_kind, expected_hash, attempt_id,
+        &paths.data.join(UPDATE_DIR).join("install-result.json"),
+    );
 
     // 提权只包围包管理命令，外层脚本仍以当前桌面用户运行，是为了安装后重启的软件不会意外以 root 身份创建数据文件。
     // Privilege elevation wraps only the package-manager command while the outer script stays under the desktop user, preventing the restarted app from creating root-owned data files.
-    let mut command = Command::new("/usr/bin/nohup");
-    command
-        .arg("/bin/sh")
-        .arg(&script_path)
+    Command::new("/usr/bin/nohup")
+        .args(["/bin/sh", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command.spawn().map(|_| ()).map_err(|error| error.to_string())
+        .stderr(Stdio::null())
+        .spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -889,6 +1093,7 @@ CURRENT_EXE={current_exe}
 LOG_FILE={log}
 APP_PID={pid}
 PACKAGE_KIND={kind}
+STAGE_DIR=
 EXPECTED_HASH={expected_hash}
 ATTEMPT_ID={attempt_id}
 RESULT_FILE={result_file}
@@ -898,10 +1103,16 @@ RESTARTED=false
 # 安装失败仍重启原程序并留下本次结果，让取消提权可以恢复而不消失在后台。
 # Restart the original app and persist this attempt on failure so cancelled elevation remains recoverable.
 finish() {{
+  if [ -n "$STAGE_DIR" ]; then
+    /usr/bin/unlink "$STAGE_DIR/clipanchor.$PACKAGE_KIND"
+    /usr/bin/rmdir "$STAGE_DIR"
+  fi
   outcome="update_install_failed"
   [ "$INSTALL_OK" = true ] && outcome="update_install_succeeded"
-  printf '{{"attempt_id":"%s","success":%s,"message":"%s"}}' "$ATTEMPT_ID" "$INSTALL_OK" "$outcome" > "$RESULT_FILE.tmp"
-  mv -f "$RESULT_FILE.tmp" "$RESULT_FILE"
+  if tmp=$(/usr/bin/mktemp "$RESULT_FILE.XXXXXXXX"); then
+    printf '{{"attempt_id":"%s","success":%s,"message":"%s"}}' "$ATTEMPT_ID" "$INSTALL_OK" "$outcome" > "$tmp" &&
+      /usr/bin/mv -f -- "$tmp" "$RESULT_FILE"
+  fi
   if [ "$RESTARTED" != true ] && [ -x "$CURRENT_EXE" ]; then
     /usr/bin/nohup "$CURRENT_EXE" >/dev/null 2>&1 &
   fi
@@ -909,8 +1120,8 @@ finish() {{
 trap finish EXIT
 
 log() {{
-  mkdir -p "$(dirname "$LOG_FILE")" >/dev/null 2>&1 || true
-  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE" 2>/dev/null || true
+  /usr/bin/mkdir -p "${{LOG_FILE%/*}}" >/dev/null 2>&1 || true
+  printf '%s %s\n' "$(/usr/bin/date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE" 2>/dev/null || true
 }}
 
 log "waiting for ClipAnchor to quit"
@@ -921,23 +1132,28 @@ while kill -0 "$APP_PID" >/dev/null 2>&1; do
     log "ClipAnchor process did not exit in time"
     exit 1
   fi
-  sleep 0.25
+  /usr/bin/sleep 0.25
 done
 
-ACTUAL_HASH="$(sha256sum "$PACKAGE_PATH" | cut -d ' ' -f 1)"
-[ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || exit 1
+[ -f "$PACKAGE_PATH" ] && [ ! -L "$PACKAGE_PATH" ] || exit 1
+STAGE_DIR="$(/usr/bin/mktemp -d "${{PACKAGE_PATH%/*}}/.install-XXXXXXXX")" || exit 1
+STAGED="$STAGE_DIR/clipanchor.$PACKAGE_KIND"
+/usr/bin/cp -- "$PACKAGE_PATH" "$STAGED" || exit 1
+ACTUAL_HASH="$(/usr/bin/sha256sum < "$STAGED")" || exit 1
+if [ "${{ACTUAL_HASH%% *}}" != "$EXPECTED_HASH" ]; then
+  log "Linux update package digest mismatch"
+  exit 1
+fi
 
 if [ "$PACKAGE_KIND" = "deb" ]; then
   log "installing DEB package"
-  pkexec /usr/bin/dpkg -i "$PACKAGE_PATH" >> "$LOG_FILE" 2>&1 || exit 1
-else
-  RPM_BIN="$(command -v rpm 2>/dev/null || true)"
-  if [ -z "$RPM_BIN" ]; then
-    log "rpm command was not found"
-    exit 1
-  fi
+  /usr/bin/pkexec /usr/bin/dpkg --refuse-downgrade -i "$STAGED" >> "$LOG_FILE" 2>&1 || exit 1
+elif [ "$PACKAGE_KIND" = "rpm" ]; then
   log "installing RPM package"
-  pkexec "$RPM_BIN" -U --replacepkgs "$PACKAGE_PATH" >> "$LOG_FILE" 2>&1 || exit 1
+  /usr/bin/pkexec /usr/bin/rpm -U --noglob --nomanifest "$STAGED" >> "$LOG_FILE" 2>&1 || exit 1
+else
+  log "unsupported Linux package type"
+  exit 1
 fi
 # 包管理器成功退出还不足以证明新版可启动，必须收到指定路径进程的确认。
 # A successful package-manager exit does not prove the new app starts; require acknowledgement from the specified executable path.
@@ -946,9 +1162,9 @@ fi
 RESTARTED=true
 RESTART_INDEX=0
 while [ "$RESTART_INDEX" -lt 120 ]; do
-  if [ -f "$RESULT_FILE.started-$ATTEMPT_ID" ]; then INSTALL_OK=true; exit 0; fi
+  if [ -f "$RESULT_FILE.started-$ATTEMPT_ID" ] && [ ! -L "$RESULT_FILE.started-$ATTEMPT_ID" ]; then INSTALL_OK=true; exit 0; fi
   RESTART_INDEX=$((RESTART_INDEX + 1))
-  sleep 0.5
+  /usr/bin/sleep 0.5
 done
 RESTARTED=false
 exit 1

@@ -365,7 +365,8 @@ function MainApp({ route }) {
   }, [route.view]);
 
   useEffect(() => {
-    if (!updateDialogOpen || !['checking', 'downloading'].includes(updateStatus?.status)) return undefined;
+    const linuxHandoff = updateStatus?.status === 'installing' && updateStatus.message === 'linux_auto_install_started';
+    if (!updateDialogOpen || (!linuxHandoff && !['checking', 'downloading'].includes(updateStatus?.status))) return undefined;
     // 更新请求由后端后台线程执行，前端轮询状态文件是为了不阻塞 UI，同时让检查和下载阶段保持可见。
     // Update work runs in a backend thread; polling the status file keeps the UI responsive while checking and downloading stay visible.
     const timer = window.setInterval(async () => {
@@ -377,7 +378,7 @@ function MainApp({ route }) {
       }
     }, 900);
     return () => window.clearInterval(timer);
-  }, [updateDialogOpen, updateStatus?.status]);
+  }, [updateDialogOpen, updateStatus?.status, updateStatus?.message]);
 
   useEffect(() => {
     if (route.view === 'popup') return undefined;
@@ -483,7 +484,7 @@ function MainApp({ route }) {
     try {
       const status = await api.installDownloadedUpdate();
       setUpdateStatus(status);
-      setUpdateDialogOpen(false);
+      setUpdateDialogOpen(status?.status === 'update_failed');
     } catch (error) {
       console.error('ClipAnchor install handoff failed:', error);
       setUpdateStatus((current) => ({ ...(current || {}), status: 'update_failed', update_failed: true, attention_required: true, message: String(error) }));
