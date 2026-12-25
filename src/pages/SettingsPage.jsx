@@ -334,11 +334,13 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
     }
   }
 
+  function showCredentialError(error) {
+    showSettingsAlert(t('translationApiSettingsTitle'), t(String(error)) || t('credentialChangeFailed'), 'error');
+  }
+
   async function saveTranslationProvider(providerId) {
     const provider = getTranslationProvider(providerId);
-    if (credentialDraftRef.current) {
-      try { await saveTranslationApiKey(credentialDraftRef.current); } catch (_) { return null; }
-    }
+    if (credentialDraftRef.current && !(await saveTranslationApiKey(credentialDraftRef.current))) return null;
     credentialDraftRef.current = '';
     setTranslationApiKeyDraft('');
     return update({ translation_api_provider: provider.id });
@@ -349,7 +351,7 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
       for (const provider of settingsRef.current.credential_providers || []) {
         await enqueueMutation(async () => applySettings(await api.setTranslationCredential(provider, '')));
       }
-    } catch (error) { showSettingsAlert(t('translationApiSettingsTitle'), String(error), 'error'); return null; }
+    } catch (error) { showCredentialError(error); return null; }
     credentialDraftRef.current = '';
     setTranslationApiKeyDraft('');
     return update({ translation_api_provider: defaultTranslationProvider });
@@ -369,8 +371,8 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
       }
       return saved;
     } catch (error) {
-      showSettingsAlert(t('translationApiSettingsTitle'), String(error), 'error');
-      throw error;
+      showCredentialError(error);
+      return null;
     }
   }
 
@@ -382,7 +384,7 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
       setTranslationApiKeyDraft('');
       return saved;
     } catch (error) {
-      showSettingsAlert(t('translationApiSettingsTitle'), String(error), 'error');
+      showCredentialError(error);
       return null;
     }
   }
@@ -588,7 +590,10 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
 
     const effectiveProvider = getTranslationProvider(settings.translation_api_provider, settings.translation_api_url);
     if (effectiveProvider.supportsApiKey && credentialDraftRef.current.trim()) {
-      await saveTranslationApiKey(credentialDraftRef.current);
+      if (!(await saveTranslationApiKey(credentialDraftRef.current))) {
+        setLanguageGenerationState((current) => ({ ...current, busy: false }));
+        return false;
+      }
     }
 
     const reference = getReferenceMessages('en');

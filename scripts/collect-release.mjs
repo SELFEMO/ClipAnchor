@@ -169,7 +169,7 @@ function unpackDeb(file, dir, version, cpu) {
   if (meta.Package !== 'clip-anchor' || meta.Version !== version || meta.Architecture !== cpu.deb ||
       !meta.Maintainer?.trim() || !/^[1-9]\d*$/.test(meta['Installed-Size']) ||
       deps.some((dep) => dep.includes('/')) ||
-      !['libgtk-3-0', 'libwebkit2gtk-4.1-0', 'libayatana-appindicator3-1'].every((dep) => deps.includes(dep))) {
+      !['libgtk-3-0', 'libwebkit2gtk-4.1-0', 'libayatana-appindicator3-1', 'libsecret-tools'].every((dep) => deps.includes(dep))) {
     throw new Error(`Unexpected DEB metadata:\n${fields}`);
   }
   verifyManifest(inspect('dpkg-deb', ['--contents', file]), payload);
@@ -194,7 +194,9 @@ function unpackRpm(file, dir, version, cpu) {
   console.log(check, check.endsWith(' signatures OK') ? '(signed)' : '(no verified signature)');
   const identity = query('--qf', '%{NAME} %{VERSION} %{RELEASE} %{ARCH}');
   const deps = query('--requires').trimEnd().split('\n');
-  if (identity !== `clip-anchor ${version} 1 ${cpu.rpm}` || deps.some((dep) => dep.includes('/')) ||
+  const secretTool = '/usr/bin/secret-tool';
+  if (identity !== `clip-anchor ${version} 1 ${cpu.rpm}` || !deps.includes(secretTool) ||
+      deps.some((dep) => dep.includes('/') && dep !== secretTool) ||
       !['libgtk-3.so.0', 'libwebkit2gtk-4.1.so.0', 'libayatana-appindicator3.so.1'].every((lib) => deps.includes(lib + '()(64bit)'))) {
     throw new Error(`Unexpected RPM metadata: ${identity}, Requires: ${deps}`);
   }

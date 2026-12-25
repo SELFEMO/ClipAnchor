@@ -135,11 +135,11 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
 
 #[tauri::command]
 pub fn set_translation_credential(provider: String, value: String, window: tauri::WebviewWindow, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    if window.label() != "main" { return Err("Credentials may only be changed from the main window".into()); }
-    if !matches!(provider.as_str(), "uapis" | "mymemory") { return Err("Unknown translation provider".into()); }
-    if value.len() > 4096 { return Err("Translation credential is too long".into()); }
-    let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
-    let mut guard = state.settings.lock().map_err(|error| error.to_string())?;
+    if window.label() != "main" { return Err("credentialMainWindowOnly".into()); }
+    if !matches!(provider.as_str(), "uapis" | "mymemory") { return Err("translationApiInvalid".into()); }
+    if value.len() > 4096 { return Err("credentialTooLong".into()); }
+    let _storage = state.storage_lock.lock().map_err(|_| "credentialChangeFailed")?;
+    let mut guard = state.settings.lock().map_err(|_| "credentialChangeFailed")?;
     let mut next = guard.clone();
     if value.trim().is_empty() { next.translation_api_keys.remove(&provider); }
     else { next.translation_api_keys.insert(provider, value.trim().to_string()); }
@@ -148,7 +148,7 @@ pub fn set_translation_credential(provider: String, value: String, window: tauri
     // When secure storage is unavailable retain an explicit session credential rather than writing secrets to settings or error details.
     next.credential_warning = match crate::secrets::save_translation_keys(&state.paths, &next.translation_api_keys) {
         Ok(()) => String::new(),
-        Err(_) => "Secure credential storage is unavailable; this change is available for this session only.".into(),
+        Err(reason) => reason.into(),
     };
     settings::normalize_translation_settings(&mut next, false);
     settings::refresh_credential_metadata(&mut next);
@@ -156,7 +156,7 @@ pub fn set_translation_credential(provider: String, value: String, window: tauri
         // 安全存储已验证成功后再移除旧配置中的明文，迁移失败时原始凭据仍可恢复。
         // Remove plaintext from legacy settings only after secure storage verifies successfully, preserving recovery when migration fails.
         if let Err(_) = settings::save(&state.paths, &next) {
-            next.credential_warning = "Credentials were saved securely, but legacy settings cleanup could not complete.".into();
+            next.credential_warning = crate::secrets::CLEANUP_FAILED.into();
         }
     }
     next.settings_epoch = guard.settings_epoch.saturating_add(1);

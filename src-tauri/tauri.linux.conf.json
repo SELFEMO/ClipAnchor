@@ -3,6 +3,14 @@
     "targets": [
       "deb",
       "rpm"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "depends": ["libsecret-tools"]
+      },
+      "rpm": {
+        "depends": ["/usr/bin/secret-tool"]
+      }
+    }
   }
 }

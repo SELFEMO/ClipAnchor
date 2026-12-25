@@ -41,7 +41,7 @@ v2.0.1 开发版的两条双架构构建命令均已成功执行。本轮 `npm r
 | macOS | ARM64 | 本地已成功构建 APP 和 DMG。 | 此前已在 Apple Silicon 上通过 APP/DMG 运行冒烟测试。 |
 | macOS | x64 | 本地已成功构建 APP 和 DMG。`release-v1.0.2` 已发布 Intel DMG。 | Intel Mac 真机待验证。 |
 
-此前，v2.0.1 的两个 Linux 架构均已通过 DEB、RPM 和便携目录的离线完整性及架构检查。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
+本地重新构建的四个 v2.0.1 Linux 安装包均已通过离线检查，确认了包完整性、ELF 架构和 `secret-tool` 强制依赖声明。两个架构的便携目录此前已通过完整性及架构检查。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
 
 这些产物仍需在对应目标系统上验证安装、桌面运行、应用内升级和卸载。macOS 和 Linux 还需验证通过 Homebrew Tap 安装的流程。
 
@@ -90,6 +90,19 @@ ClipAnchor 面向使用 glibc 的 GNU/Linux。在目标机器上运行 `uname -m
 
 **兼容性。** 在 Ubuntu 26.04.1 LTS（glibc 2.43）上构建的两个 v2.0.1 主程序均需要 `GLIBC_2.39` 符号版本，旧系统可能无法加载。目前尚未确定各发行版的最低支持版本。面向旧系统构建时请参考 [Tauri 构建环境选择说明](https://v2.tauri.app/distribute/debian/)。
 
+#### Linux 翻译密钥
+
+要在重启后继续使用翻译 API 密钥，ClipAnchor 需要 [`secret-tool`](https://manpages.ubuntu.com/manpages/resolute/man1/secret-tool.1.html)，并通过当前桌面会话的 Secret Service 访问已解锁的密钥环。重新构建的 x64 和 ARM64 安装包均已声明强制依赖，DEB 的 `Depends` 包含 `libsecret-tools`，RPM 的 `Requires` 包含 `/usr/bin/secret-tool`。APT 和 DNF 可从已启用的软件源解析这些依赖。
+
+若旧版提示“Stored credentials are unavailable”，请先按下表前两项排查，保留原有设置和密钥环。
+
+| 提示 | 处理方法 |
+|---|---|
+| 找不到或无法运行 `secret-tool` | 运行 `command -v secret-tool` 并检查文件是否可执行。若缺失，Debian 或 Ubuntu 用户可执行 `sudo apt install libsecret-tools`。使用 DNF 时，先用 [`dnf provides /usr/bin/secret-tool`](https://dnf.readthedocs.io/en/latest/command_ref.html#provides-command) 查询提供该命令的软件包，再安装对应软件包。完成后重启 ClipAnchor。 |
+| Secret Service 不可用、密钥环已锁定或请求超时 | 检查当前桌面会话的密钥环服务，处理待确认的解锁请求并重启 ClipAnchor。若提示更改仅在本次会话中有效，恢复访问后请重新输入密钥。 |
+| 凭据无法读取、数据损坏或保存校验失败 | 保留原始数据，检查密钥环和[当前数据目录](#数据位置)的访问权限后再试。校验失败时，尚不能确认密钥是否已保存。 |
+| 旧凭据清理未完成 | ClipAnchor 已验证密钥保存成功，但可能仍有旧凭据文件。请妥善保管这些文件，不要将其附在日志或问题反馈中。 |
+
 ### macOS 首次启动
 
 新构建采用 Ad-hoc 签名，尚无 Developer ID 签名及 Apple 官方公证。Cask 会保留系统隔离属性。
@@ -112,7 +125,7 @@ ClipAnchor 面向使用 glibc 的 GNU/Linux。在目标机器上运行 `uname -m
 也可先执行 `brew tap selfemo/tap` 注册仓库。使用完整名称安装时，Homebrew 只信任该安装项。如需[显式授予信任](https://docs.brew.sh/Tap-Trust)，macOS 使用 `brew trust --cask selfemo/tap/clipanchor`，Linux 使用 `brew trust --formula selfemo/tap/clipanchor`。
 
 - **macOS** — Intel 安装需要统一 Tap 中的双架构 Cask。如果配方仍仅列出 ARM64，请先使用 Intel DMG。普通卸载会保留用户数据，使用 `--zap` 则会清理应用数据和登录相关文件。
-- **Linux** — 安装前请检查上方链接中的 Formula 是否列出本机架构。[配方模板](.github/homebrew/formula.rb.in)按 CPU 选取 x64 或 ARM64 DEB，并核对程序架构。两个架构的可用性和版本可能不同。解包需要 `ar` 和 `tar`。启动前请安装 `libwebkit2gtk-4.1-0`、`libgtk-3-0` 和 `libayatana-appindicator3-1` 或发行版对应的等价库。
+- **Linux** — 安装前请检查上方链接中的 Formula 是否列出本机架构。[配方模板](.github/homebrew/formula.rb.in)按 CPU 选取 x64 或 ARM64 DEB，并核对程序架构。两个架构的可用性和版本可能不同。配方使用 `ar` 和 `tar` 直接解包，APT 不会自动安装 DEB 声明的依赖。启动前请安装 `libwebkit2gtk-4.1-0`、`libgtk-3-0` 和 `libayatana-appindicator3-1` 或发行版对应的等价库。需要保存翻译密钥时，还请检查 [`secret-tool` 和 Secret Service](#linux-翻译密钥)。
 
 #### 从 selfemo/clipanchor 切换
 
@@ -292,7 +305,7 @@ npm run clean && npm install --registry=https://registry.npmmirror.com && npm ru
 
 此命令只清理一次、安装一次 npm 依赖，先构建并收集 x64，再构建并收集 ARM64。依赖已就绪时，直接执行 `npm run desktop:build:linux:all` 即可再次构建两个架构，无需清理。任一步失败即停止。ARM64 构建失败时，已完成的 x64 包仍保留在 `release/`。清理步骤保留两个锁文件、`.cache/linux-arm64/` 和 `release/`。
 
-每个架构必须为当前 Cargo 版本新生成一个 DEB 和一个 RPM。收集脚本检查包元数据、文件清单、权限、图标、桌面入口和包内 ELF。包内主程序与 Cargo 原件之间只允许存在 Tauri 写入的包型标记差异。`release/` 可能留有历史文件，请按本轮日志中的 SHA-256 确认[四个产物](#构建产物命名)。
+每个架构必须为当前 Cargo 版本新生成一个 DEB 和一个 RPM。[收集脚本](scripts/collect-release.mjs)检查包元数据、文件清单、权限、图标、桌面入口和包内 ELF。缺少 [`secret-tool` 运行时依赖声明](#linux-翻译密钥)的安装包会被拒绝。仅构建和离线检查安装包时，宿主机无需安装 `secret-tool`。包内主程序与 Cargo 原件之间只允许存在 Tauri 写入的包型标记差异。`release/` 可能留有历史文件，请按本轮日志中的 SHA-256 确认[四个产物](#构建产物命名)。
 
 ##### Linux 构建排错
 
@@ -324,7 +337,7 @@ sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu
 
 输出目录分别为 `release/portable/ClipAnchor_Linux_x64/` 和 `release/portable/ClipAnchor_Linux_arm64/`。若使用 `npm run desktop:build` 构建本机架构，请执行不带目标的 `sh scripts/package-portable.sh`，从 `src-tauri/target/release/` 打包到 `portable/ClipAnchor/`。
 
-打包脚本核对主程序和随附 `.so` 库的架构，复制已有资源并新建空的 `data/` 目录。便携版仍需 [Linux 桌面运行库](#linux-安装包)。脚本拒绝覆盖已有目录。需要指定新目录时，可执行 `sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu release/portable/arm64-next`。
+打包脚本核对主程序和随附 `.so` 库的架构，复制已有资源并新建空的 `data/` 目录。目标系统仍需提供 [Linux 桌面运行库](#linux-安装包)，持久保存翻译密钥还需要 [`secret-tool` 和 Secret Service](#linux-翻译密钥)。脚本拒绝覆盖已有目录。需要指定新目录时，可执行 `sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu release/portable/arm64-next`。
 
 #### Windows 安装包构建
 
@@ -596,6 +609,8 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 
 Linux 端会在 **立即更新** 时重新核对安装渠道、缓存文件名、校验收据、SHA-256 及软件包名称、版本和架构。用户确认后，安装助手再次校验暂存副本，仅通过 `pkexec` 提权执行 `dpkg` 或 `rpm`。助手以当前桌面用户身份重启 ClipAnchor，并等待目标程序确认启动。若缺少 `pkexec`，ClipAnchor 会请求 `xdg-open` 打开已校验的安装包并保持运行，请手动完成安装和重启。
 
+安装助手不会下载缺失的依赖。从旧版 Linux 系统包升级前，请先检查 [`secret-tool`](#linux-翻译密钥)。若缺少依赖，请使用 [APT 或 DNF](#linux-安装包) 安装已校验且架构、包型均与当前安装一致的软件包。
+
 ## 项目结构
 
 | 路径 | 作用 |
@@ -692,6 +707,6 @@ ClipAnchor 使用 Apache License 2.0 许可证。完整许可证正文见根目�
 - 暂停期间的剪贴板变化会跳过。恢复时重新建立基线，只捕获之后的新复制操作。
 - 关闭历史服务时，弹窗编辑仅保留在临时内容中；主动收藏才保存最新内容。窗口置顶仅控制窗口持续显示。
 - 图片及缩略图在历史或活动弹窗仍引用时保留；最后一个引用移除后一起释放，清理失败会在维护或启动时重试。
-- 翻译凭据分别使用 Windows DPAPI、macOS Keychain、Linux Secret Service（需要 `secret-tool`）。安全存储不可用时，界面明确提示仅会话有效；普通设置和弹窗事件不包含密钥。
+- 翻译凭据分别使用 Windows DPAPI、macOS Keychain 或 [Linux Secret Service](#linux-翻译密钥)。ClipAnchor 在安全写入密钥后会读回并校验，验证成功后才清理旧凭据文件。界面会区分仅本次会话有效、保存结果未能验证和旧凭据清理未完成。普通设置和弹窗事件不包含密钥。
 - JSON/CSV 历史导出保存元数据与资源路径，不内嵌跨设备图片备份。导入先验证全部记录及资源，再提交整个批次。
 - 自动安装前必须核对目标安装包的 GitHub SHA-256 摘要。摘要缺失、无效或下载内容不匹配时停止安装，并提供该版本的发布页。

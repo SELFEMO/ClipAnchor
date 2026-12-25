@@ -41,7 +41,7 @@ Both multi-architecture builds succeeded for the v2.0.1 development version. `np
 | macOS | ARM64 | Local APP and DMG builds succeeded. | Earlier APP/DMG runtime smoke tests passed on Apple Silicon. |
 | macOS | x64 | Local APP and DMG builds succeeded. `release-v1.0.2` included the Intel DMG. | Testing on an Intel Mac is pending. |
 
-Earlier offline checks confirmed the integrity and architecture of the v2.0.1 DEB, RPM and portable directory for both Linux targets. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
+All four locally rebuilt v2.0.1 Linux packages passed offline checks for integrity, ELF architecture and the required `secret-tool` dependency. Both portable directories passed earlier integrity and architecture checks. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
 
 Installation, desktop use, in-app upgrades and removal still need testing on each target for these builds. Installation through the Homebrew tap also needs verification on macOS and Linux.
 
@@ -90,6 +90,19 @@ Both packages install `/usr/bin/clipanchor` under the package name `clip-anchor`
 
 **Compatibility.** Both v2.0.1 executables built on Ubuntu 26.04.1 LTS (glibc 2.43) require the `GLIBC_2.39` symbol version. Older systems may fail to load them. No minimum distribution release has been verified. For older systems, follow [Tauri’s guidance on choosing a build environment](https://v2.tauri.app/distribute/debian/).
 
+#### Translation keys on Linux
+
+To save translation API keys across sessions, ClipAnchor uses [`secret-tool`](https://manpages.ubuntu.com/manpages/resolute/man1/secret-tool.1.html) and an unlocked keyring available through Secret Service in your desktop session. On both x64 and ARM64, the rebuilt DEBs declare `libsecret-tools` in `Depends` and the RPMs declare `/usr/bin/secret-tool` in `Requires`. APT and DNF can resolve these dependencies from enabled repositories.
+
+If an earlier build shows “Stored credentials are unavailable”, start with the first two checks below. Keep your settings and keyring intact.
+
+| Warning | What to do |
+|---|---|
+| `secret-tool` missing or unable to start | Run `command -v secret-tool` and check that the file is executable. If missing, run `sudo apt install libsecret-tools` on Debian or Ubuntu. On systems with DNF, use [`dnf provides /usr/bin/secret-tool`](https://dnf.readthedocs.io/en/latest/command_ref.html#provides-command) and install the matching package. Restart ClipAnchor. |
+| Secret Service unavailable, keyring locked or request timed out | Check the keyring service in your desktop session, respond to any unlock prompt and restart ClipAnchor. If the app reports session-only changes, enter the key again after access is restored. |
+| Credentials unreadable or damaged, or save verification failed | Keep the original data. Check access to the keyring and the [active data folder](#data-location) before retrying. A failed verification leaves the save result uncertain. |
+| Cleanup incomplete | ClipAnchor verified the saved keys, but old credential files may remain. Protect those files and keep them out of logs and support requests. |
+
 ### First launch on macOS
 
 New builds use Ad-hoc signing. They have no Developer ID signature or Apple notarization. The Cask preserves quarantine.
@@ -112,7 +125,7 @@ New builds use Ad-hoc signing. They have no Developer ID signature or Apple nota
 You can register the tap first with `brew tap selfemo/tap`. Installing by full name trusts just that item. To grant [explicit trust](https://docs.brew.sh/Tap-Trust), use `brew trust --cask selfemo/tap/clipanchor` on macOS or `brew trust --formula selfemo/tap/clipanchor` on Linux.
 
 - **macOS** — Intel support requires a Cask that lists both architectures. If the tap still lists only ARM64, use the Intel DMG. A normal uninstall keeps user data. `--zap` also removes the app’s data and login files.
-- **Linux** — Check the linked Formula for your CPU before installing. The [Formula template](.github/homebrew/formula.rb.in) selects the matching x64 or ARM64 DEB and verifies the executable’s architecture. Availability and version can differ by CPU. The Formula uses `ar` and `tar` to unpack the DEB. Install `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `libayatana-appindicator3-1` or their distribution equivalents before launching.
+- **Linux** — Check the linked Formula for your CPU before installing. The [Formula template](.github/homebrew/formula.rb.in) selects the matching x64 or ARM64 DEB and verifies the executable’s architecture. Availability and version can differ by CPU. The Formula unpacks the DEB directly with `ar` and `tar`, so APT does not install its dependencies. Install `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `libayatana-appindicator3-1` or their distribution equivalents before launching. To save translation keys, also check [`secret-tool` and Secret Service](#translation-keys-on-linux).
 
 #### Moving from selfemo/clipanchor
 
@@ -292,7 +305,7 @@ npm run clean && npm install --registry=https://registry.npmmirror.com && npm ru
 
 The command cleans once, installs npm dependencies once, then builds and collects x64 followed by ARM64. With dependencies in place, `npm run desktop:build:linux:all` repeats both builds without cleaning. The first error stops the sequence. An ARM64 failure leaves the completed x64 packages in `release/`. Cleaning preserves both lockfiles, `.cache/linux-arm64/` and `release/`.
 
-For each architecture the collector requires one new DEB and one new RPM for the Cargo version. It checks package metadata, file lists, permissions, icons, desktop entries and the ELF in each package. The only permitted difference from the Cargo executable is Tauri’s package type marker. Use the SHA-256 values printed for this run to identify the [four output files](#release-artifact-names). Older files can remain in `release/`.
+For each architecture the [collector](scripts/collect-release.mjs) requires one new DEB and one new RPM for the Cargo version. It checks package metadata, file lists, permissions, icons, desktop entries and the ELF in each package. It rejects packages missing the [`secret-tool` runtime dependency](#translation-keys-on-linux). You can build and inspect the packages without installing `secret-tool` on the build host. The only permitted difference from the Cargo executable is Tauri’s package type marker. Use the SHA-256 values printed for this run to identify the [four output files](#release-artifact-names). Older files can remain in `release/`.
 
 ##### Troubleshooting Linux builds
 
@@ -324,7 +337,7 @@ sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu
 
 The outputs are `release/portable/ClipAnchor_Linux_x64/` and `release/portable/ClipAnchor_Linux_arm64/`. After a host build with `npm run desktop:build`, use `sh scripts/package-portable.sh` without a target to copy from `src-tauri/target/release/` into `portable/ClipAnchor/`.
 
-The packager checks the executable and any bundled `.so` files against the target architecture, copies available resources and creates an empty `data/`. The [Linux desktop libraries](#linux-packages) are still required. The packager refuses to overwrite an existing output directory. To choose a fresh directory, run a command such as `sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu release/portable/arm64-next`.
+The packager checks the executable and any bundled `.so` files against the target architecture, copies available resources and creates an empty `data/`. The destination system must provide the [Linux desktop libraries](#linux-packages) and, for persistent translation keys, [`secret-tool` and Secret Service](#translation-keys-on-linux). The packager refuses to overwrite an existing output directory. To choose a fresh directory, run a command such as `sh scripts/package-portable.sh --target aarch64-unknown-linux-gnu release/portable/arm64-next`.
 
 #### Build Windows installers
 
@@ -596,6 +609,8 @@ ClipAnchor caches packages in `updates/` under the [active data directory](#data
 
 On Linux, **Install now** rechecks the channel, cache filename, receipt, SHA-256 and package name, version and architecture. After you confirm, the helper checks the staged copy and uses `pkexec` only for `dpkg` or `rpm`. It restarts ClipAnchor as your desktop user and waits for the target executable to confirm startup. Without `pkexec`, ClipAnchor asks `xdg-open` to open the verified package and stays open. Complete the installation and restart manually.
 
+The helper does not download missing dependencies. When upgrading an older Linux package, check [`secret-tool`](#translation-keys-on-linux) first. If a dependency is missing, use [APT or DNF](#linux-packages) with the verified package for the same architecture and format.
+
 ## Project layout
 
 | Path | Purpose |
@@ -692,6 +707,6 @@ ClipAnchor is licensed under the Apache License 2.0. See the root [`LICENSE`](LI
 - Pausing skips clipboard changes made while paused. Resuming establishes a fresh baseline; only subsequent copy actions are captured.
 - With history disabled, popup edits stay temporary. Explicitly favoriting a popup saves its latest content; pinning a window only keeps that window visible.
 - Clipboard images and their previews are retained while referenced by history or an open popup. Removing the last reference releases both files; failed cleanup is retried during maintenance/startup.
-- Translation credentials use Windows DPAPI, macOS Keychain, or Linux Secret Service (`secret-tool`). If secure storage is unavailable, the interface reports session-only credentials; ordinary settings and popup events never contain keys.
+- Translation credentials use Windows DPAPI, macOS Keychain or [Linux Secret Service](#translation-keys-on-linux). ClipAnchor reads back and verifies securely saved keys before removing legacy credential files. Warnings distinguish session-only changes, unverified saves and incomplete cleanup. Ordinary settings and popup events never contain keys.
 - JSON/CSV history exports contain metadata and resource paths, not an embedded cross-device image backup. Import validates all rows and referenced resources before committing the batch.
 - Automatic installation requires the exact installer’s GitHub SHA-256 digest. A missing or invalid digest or a mismatched download stops installation and leaves the release page available.

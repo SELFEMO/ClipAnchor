@@ -1,24 +1,33 @@
 use crate::paths::DataPaths;
 use std::{collections::HashMap, fs};
 
-fn parse_keys(bytes: &[u8]) -> Result<HashMap<String, String>, String> {
+type CredentialResult<T> = Result<T, &'static str>;
+
+const INVALID_DATA: &str = "credentialDataInvalid";
+const LEGACY_READ_FAILED: &str = "credentialLegacyReadFailed";
+const VERIFY_FAILED: &str = "credentialVerificationFailed";
+pub(crate) const CLEANUP_FAILED: &str = "credentialCleanupFailed";
+#[cfg(not(target_os = "linux"))]
+const STORAGE_UNAVAILABLE: &str = "credentialStorageUnavailable";
+
+fn parse_keys(bytes: &[u8]) -> CredentialResult<HashMap<String, String>> {
     let keys: HashMap<String, String> = serde_json::from_slice(bytes)
-        .map_err(|_| "Stored translation credentials are damaged".to_string())?;
+        .map_err(|_| INVALID_DATA)?;
     if keys.iter().any(|(provider, value)| !matches!(provider.as_str(), "uapis" | "mymemory") || value.len() > 4096) {
-        return Err("Stored credentials contain an unsupported provider or oversized value".into());
+        return Err(INVALID_DATA);
     }
     Ok(keys.into_iter().filter(|(_, value)| !value.trim().is_empty()).collect())
 }
 
-fn legacy_settings_files(paths: &DataPaths) -> Result<Vec<std::path::PathBuf>, String> {
+fn legacy_settings_files(paths: &DataPaths) -> CredentialResult<Vec<std::path::PathBuf>> {
     if !paths.data.exists() { return Ok(Vec::new()); }
     let mut files = Vec::new();
-    for entry in fs::read_dir(&paths.data).map_err(|_| "Legacy credential sources could not be listed")? {
-        let entry = entry.map_err(|_| "Legacy credential source could not be inspected")?;
+    for entry in fs::read_dir(&paths.data).map_err(|_| LEGACY_READ_FAILED)? {
+        let entry = entry.map_err(|_| LEGACY_READ_FAILED)?;
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("settings-legacy-credentials-") && name.ends_with(".json") {
-            if !entry.file_type().map_err(|_| "Legacy credential source could not be inspected")?.is_file() {
-                return Err("Legacy credential source must be a regular file".into());
+            if !entry.file_type().map_err(|_| LEGACY_READ_FAILED)?.is_file() {
+                return Err(LEGACY_READ_FAILED);
             }
             files.push(entry.path());
         }
@@ -27,34 +36,40 @@ fn legacy_settings_files(paths: &DataPaths) -> Result<Vec<std::path::PathBuf>, S
     Ok(files)
 }
 
-pub fn load_legacy_translation_keys(paths: &DataPaths) -> Result<HashMap<String, String>, String> {
+pub fn load_legacy_translation_keys(paths: &DataPaths) -> CredentialResult<HashMap<String, String>> {
     let mut keys = HashMap::new();
     // 原配置的恢复副本不是新凭据的明文存储；只用于安全服务恢复后的完整迁移。
     // Recovery copies of original settings are not plaintext storage for new credentials; they allow complete migration when secure services recover.
     for path in legacy_settings_files(paths)? {
-        let bytes = fs::read(path).map_err(|_| "Legacy settings could not be read")?;
-        let mut settings: crate::models::AppSettings = serde_json::from_slice(&bytes).map_err(|_| "Legacy settings credentials are damaged")?;
+        let bytes = fs::read(path).map_err(|_| LEGACY_READ_FAILED)?;
+        let mut settings: crate::models::AppSettings = serde_json::from_slice(&bytes).map_err(|_| INVALID_DATA)?;
         crate::settings::normalize_translation_settings(&mut settings, false);
-        let json = serde_json::to_vec(&settings.translation_api_keys).map_err(|_| "Legacy settings credentials could not be read")?;
+        let json = serde_json::to_vec(&settings.translation_api_keys).map_err(|_| INVALID_DATA)?;
         keys.extend(parse_keys(&json)?);
     }
     let path = paths.data.join("translation-keys.json");
     if path.exists() {
-        keys.extend(parse_keys(&fs::read(path).map_err(|_| "Legacy credentials could not be read".to_string())?)?);
+        keys.extend(parse_keys(&fs::read(path).map_err(|_| LEGACY_READ_FAILED)?)?);
     }
     Ok(keys)
 }
 
-pub fn load_translation_keys(paths: &DataPaths) -> Result<HashMap<String, String>, String> {
+fn read_protected(paths: &DataPaths) -> CredentialResult<Option<Vec<u8>>> {
     #[cfg(target_os = "windows")]
-    let protected = {
+    {
         let path = paths.data.join("translation-keys.dpapi");
-        if path.exists() {
-            Some(dpapi_unprotect(&fs::read(path).map_err(|_| "Protected credentials could not be read".to_string())?)?)
-        } else { None }
-    };
-    #[cfg(not(target_os = "windows"))]
-    let protected = native_store::read(paths)?;
+        if !path.exists() { return Ok(None); }
+        let bytes = fs::read(path).map_err(|_| STORAGE_UNAVAILABLE)?;
+        dpapi_unprotect(&bytes).map(Some).map_err(|_| STORAGE_UNAVAILABLE)
+    }
+    #[cfg(target_os = "linux")]
+    { native_store::read(paths) }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    { native_store::read(paths).map_err(|_| STORAGE_UNAVAILABLE) }
+}
+
+pub fn load_translation_keys(paths: &DataPaths) -> CredentialResult<HashMap<String, String>> {
+    let protected = read_protected(paths)?;
     let mut keys = match protected { Some(bytes) => parse_keys(&bytes)?, None => HashMap::new() };
     let legacy = load_legacy_translation_keys(paths)?;
     if !legacy.is_empty() {
@@ -66,28 +81,27 @@ pub fn load_translation_keys(paths: &DataPaths) -> Result<HashMap<String, String
     Ok(keys)
 }
 
-pub fn save_translation_keys(paths: &DataPaths, keys: &HashMap<String, String>) -> Result<(), String> {
+pub fn save_translation_keys(paths: &DataPaths, keys: &HashMap<String, String>) -> CredentialResult<()> {
     let filtered: HashMap<String, String> = keys.iter().filter(|(_, value)| !value.trim().is_empty())
         .map(|(key, value)| (key.clone(), value.clone())).collect();
-    if filtered.iter().any(|(provider, value)| !matches!(provider.as_str(), "uapis" | "mymemory") || value.len() > 4096) { return Err("Invalid credential provider or size".into()); }
-    let json = serde_json::to_vec(&filtered).map_err(|_| "Credentials could not be encoded".to_string())?;
+    if filtered.iter().any(|(provider, value)| !matches!(provider.as_str(), "uapis" | "mymemory") || value.len() > 4096) { return Err(INVALID_DATA); }
+    let json = serde_json::to_vec(&filtered).map_err(|_| INVALID_DATA)?;
     #[cfg(target_os = "windows")]
     {
         let path = paths.data.join("translation-keys.dpapi");
-        crate::atomic_file::write(&path, &dpapi_protect(&json)?)?;
-        let verified = dpapi_unprotect(&fs::read(&path).map_err(|_| "Credentials could not be verified".to_string())?)?;
-        if parse_keys(&verified)? != filtered { return Err("Credential verification failed".into()); }
+        let protected = dpapi_protect(&json).map_err(|_| STORAGE_UNAVAILABLE)?;
+        crate::atomic_file::write(&path, &protected).map_err(|_| STORAGE_UNAVAILABLE)?;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        native_store::write(paths, &json)?;
-        let verified = native_store::read(paths)?.ok_or("Credentials could not be verified")?;
-        if parse_keys(&verified)? != filtered { return Err("Credential verification failed".into()); }
-    }
+    #[cfg(target_os = "linux")]
+    native_store::write(paths, &json)?;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    native_store::write(paths, &json).map_err(|_| STORAGE_UNAVAILABLE)?;
+    let verified = read_protected(paths).map_err(|_| VERIFY_FAILED)?.ok_or(VERIFY_FAILED)?;
+    if parse_keys(&verified).map_err(|_| VERIFY_FAILED)? != filtered { return Err(VERIFY_FAILED); }
     let legacy = paths.data.join("translation-keys.json");
-    if legacy.exists() { fs::remove_file(legacy).map_err(|_| "Secure credentials saved, but legacy plaintext could not be removed".to_string())?; }
-    for original in legacy_settings_files(paths)? {
-        fs::remove_file(original).map_err(|_| "Secure credentials saved, but a legacy recovery source could not be removed")?;
+    if legacy.exists() { fs::remove_file(legacy).map_err(|_| CLEANUP_FAILED)?; }
+    for original in legacy_settings_files(paths).map_err(|_| CLEANUP_FAILED)? {
+        fs::remove_file(original).map_err(|_| CLEANUP_FAILED)?;
     }
     Ok(())
 }
@@ -104,47 +118,83 @@ fn profile_key(paths: &DataPaths) -> String {
 #[cfg(target_os = "linux")]
 mod native_store {
     use super::*;
+    use gtk::{gio, glib::{self, StaticVariantType, ToVariant, variant::ObjectPath}};
     use std::{io::{Read, Write}, process::{Command, Stdio}, thread, time::{Duration, Instant}};
 
-    fn invoke(paths: &DataPaths, operation: &str, input: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const TIMED_OUT: &str = "credentialServiceTimeout";
+    const UNAVAILABLE: &str = "credentialServiceUnavailable";
+    const TOOL_FAILED: &str = "credentialToolFailed";
+
+    fn check_lookup(profile: &str, remaining: Duration, silent: bool) -> CredentialResult<Option<Vec<u8>>> {
+        // 取消解锁和没有匹配项都可能静默返回 1，只查询当前配置的锁定状态。
+        // A cancelled unlock and an absent key can both produce a silent exit 1. Search only this profile's metadata.
+        let attributes = HashMap::from([("application", "ClipAnchor"), ("profile", profile)]);
+        let service = std::env::var("SECRET_SERVICE_BUS_NAME").unwrap_or_else(|_| "org.freedesktop.secrets".into());
+        let search = async {
+            let bus = gio::bus_get_future(gio::BusType::Session).await?;
+            let reply_type = <(Vec<ObjectPath>, Vec<ObjectPath>)>::static_variant_type();
+            bus.call_future(
+                Some(&service), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems",
+                Some(&(attributes,).to_variant()), Some(&reply_type), gio::DBusCallFlags::NO_AUTO_START, -1,
+            ).await
+        };
+        let result = glib::MainContext::new().block_on(glib::future_with_timeout(remaining, search))
+            .map_err(|_| TIMED_OUT)?.map_err(|_| UNAVAILABLE)?;
+        if result.child_value(0).n_children() > 0 { return Err("credentialReadFailed"); }
+        if result.child_value(1).n_children() > 0 { return Err("credentialKeyringLocked"); }
+        if !silent { return Err(UNAVAILABLE); }
+        Ok(None)
+    }
+
+    fn invoke(paths: &DataPaths, operation: &str, input: Option<&[u8]>) -> CredentialResult<Option<Vec<u8>>> {
+        let profile = profile_key(paths);
         let mut command = Command::new("secret-tool");
         command.arg(operation);
         if operation == "store" { command.arg("--label=ClipAnchor translation credentials"); }
-        command.args(["application", "ClipAnchor", "profile", &profile_key(paths)])
+        command.args(["application", "ClipAnchor", "profile", &profile])
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped()).stderr(Stdio::piped());
         // 密钥从 stdin 传入而不是命令行；超时或服务不可用只返回分类错误，不泄露进程输出。
         // Pass secrets through stdin, never arguments; timeouts and service failures return categorized errors without leaking process output.
-        let mut child = command.spawn().map_err(|_| "Secret Service is unavailable; credentials are session-only".to_string())?;
+        let mut child = command.spawn().map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => "credentialToolMissing",
+            _ => TOOL_FAILED,
+        })?;
         let writer = if let Some(bytes) = input {
-            let mut stdin = child.stdin.take().ok_or("Secret Service input is unavailable")?;
+            let mut stdin = child.stdin.take().ok_or(TOOL_FAILED)?;
             let owned = bytes.to_vec();
             Some(thread::spawn(move || -> std::io::Result<()> { stdin.write_all(&owned)?; stdin.write_all(&[10]) }))
         } else { None };
-        let stdout = child.stdout.take().ok_or("Secret Service output is unavailable")?;
-        let stderr = child.stderr.take().ok_or("Secret Service diagnostics are unavailable")?;
+        let stdout = child.stdout.take().ok_or(TOOL_FAILED)?;
+        let stderr = child.stderr.take().ok_or(TOOL_FAILED)?;
         let reader = thread::spawn(move || { let mut bytes = Vec::new(); stdout.take(65536).read_to_end(&mut bytes).map(|_| bytes) });
-        let diagnostics = thread::spawn(move || { let mut bytes = Vec::new(); stderr.take(4096).read_to_end(&mut bytes).map(|_| bytes) });
+        let diagnostics = thread::spawn(move || std::io::copy(&mut stderr.take(4096), &mut std::io::sink()));
         let started = Instant::now();
         loop {
-            if child.try_wait().map_err(|_| "Secret Service status failed".to_string())?.is_some() { break; }
-            if started.elapsed() > Duration::from_secs(10) {
+            if child.try_wait().map_err(|_| TOOL_FAILED)?.is_some() { break; }
+            if started.elapsed() > TIMEOUT {
                 let _ = child.kill(); let _ = child.wait();
-                return Err("Secret Service timed out; credentials are session-only".into());
+                return Err(TIMED_OUT);
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let status = child.wait().map_err(|_| "Secret Service response failed".to_string())?;
-        if let Some(writer) = writer { writer.join().map_err(|_| "Secret Service input failed".to_string())?.map_err(|_| "Secret Service input failed".to_string())?; }
-        let stdout = reader.join().map_err(|_| "Secret Service output failed".to_string())?.map_err(|_| "Secret Service output failed".to_string())?;
-        let stderr = diagnostics.join().map_err(|_| "Secret Service diagnostics failed".to_string())?.map_err(|_| "Secret Service diagnostics failed".to_string())?;
+        let status = child.wait().map_err(|_| TOOL_FAILED)?;
+        if let Some(writer) = writer { writer.join().map_err(|_| TOOL_FAILED)?.map_err(|_| TOOL_FAILED)?; }
+        let stdout = reader.join().map_err(|_| TOOL_FAILED)?.map_err(|_| TOOL_FAILED)?;
+        let stderr_len = diagnostics.join().map_err(|_| TOOL_FAILED)?.map_err(|_| TOOL_FAILED)?;
         if status.success() { return Ok(Some(stdout)); }
-        if operation == "lookup" && status.code() == Some(1) && stderr.is_empty() { return Ok(None); }
-        Err("Secret Service is locked or unavailable; credentials are session-only".into())
+        if operation == "lookup" && status.code() == Some(1) && stdout.is_empty() {
+            if std::env::var_os("SECRET_BACKEND").is_some_and(|name| !name.is_empty() && name != "service") {
+                return if stderr_len == 0 { Ok(None) } else { Err(UNAVAILABLE) };
+            }
+            return check_lookup(&profile, TIMEOUT.saturating_sub(started.elapsed()), stderr_len == 0);
+        }
+        Err(UNAVAILABLE)
     }
 
-    pub(super) fn read(paths: &DataPaths) -> Result<Option<Vec<u8>>, String> { invoke(paths, "lookup", None) }
-    pub(super) fn write(paths: &DataPaths, bytes: &[u8]) -> Result<(), String> { invoke(paths, "store", Some(bytes)).map(|_| ()) }
+    pub(super) fn read(paths: &DataPaths) -> CredentialResult<Option<Vec<u8>>> { invoke(paths, "lookup", None) }
+    pub(super) fn write(paths: &DataPaths, bytes: &[u8]) -> CredentialResult<()> { invoke(paths, "store", Some(bytes)).map(|_| ()) }
 }
 
 #[cfg(target_os = "macos")]

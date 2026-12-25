@@ -43,6 +43,13 @@ function RuntimeWarning({ children, error }) {
   );
 }
 
+function credentialWarning(t, settings) {
+  const reason = settings.credential_warning;
+  const message = t(reason) || t('credentialStorageUnavailable');
+  if (reason === 'credentialVerificationFailed' || reason === 'credentialCleanupFailed') return message;
+  return t(settings.credential_providers?.length ? 'credentialSessionActive' : 'credentialSessionOnly').replace('{reason}', message);
+}
+
 function updateDialogCopy(t, status) {
   const key = status?.status || 'checking';
   if (key === 'checking') {
@@ -575,7 +582,7 @@ function MainApp({ route }) {
         <section className="codex-main">
           <div className="content-surface">
             {(boot.startup_issues || []).map((issue, index) => <RuntimeWarning key={index}>{issue}</RuntimeWarning>)}
-            {boot.settings.credential_warning ? <RuntimeWarning>{boot.settings.credential_warning}</RuntimeWarning> : null}
+            {boot.settings.credential_warning ? <RuntimeWarning>{credentialWarning(t, boot.settings)}</RuntimeWarning> : null}
             {actionError ? <RuntimeWarning error>{actionError}</RuntimeWarning> : null}
             {tab !== 'settings' ? (
               <ClipboardPage

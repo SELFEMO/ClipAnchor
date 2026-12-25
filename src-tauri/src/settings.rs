@@ -138,23 +138,19 @@ pub fn load(paths: &DataPaths) -> Result<AppSettings, String> {
             if keys.is_empty() && !loaded.translation_api_keys.is_empty() {
                 match secrets::save_translation_keys(paths, &loaded.translation_api_keys) {
                     Ok(()) => { save(paths, &loaded)?; }
-                    Err(_) => { loaded.credential_warning = "Credentials could not be stored securely and are available for this session only.".into(); }
+                    Err(reason) => { loaded.credential_warning = reason.into(); }
                 }
             } else {
                 loaded.translation_api_keys = keys;
                 if has_legacy_keys { save(paths, &loaded)?; }
             }
         }
-        Err(_) => {
+        Err(reason) => {
             if let Ok(legacy) = secrets::load_legacy_translation_keys(paths) {
                 for (provider, value) in legacy { loaded.translation_api_keys.entry(provider).or_insert(value); }
             }
             if loaded.translation_api_keys.is_empty() { loaded.translation_api_key.clear(); }
-            loaded.credential_warning = if loaded.translation_api_keys.is_empty() {
-                "Stored credentials are unavailable. The original credential store has been preserved."
-            } else {
-                "Legacy credentials are available for this session only; original credential sources are preserved until secure migration completes."
-            }.into();
+            loaded.credential_warning = reason.into();
         }
     }
     normalize_translation_settings(&mut loaded, false);
