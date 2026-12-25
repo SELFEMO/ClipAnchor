@@ -178,7 +178,7 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
         let result = fs::read(paths.data.join(UPDATE_DIR).join("install-result.json"))
             .ok().and_then(|bytes| serde_json::from_slice::<InstallResult>(&bytes).ok());
         #[cfg(target_os = "linux")]
-        let target_process = attempt.as_ref().is_some_and(|attempt| {
+        let process_matches = attempt.as_ref().is_some_and(|attempt| {
             status.latest_version.as_deref() == Some(attempt.target_version.as_str())
                 && LinuxInstaller::current().is_ok_and(|installer| {
                     status.asset_name.as_deref() == Some(installer.asset)
@@ -186,9 +186,9 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
                 })
         });
         #[cfg(not(target_os = "linux"))]
-        let target_process = std::env::current_exe().ok().is_some_and(|executable| attempt.as_ref().is_some_and(|attempt| attempt_targets_executable(attempt, &executable)));
+        let process_matches = std::env::current_exe().ok().is_some_and(|executable| attempt.as_ref().is_some_and(|attempt| attempt_targets_executable(attempt, &executable)));
         if let Some(attempt) = attempt.as_ref() {
-            if target_process && !attempt.id.is_empty() && attempt.id.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
+            if process_matches && !attempt.id.is_empty() && attempt.id.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
                 && reached_version(&current_version(), &attempt.target_version)
             {
                 // 新进程确认目标版本已经启动，避免安装助手靠进程名误认另一个旧副本。
@@ -209,17 +209,19 @@ pub fn main_open_check(paths: &DataPaths) -> UpdateStatusPayload {
             .map(|path| Path::new(path).is_file())
             .unwrap_or(false);
         #[cfg(target_os = "linux")]
-        let package_still_present = package_still_present && target_process
+        let package_still_present = package_still_present && process_matches
             && status.latest_version.as_deref().is_some_and(|version| !reached_version(&current_version(), version));
         #[cfg(target_os = "linux")]
-        let target_process = target_process && matched.is_some();
+        let target_confirmed = process_matches && matched.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let target_confirmed = process_matches;
         let reconciled = reconcile_installing_status(
             status,
             &current_version(),
             matched.as_ref(),
             timed_out,
             package_still_present,
-            target_process,
+            target_confirmed,
         );
         if reconciled.status != "installing" {
             let _ = save_status(paths, &reconciled);
@@ -318,13 +320,35 @@ pub fn install_downloaded_update(app: &AppHandle, paths: &DataPaths) -> Result<U
         UPDATE_INSTALL_HANDOFF_STARTED.store(false, AtomicOrdering::Release);
         return Err("Wait for the update check to finish before installing".into());
     }
-    let result = install_downloaded_update_once(app, paths);
+    let status = read_status(paths);
+    #[cfg(target_os = "linux")]
+    let release = status.as_ref().and_then(|status| {
+        let tag = status.release_tag.as_deref()?;
+        let version = tag.strip_prefix("release-v")?;
+        (status.latest_version.as_deref() == Some(version)
+            && version_parts(version)? > version_parts(&current_version())?)
+            .then(|| (tag.to_owned(), version.to_owned()))
+    });
+    let result = status.ok_or_else(|| "No downloaded update is available".to_string()).and_then(|status| {
+        #[cfg(target_os = "linux")]
+        let expected_version = release.as_ref().map(|(_, version)| version.clone())
+            .ok_or("Linux update does not identify a newer stable release")?;
+        #[cfg(not(target_os = "linux"))]
+        let expected_version = status.latest_version.clone().unwrap_or_else(current_version);
+        install_downloaded_update_once(app, paths, status, expected_version)
+    });
     #[cfg(target_os = "linux")]
     let result = result.or_else(|error| {
         app_log::warn(paths, "update", format!("Linux install handoff refused: {error}"));
         let mut failed = failed_status("install", true, "update_install_failed");
         failed.current_version = Some(current_version());
         failed.attention_required = true;
+        if let Some((tag, version)) = release {
+            failed.update_available = true;
+            failed.asset_url = Some(format!("{}/tag/{tag}", update_trust::RELEASES_URL));
+            failed.release_tag = Some(tag);
+            failed.latest_version = Some(version);
+        }
         save_status(paths, &failed)?;
         Ok::<_, String>((failed, false))
     });
@@ -373,8 +397,7 @@ fn installation_target_executable() -> Result<PathBuf, String> {
     { Ok(executable) }
 }
 
-fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<(UpdateStatusPayload, bool), String> {
-    let mut status = read_status(paths).ok_or_else(|| "No downloaded update is available".to_string())?;
+fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths, mut status: UpdateStatusPayload, expected_version: String) -> Result<(UpdateStatusPayload, bool), String> {
     let local_path = status.downloaded_path.clone().unwrap_or_default();
     let expected_hash = status.package_sha256.clone().unwrap_or_default();
     let expected_url_fingerprint = status.asset_url_fingerprint.clone().unwrap_or_default();
@@ -418,12 +441,10 @@ fn install_downloaded_update_once(app: &AppHandle, paths: &DataPaths) -> Result<
     #[cfg(target_os = "linux")]
     let installer = LinuxInstaller::current()?;
     #[cfg(target_os = "linux")]
-    let expected_version = {
+    {
         let _ = app;
-        installer.verify_cache(paths, &status, &package, &recorded_url)?
-    };
-    #[cfg(not(target_os = "linux"))]
-    let expected_version = status.latest_version.clone().unwrap_or_else(current_version);
+        installer.verify_cache(paths, &status, &package, &recorded_url, &expected_version)?;
+    }
     let attempt = InstallAttempt {
         id: format!("{}-{}", Utc::now().timestamp_millis(), std::process::id()),
         target_version: expected_version.clone(),
@@ -569,11 +590,15 @@ fn perform_update_check(paths: &DataPaths, source: &str, interactive: bool) -> U
     status.message = Some("downloading_package".into());
     let _ = save_status(paths, &status);
 
-    let download = download_asset(paths, asset, published_hash).and_then(|(path, sha256)| {
+    let download = download_asset(paths, asset, published_hash).and_then(|(path, sha256, newly_downloaded)| {
         #[cfg(target_os = "linux")]
         installer.verify_package(&path, version)?;
         save_verified_download(&path, asset, &sha256)?;
-        prune_update_packages(&path)?;
+        if newly_downloaded {
+            if let Err(error) = prune_update_packages(&path) {
+                app_log::warn(paths, "update", format!("Cannot remove old update packages: {error}"));
+            }
+        }
         Ok((path, sha256))
     });
     match download {
@@ -699,7 +724,7 @@ fn published_installer_file_name(path: &Path) -> String {
     }
 }
 
-fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str) -> Result<(PathBuf, String), String> {
+fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str) -> Result<(PathBuf, String, bool), String> {
     // 缓存按资产 URL 指纹、服务端大小和 SHA-256 共同验证，是为了复用完整包，同时避免零字节、中断文件或被替换的安装包被当成可安装更新。
     // Cache reuse validates the asset URL fingerprint, server size, and SHA-256 so complete packages are reused while empty, interrupted, or swapped files cannot be treated as installable.
     let dir = paths.data.join(UPDATE_DIR);
@@ -717,7 +742,7 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str)
                 && asset.size.map(|expected| expected == target.metadata().map(|metadata| metadata.len()).unwrap_or(0)).unwrap_or(true);
             let hash_ok = expected_sha256.eq_ignore_ascii_case(&existing_hash);
             if size_ok && hash_ok {
-                return Ok((target, existing_hash));
+                return Ok((target, existing_hash, false));
             }
         }
         let _ = fs::remove_file(&target);
@@ -753,7 +778,7 @@ fn download_asset(paths: &DataPaths, asset: &GitHubAsset, expected_sha256: &str)
     // 先下载到临时文件再同目录重命名，是为了让状态文件永远不会引用只写了一半的安装包。
     // Downloading to a sibling temporary file before rename ensures the status file never points at a half-written installer.
     fs::rename(&partial, &target).map_err(|error| error.to_string())?;
-    Ok((target, sha256))
+    Ok((target, sha256, true))
 }
 
 fn save_verified_download(target: &Path, asset: &GitHubAsset, sha256: &str) -> Result<(), String> {
@@ -916,12 +941,8 @@ impl LinuxInstaller {
         }
     }
 
-    fn verify_cache(&self, paths: &DataPaths, status: &UpdateStatusPayload, package: &Path, url: &str) -> Result<String, String> {
-        let version = status.latest_version.as_deref().ok_or("Missing Linux update version")?;
-        let newer = version_parts(version).zip(version_parts(&current_version()))
-            .is_some_and(|(target, current)| target > current);
-        if !status.install_ready || !matches!(status.status.as_str(), "downloaded" | "update_failed")
-            || !newer || status.release_tag.as_deref().and_then(|tag| tag.strip_prefix("release-v")) != Some(version) {
+    fn verify_cache(&self, paths: &DataPaths, status: &UpdateStatusPayload, package: &Path, url: &str, version: &str) -> Result<(), String> {
+        if !status.install_ready || !matches!(status.status.as_str(), "downloaded" | "update_failed") {
             return Err("Linux update does not identify a newer stable release".into());
         }
         let expected = linux_update_directory(paths)?.join(update_asset_cache_name(url, self.asset));
@@ -933,8 +954,7 @@ impl LinuxInstaller {
         if size == 0 || status.downloaded_bytes != Some(size) || status.total_bytes.is_some_and(|total| total != size) {
             return Err("Linux update size does not match the download record".into());
         }
-        self.verify_package(package, version)?;
-        Ok(version.to_string())
+        self.verify_package(package, version)
     }
 
     fn verify_package(&self, path: &Path, version: &str) -> Result<(), String> {
@@ -1202,10 +1222,13 @@ fn install_windows_package_update(paths: &DataPaths, installer_path: &Path, expe
     fs::create_dir_all(&update_dir).map_err(|error| error.to_string())?;
     let script_path = update_dir.join("apply_windows_update.ps1");
     let log_path = win32_usable_path(&paths.logs.join("windows-update.log"));
-    let current_exe = win32_usable_path(&std::env::current_exe().map_err(|error| error.to_string())?);
+    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let portable = crate::paths::is_windows_portable(&paths.root)
+        && is_portable_windows_layout(&current_exe, &paths.data);
+    let current_exe = win32_usable_path(&current_exe);
     let portable_root = current_exe
         .parent()
-        .filter(|_| is_portable_windows_layout(&current_exe, &paths.data))
+        .filter(|_| portable)
         .map(Path::to_path_buf);
 
     fs::write(

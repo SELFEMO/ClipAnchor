@@ -58,7 +58,10 @@ function windowsArch() {
   if (targetTriple && !/^(x86_64|i686|aarch64)-pc-windows-msvc$/.test(targetTriple)) {
     throw new Error(`Unsupported Windows release target: ${targetTriple}`);
   }
-  const exe = path.join(path.dirname(bundleRoot), 'clipanchor.exe');
+  return readPeArch(path.join(path.dirname(bundleRoot), 'clipanchor.exe'), targetTriple && archFromTriple(targetTriple));
+}
+
+function readPeArch(exe, expected) {
   const image = fs.readFileSync(exe);
   const offset = image.length >= 64 ? image.readUInt32LE(0x3c) : 0;
   if (offset < 64 || offset + 6 > image.length || image.readUInt16LE(0) !== 0x5a4d || image.readUInt32LE(offset) !== 0x4550) {
@@ -66,7 +69,7 @@ function windowsArch() {
   }
   const machine = image.readUInt16LE(offset + 4);
   const cpu = { 0x8664: 'x64', 0x014c: 'x86', 0xaa64: 'arm64' }[machine];
-  if (!cpu || (targetTriple && cpu !== archFromTriple(targetTriple))) {
+  if (!cpu || (expected && cpu !== expected)) {
     throw new Error(`Unexpected PE machine 0x${machine.toString(16)} in ${exe}`);
   }
   return cpu;
@@ -266,7 +269,7 @@ function collectLinux() {
           throw new Error(`Unexpected icon: ${name}`);
         }
       }
-      const packaged = linuxElf(path.join(dir, executable), cpu);
+      const packaged = fs.readFileSync(path.join(dir, executable));
       expected.write(`__TAURI_BUNDLE_TYPE_VAR_${format.toUpperCase()}`, offset, 'ascii');
       if (!packaged.equals(expected)) throw new Error(`Bundled ${executable} differs from the expected Tauri-patched ELF`);
     }
@@ -290,26 +293,68 @@ function collectLinux() {
   }
 }
 
-let linuxStage = 'Linux target and installers';
-if (platform !== 'Linux') fs.mkdirSync(releaseDir, { recursive: true });
-let artifacts = [];
-if (platform === 'Windows') {
-  const versionPrefix = `ClipAnchor_${readCargoPackageVersion()}_`;
+function collectWindows() {
+  const version = readCargoPackageVersion();
+  const versionPrefix = `ClipAnchor_${version}_`;
   const prefix = versionPrefix + arch;
+  const languages = { 'en-US': '1033', 'zh-CN': '2052' };
   const expected = new Set([
     path.join(bundleRoot, 'nsis', `${prefix}-setup.exe`),
-    path.join(bundleRoot, 'msi', `${prefix}_en-US.msi`),
-    path.join(bundleRoot, 'msi', `${prefix}_zh-CN.msi`)
+    ...Object.keys(languages).map((locale) => path.join(bundleRoot, 'msi', `${prefix}_${locale}.msi`))
   ]);
-  artifacts = ['nsis', 'msi'].flatMap((dir) => walk(path.join(bundleRoot, dir)))
+  const files = ['nsis', 'msi'].flatMap((dir) => walk(path.join(bundleRoot, dir)))
     .filter((file) => path.basename(file).startsWith(versionPrefix) && /\.(exe|msi)$/i.test(file));
-  for (const file of artifacts) {
+  for (const file of files) {
     const stat = fs.lstatSync(file);
     if (!expected.delete(file) || !stat.isFile() || !stat.size) {
       throw new Error(`Unexpected, duplicate or empty Windows installer: ${file}`);
     }
   }
   if (expected.size) throw new Error(`Missing Windows installers: ${[...expected].join(', ')}`);
+
+  const work = fs.mkdtempSync(path.join(releaseDir, `.windows-${arch}-`));
+  try {
+    const staged = [];
+    for (const file of files) {
+      const ext = path.extname(file);
+      const locale = ext === '.msi' ? path.basename(file, ext).split('_').at(-1) : '';
+      const dir = path.join(work, path.basename(file));
+      if (locale) {
+        const [template, productVersion, productLanguage] = inspect('cscript.exe', [
+          '//nologo', '//E:JScript', path.join(root, 'scripts', 'read-msi.js'), file
+        ]).trimEnd().split(/\r?\n/);
+        const cpu = { arm64: 'arm64', x64: 'x64', intel: 'x86' }[template.split(';')[0].toLowerCase()];
+        if (cpu !== arch || productVersion !== version || productLanguage !== languages[locale]) {
+          throw new Error(`Unexpected MSI metadata in ${file}: Template=${template}, ProductVersion=${productVersion}, ProductLanguage=${productLanguage}`);
+        }
+        inspect('7z.exe', ['e', '-tCompound', file, 'app.cab', `-o${dir}`]);
+        inspect('7z.exe', ['e', '-tCab', path.join(dir, 'app.cab'), 'Path', `-o${dir}`]);
+        readPeArch(path.join(dir, 'Path'), arch);
+      } else {
+        inspect('7z.exe', ['e', '-tNSIS', '-r', file, 'clipanchor.exe', `-o${dir}`]);
+        readPeArch(path.join(dir, 'clipanchor.exe'), arch);
+      }
+      const name = `ClipAnchor_Windows_${arch}${locale ? `_${locale}` : ''}${ext}`;
+      const copy = path.join(work, name);
+      fs.copyFileSync(file, copy);
+      const hash = hashFile(file);
+      if (hashFile(copy) !== hash) throw new Error(`SHA-256 mismatch copying ${file}`);
+      staged.push({ copy, name, hash });
+    }
+    for (const { copy, name, hash } of staged) {
+      fs.renameSync(copy, path.join(releaseDir, name));
+      console.log(`release/${name} SHA-256 ${hash}`);
+    }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+let linuxStage = 'Linux target and installers';
+if (platform !== 'Linux') fs.mkdirSync(releaseDir, { recursive: true });
+let artifacts = [];
+if (platform === 'Windows') {
+  collectWindows();
 } else if (platform === 'macOS') {
   const dmgArch = arch === 'arm64' ? 'aarch64' : arch;
   const app = path.join(bundleRoot, 'macos', 'ClipAnchor.app');
@@ -344,8 +389,7 @@ for (const artifact of artifacts) {
   const ext = path.extname(artifact);
   // 中文：交叉构建会把产物写入 target/<triple>/release/bundle，因此命名必须优先使用目标 triple 而不是当前机器架构。
   // English: Cross builds write artifacts under target/<triple>/release/bundle, so naming must prefer the target triple rather than the host architecture.
-  const suffix = ext === '.msi' ? `_${path.basename(artifact, ext).split('_').at(-1)}` : '';
-  const target = path.join(releaseDir, `ClipAnchor_${platform}_${arch}${suffix}${ext}`);
+  const target = path.join(releaseDir, `ClipAnchor_${platform}_${arch}${ext}`);
   if (ext === '.app') {
     fs.rmSync(target, { recursive: true, force: true });
     fs.cpSync(artifact, target, { recursive: true, verbatimSymlinks: true });

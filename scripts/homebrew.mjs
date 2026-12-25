@@ -75,10 +75,10 @@ export function selectRelease(release, cargoVersion, current) {
       const pins = linuxPins(recipe);
       let available = false;
       for (const [arch, asset] of Object.entries(linuxAssets)) {
-        const previous = pins[arch];
-        if (previous && isOlder(previous.version)) continue;
         const sha = releaseDigest(release, asset.name);
         if (!sha) continue;
+        const previous = pins[arch];
+        if (previous && isOlder(previous.version)) continue;
         if (previous?.version === cargoVersion && previous.sha !== sha) {
           throw new Error('Asset changed under the same release tag: ' + asset.name);
         }
@@ -90,7 +90,7 @@ export function selectRelease(release, cargoVersion, current) {
     }
 
     const names = ['arm64', 'x64'].map(arch => name.replace('#{arch}', arch));
-    let pinned = [];
+    const hashes = names.map(assetName => releaseDigest(release, assetName));
     if (recipe !== undefined) {
       const version = recipe.match(/^  version "(\d+\.\d+\.\d+)"$/m)?.[1];
       const url = recipe.match(/^  url "([^"]+)"$/m)?.[1];
@@ -101,21 +101,18 @@ export function selectRelease(release, cargoVersion, current) {
       if (isOlder(version)) continue;
       if (version === cargoVersion) {
         // The first dual-arch sync must preserve the original ARM-only cask digest.
-        pinned = url === base + names[0]
+        const pinned = url === base + names[0]
           ? [recipe.match(/^  sha256 "([a-f0-9]{64})"$/m)?.[1]]
           : [recipe.match(/^  sha256 arm:\s+"([a-f0-9]{64})",$/m)?.[1],
              recipe.match(/^\s+intel:\s+"([a-f0-9]{64})"$/m)?.[1]];
+        pinned.forEach((sha, index) => {
+          if (hashes[index] && hashes[index] !== sha) {
+            throw new Error('Asset changed under the same release tag: ' + names[index]);
+          }
+        });
       }
     }
 
-    const hashes = names.map((assetName, index) => {
-      const sha = releaseDigest(release, assetName);
-      if (!sha) return null;
-      if (index < pinned.length && pinned[index] !== sha) {
-        throw new Error('Asset changed under the same release tag: ' + assetName);
-      }
-      return sha;
-    });
     if (hashes.every(Boolean)) packages.push({ path, template, name, hashes });
   }
   return packages.length ? { tag, version: cargoVersion, packages } : null;

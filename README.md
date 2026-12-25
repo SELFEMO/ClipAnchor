@@ -154,6 +154,7 @@ To use a prebuilt installer, see [Download and installation](#download-and-insta
 1. Install [Node.js LTS](https://nodejs.org/en/download) with npm. The locked Vite version supports Node.js 20.x from 20.19.0, or 22.12.0 and later. Use [rustup](https://rustup.rs/) to install stable Rust for MSVC. On x64, `rustc -vV` should report `host: x86_64-pc-windows-msvc`.
 2. Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**, the MSVC x86/x64 tools and a Windows 10 or 11 SDK. To add target-specific tools later, open **Modify → Individual components** in Visual Studio Installer.
 3. If the [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) is missing, install it with the Evergreen Bootstrapper. For [WiX MSI packaging](https://v2.tauri.app/distribute/windows-installer/), check that VBScript is enabled in Windows Optional Features. Tauri may download NSIS and WiX on first use.
+4. For installer verification on the build host, add the full 7-Zip installation to `PATH` so `7z.exe` can extract NSIS, MSI (Compound) and CAB files. Enable JScript in Windows Script Host so `cscript.exe` can read MSI metadata through the Windows Installer COM interface in read-only mode. Users of prebuilt packages can skip this step.
 
 | Architecture | Rust target | Native tools, including [AWS-LC requirements](https://aws.github.io/aws-lc-rs/requirements/windows) |
 | --- | --- | --- |
@@ -517,6 +518,7 @@ The incremental-update policy is:
 
 Back up the entire active data directory with ClipAnchor closed. Portable layouts use `data/` beside the executable. Homebrew keeps these files outside the installed package.
 
+- On Windows, the portable package automatically creates an empty `ClipAnchor.portable` file beside `clipanchor.exe`. With this marker, ClipAnchor always uses the adjacent `data/` directory and updates in place. Without it, ClipAnchor uses the installed app’s `%LOCALAPPDATA%\ClipAnchor\data` directory, even if a local `data/` folder exists. ClipAnchor does not search for, migrate or delete old data directories.
 - macOS uses `~/Library/Application Support/ClipAnchor`.
 - On Linux, `--portable` or `CLIPANCHOR_PORTABLE=1` forces the use of `data/` beside the executable. Otherwise, ClipAnchor checks `CLIPANCHOR_DATA_DIR`, then tries a writable `data/` beside the executable, and finally uses `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`. The Homebrew launcher sets `CLIPANCHOR_DATA_DIR` to that user directory unless you have already set it.
 

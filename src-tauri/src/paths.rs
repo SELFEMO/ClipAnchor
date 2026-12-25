@@ -37,10 +37,24 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(data)
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+#[cfg(target_os = "windows")]
+pub(crate) fn is_windows_portable(root: &Path) -> bool {
+    root.join("ClipAnchor.portable").is_file()
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
-    // 非 macOS/Linux 平台继续使用可执行文件同级 data 目录，保持便携包的既有行为。
-    // Non-macOS/Linux platforms keep using the data directory beside the executable to preserve portable-package behavior.
+    if is_windows_portable(root) {
+        return Ok(root.join("data"));
+    }
+    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "LOCALAPPDATA must be an absolute path".to_string())?;
+    Ok(local.join("ClipAnchor").join("data"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(root.join("data"))
 }
 
@@ -208,13 +222,16 @@ pub fn sync_language_pack_sources(paths: &DataPaths, resource_dir: Option<&Path>
         candidates.push((resources.join("_up_").join("extension-locales"), false));
     }
     candidates.push((paths.root.join("extension-locales"), false));
+    #[cfg(not(target_os = "windows"))]
     candidates.push((paths.root.join("data/locales"), true));
     if let Ok(current) = env::current_dir() {
         candidates.push((current.join("extension-locales"), false));
+        #[cfg(not(target_os = "windows"))]
         candidates.push((current.join("data/locales"), true));
         if current.file_name().and_then(|name| name.to_str()) == Some("src-tauri") {
             if let Some(parent) = current.parent() {
                 candidates.push((parent.join("extension-locales"), false));
+                #[cfg(not(target_os = "windows"))]
                 candidates.push((parent.join("data/locales"), true));
             }
         }

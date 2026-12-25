@@ -1,4 +1,4 @@
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -72,6 +72,7 @@ export function packagePortable(root = process.cwd(), platform = process.platfor
     }
     if (existsSync(join(release, 'resources'))) cpSync(join(release, 'resources'), join(output, 'resources'), { recursive: true });
   }
+  if (platform === 'win32') writeFileSync(join(output, 'ClipAnchor.portable'), '');
   if (platform !== 'darwin') mkdirSync(join(output, 'data'));
   return output;
 }

@@ -219,10 +219,12 @@
     .platforms button { flex: 1; height: 44px; font-size: 16px; }
     .chips { margin-top: 16px; }
     .chips button { border: 1px solid var(--line); }
+    #windowsOptions strong { flex-basis: 100%; }
+    #windowsOptions button { flex: 1; }
     #linuxOptions .chips { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 10px; }
     #linuxOptions strong { grid-column: 1 / -1; }
     #linuxOptions button { flex-direction: column; gap: 2px; height: auto; padding: 8px 4px; line-height: 1.35; font-size: 15px; }
-    #linuxOptions button:hover,#linuxOptions [aria-pressed="true"] { border-color: var(--blue); }
+    :is(#windowsOptions,#linuxOptions) button:is(:hover,[aria-pressed="true"]) { border-color: var(--blue); }
     #linuxOptions small { font-size: 12px; font-weight: 500; color: var(--body); }
     .packages p { margin-top: 20px; }
     .release-links { margin-top: 21px; gap: 20px; flex-wrap: wrap; }
@@ -521,6 +523,12 @@
               <button data-arch="arm64">Apple Silicon</button>
               <button data-arch="x64">Intel</button>
             </div>
+            <div class="chips" id="windowsOptions" role="group" aria-labelledby="windowsArchLabel" hidden>
+              <strong id="windowsArchLabel" data-zh="处理器架构">CPU architecture</strong>
+              <button data-windows-arch="x64">x64</button>
+              <button data-windows-arch="arm64">ARM64</button>
+              <button data-windows-arch="x86">x86</button>
+            </div>
             <div id="linuxOptions" hidden>
               <div class="chips" role="group" aria-labelledby="linuxArchLabel">
                 <strong id="linuxArchLabel" data-zh="处理器架构">CPU architecture</strong>
@@ -548,7 +556,7 @@
             <strong>macOS · Apple Silicon / Intel</strong>
             <p data-zh="Intel 需要双架构 Cask。若配方仅列出 ARM64，请下载 Intel DMG。">Intel requires the dual-architecture Cask. If the Cask lists only ARM64, download the Intel DMG.</p>
             <div class="terminal"><code>brew install --cask selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
-            <strong>Linux · x86_64</strong>
+            <strong>Linux · x86_64 / ARM64</strong>
             <div class="terminal"><code>brew install --formula selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <span id="copyResult" role="status"></span>
             <details>
@@ -754,14 +762,15 @@
 
     const platformButtons = document.querySelectorAll('[data-os]');
     const chipButtons = document.querySelectorAll('[data-arch]');
+    const windowsArchButtons = document.querySelectorAll('[data-windows-arch]');
     const linuxArchButtons = document.querySelectorAll('[data-linux-arch]');
     const linuxFormatButtons = document.querySelectorAll('[data-linux-format]');
     const ua = navigator.userAgent;
     const mobile = /android|iphone|ipad|ipod|mobile/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const detectedOS = mobile ? '' : /windows/i.test(ua) ? 'windows' : /macintosh|mac os/i.test(ua) ? 'macos' : /linux/i.test(ua) ? 'linux' : '';
     let os = detectedOS;
-    let arch = /arm64|aarch64/i.test(ua) ? 'arm64' : '';
-    let macChip = os === 'macos' ? arch : '';
+    let macChip = os === 'macos' && /arm64|aarch64/i.test(ua) ? 'arm64' : '';
+    let windowsArch = '';
     let linuxArch = '';
     let linuxFormat = '';
     if (detectedOS === 'linux' && !navigator.userAgentData?.getHighEntropyValues) {
@@ -775,9 +784,11 @@
     function renderDownload() {
       for (const button of platformButtons) press(button, os === button.dataset.os);
       for (const button of chipButtons) press(button, macChip === button.dataset.arch);
+      for (const button of windowsArchButtons) press(button, windowsArch === button.dataset.windowsArch);
       for (const button of linuxArchButtons) press(button, linuxArch === button.dataset.linuxArch);
       for (const button of linuxFormatButtons) press(button, linuxFormat === button.dataset.linuxFormat);
       $('chips').hidden = $('macNote').hidden = os !== 'macos';
+      $('windowsOptions').hidden = os !== 'windows';
       $('linuxOptions').hidden = $('linuxNote').hidden = os !== 'linux';
       const list = $('packages');
       list.replaceChildren();
@@ -796,6 +807,10 @@
         status.textContent = version + ' · ' + prompt;
         return;
       }
+      if (os === 'windows' && !windowsArch) {
+        status.textContent = version + ' · ' + tr('Choose your Windows architecture. Check System type in Settings → System → About.','请选择 Windows 架构。可在「设置 → 系统 → 系统信息」中查看「系统类型」。');
+        return;
+      }
       const linuxCpu = linuxArch === 'arm64' ? 'ARM64' : linuxArch;
       const linuxPrefix = 'ClipAnchor_Linux_' + linuxArch + '.';
       if (os === 'linux' && !linuxArch) {
@@ -809,9 +824,10 @@
           : tr('No Linux ' + linuxCpu + ' packages in this release.','此版本尚未发布 Linux ' + linuxCpu + ' 安装包。'));
         return;
       }
+      const windowsPrefix = 'ClipAnchor_Windows_' + windowsArch;
       const names = {
         macos: ['ClipAnchor_macOS_' + macChip + '.dmg'],
-        windows: !manualPlatform && arch === 'arm64' ? [] : ['ClipAnchor_Windows_x64.exe', 'ClipAnchor_Windows_x64_en-US.msi', 'ClipAnchor_Windows_x64_zh-CN.msi'],
+        windows: [windowsPrefix + '.exe', windowsPrefix + '_en-US.msi', windowsPrefix + '_zh-CN.msi'],
         linux: [linuxPrefix + linuxFormat]
       };
       status.textContent = version;
@@ -847,8 +863,10 @@
         list.append(link, note);
       }
       if (!list.childElementCount) {
-        const selection = 'Linux ' + linuxCpu + ' ' + linuxFormat.toUpperCase();
-        status.textContent = version + ' · ' + (os === 'linux'
+        const selection = os === 'windows'
+          ? 'Windows ' + (windowsArch === 'arm64' ? 'ARM64' : windowsArch)
+          : 'Linux ' + linuxCpu + ' ' + linuxFormat.toUpperCase();
+        status.textContent = version + ' · ' + (os === 'linux' || os === 'windows'
           ? tr('No ' + selection + ' package in this release.','此版本尚未发布 ' + selection + ' 安装包。')
           : tr('No matching installer in this release.','此版本没有匹配的安装包。'));
       }
@@ -862,6 +880,10 @@
     for (const button of chipButtons) button.onclick = () => {
       macChip = button.dataset.arch;
       manualPlatform = true;
+      renderDownload();
+    };
+    for (const button of windowsArchButtons) button.onclick = () => {
+      windowsArch = button.dataset.windowsArch;
       renderDownload();
     };
     for (const button of linuxArchButtons) button.onclick = () => {
@@ -880,10 +902,10 @@
           if (info.bitness === '64') {
             const cpu = info.architecture === 'arm' ? 'arm64' : info.architecture === 'x86' ? 'x64' : '';
             if (detectedOS === 'linux' && !linuxArch) linuxArch = cpu;
-            if (!manualPlatform && cpu) {
-              arch = cpu;
-              if (os === 'macos') macChip = arch;
-            }
+            if (detectedOS === 'windows' && !windowsArch) windowsArch = cpu;
+            if (os === 'macos' && !manualPlatform && cpu) macChip = cpu;
+          } else if (detectedOS === 'windows' && !windowsArch && info.architecture === 'x86' && info.bitness === '32') {
+            windowsArch = 'x86';
           }
         } catch {}
       }

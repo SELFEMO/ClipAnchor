@@ -154,6 +154,7 @@ powershell -NoProfile -File .\scripts\install-windows.ps1 -Destination D:\ClipAn
 1. 安装带 npm 的 [Node.js LTS](https://nodejs.org/en/download)。当前锁定的 Vite 支持 Node.js 20.x（从 20.19.0 起）或 22.12.0 及以上版本。通过 [rustup](https://rustup.rs/) 安装 MSVC 版 Rust 稳定工具链。在 x64 主机上，`rustc -vV` 应显示 `host: x86_64-pc-windows-msvc`。
 2. 安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，勾选 **使用 C++ 的桌面开发**（Desktop development with C++）、MSVC x86/x64 工具和 Windows 10 或 11 SDK。已有安装可通过 Visual Studio Installer 的 **修改 → 单个组件** 按目标架构补装工具。
 3. 如缺少 [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)，请用 Evergreen Bootstrapper 安装。使用 [WiX 打包 MSI](https://v2.tauri.app/distribute/windows-installer/) 时，请确认 Windows“可选功能”已启用 VBScript。Tauri 首次打包时可能需要下载 NSIS 和 WiX。
+4. 在构建机上验证安装包时，请将完整版 7-Zip 的安装目录加入 `PATH`，确保 `7z.exe` 能解包 NSIS、MSI（Compound）和 CAB 文件。启用 Windows Script Host 的 JScript 支持，让 `cscript.exe` 通过 Windows Installer COM 接口以只读方式读取 MSI 元数据。直接使用成品安装包的用户可跳过此步骤。
 
 | 架构 | Rust 目标 | 原生编译工具（含 [AWS-LC 依赖](https://aws.github.io/aws-lc-rs/requirements/windows)） |
 | --- | --- | --- |
@@ -517,6 +518,7 @@ ClipAnchor 会将扩展语言包与当前英文界面文案进行比较：
 
 请在完全退出 ClipAnchor 后备份整个活动数据目录。便携布局使用可执行文件同级的 `data/`。Homebrew 安装的数据保存在软件包外。
 
+- Windows 便携包会在 `clipanchor.exe` 同级自动创建空文件 `ClipAnchor.portable`。有此标记时，ClipAnchor 始终使用同级的 `data/`，并在原目录更新。没有标记时，即使同级已有 `data/`，也使用安装版的数据目录 `%LOCALAPPDATA%\ClipAnchor\data`。ClipAnchor 不会查找、迁移或删除旧数据目录。
 - macOS 使用 `~/Library/Application Support/ClipAnchor`。
 - Linux 显式指定便携模式（`--portable` 或 `CLIPANCHOR_PORTABLE=1`）时使用程序同级的 `data/`。否则优先使用非空的 `CLIPANCHOR_DATA_DIR`，其次使用可写的同级 `data/`，最后使用 `${XDG_DATA_HOME:-$HOME/.local/share}/ClipAnchor/data`。Homebrew 启动脚本默认将 `CLIPANCHOR_DATA_DIR` 设为该用户目录，并保留已有的显式设置。
 
