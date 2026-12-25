@@ -29,17 +29,21 @@ Before public release or production use, review the code, test every target plat
 
 ## Current Verification Status
 
-| Platform | Status | Notes |
-|---|---|---|
-| Windows x64 | Verified | Basic desktop, tray, clipboard, history, update, and CLI smoke tests passed. |
-| Windows x86 | Pending | The v2.0.1 native build and packaging succeeded. The installers passed offline integrity checks. Installation, runtime behavior, upgrades, and uninstallation on target systems remain unverified. |
-| Windows ARM64 | Pending | The v2.0.1 native build and packaging succeeded. The installers passed offline integrity checks. Installation, runtime behavior, upgrades, and uninstallation on target systems remain unverified. |
-| macOS ARM64 | Verified | Apple Silicon APP/DMG runtime smoke tests passed. |
-| macOS x64 | Pending | The Intel DMG is available in release-v1.0.2. Runtime verification on an Intel Mac is pending. |
-| Linux x64 | Offline checks passed | v2.0.1 built natively on Ubuntu x64. Earlier Ubuntu x64 checks covered startup, the tray, clipboard, history, Lite-mode autostart and core settings. |
-| Linux ARM64 | Offline checks passed | v2.0.1 cross-compiled and linked on Ubuntu x64. Runtime verification on an ARM64 device is pending. |
+Both multi-architecture builds succeeded for the v2.0.1 development version. `npm run desktop:build:windows:all` produced six installers and `npm run desktop:build:linux:all` produced four packages.
 
-The v2.0.1 DEB, RPM and portable directory passed offline checks on both architectures. These checks cover package integrity and architecture. Installation, desktop use, in-app updates, Homebrew installation and removal still need testing on target systems. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
+| Platform | Architecture | Build and packaging | Runtime and upgrades |
+|---|---|---|---|
+| Windows | x64 | This run produced one NSIS EXE and two MSIs (`en-US` and `zh-CN`). | Earlier smoke tests passed for desktop startup, the tray, clipboard, history, updates and CLI. |
+| Windows | ARM64 | This run produced one NSIS EXE and two MSIs (`en-US` and `zh-CN`). An earlier native build passed offline installer integrity checks. | Testing on Windows ARM64 hardware is pending. |
+| Windows | x86 | An earlier native build produced installers that passed offline integrity checks. This run skipped x86. | Installation, runtime, upgrades and removal on x86 hardware are pending. |
+| Linux | x64 | This run produced a DEB and an RPM. An earlier native build succeeded on Ubuntu x64. | Earlier Ubuntu x64 smoke tests covered startup, the tray, clipboard, history, Lite-mode autostart and core settings. |
+| Linux | ARM64 | This run produced a DEB and an RPM. An earlier build cross-compiled and linked successfully on Ubuntu x64. | Testing on Linux ARM64 hardware is pending. |
+| macOS | ARM64 | Local APP and DMG builds succeeded. | Earlier APP/DMG runtime smoke tests passed on Apple Silicon. |
+| macOS | x64 | Local APP and DMG builds succeeded. `release-v1.0.2` included the Intel DMG. | Testing on an Intel Mac is pending. |
+
+Earlier offline checks confirmed the integrity and architecture of the v2.0.1 DEB, RPM and portable directory for both Linux targets. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
+
+Installation, desktop use, in-app upgrades and removal still need testing on each target for these builds. Installation through the Homebrew tap also needs verification on macOS and Linux.
 
 This table is a compact release checklist. Re-test long-running background behavior, autostart Lite mode, installer handoff, and update delivery before publishing a new build.
 
@@ -58,7 +62,7 @@ This table is a compact release checklist. Re-test long-running background behav
 | Data tools | Import/export JSON or metadata-complete CSV history, clean records by age, show the database location, and manage rotated runtime logs. |
 | Appearance | Dark, light, and system themes, UI scale, popup scale, transient scrollbars, and animation controls. |
 | Localization | Built-in English and Simplified Chinese, plus local extension language packs with incremental updates. |
-| Local data | History, settings, resources, exports, language packs, updates, and logs share one data directory. |
+| Local data | History, settings, resources, language packs, updates and logs share one data directory. Choose where to save history exports in the system Save dialog. |
 
 ## Download and installation
 
@@ -134,7 +138,7 @@ powershell -NoProfile -File .\scripts\install-windows.ps1 -Destination D:\ClipAn
 
 Omit `-Package` for automatic selection. If supplied, it must exactly match the native architecture’s filename, such as `-Package 'ClipAnchor_Windows_arm64.exe'` on ARM64. If the EXE is missing, the script stops without switching architectures or using an MSI. Localized MSIs are available for manual installation.
 
-When no compatible package is available, build ClipAnchor from source. Back up important files under `data/` before upgrading or replacing a portable installation.
+Setting `-Destination` in `install-windows.ps1` only selects the installation directory. It does not create the `ClipAnchor.portable` marker. To make a [Windows portable copy](#package-a-windows-portable-directory) or if no compatible installer is available, build from source. Back up `data/` before upgrading or replacing a portable copy.
 
 ## Quick start
 
@@ -193,11 +197,16 @@ The build script respects explicit compiler settings and the current `PATH`. If 
 ```bash
 git clone https://github.com/SELFEMO/ClipAnchor.git
 cd ClipAnchor
+```
+
+`git clone` checks out the default branch. Before installing dependencies, check out the branch or tag for the version you want. Run `npm run` to confirm that its `package.json` lists the scripts you need. The default branch and older releases may lack the `desktop:build:windows:all` and `desktop:build:linux:all` scripts shown here.
+
+```bash
 npm install
 npm run desktop:dev
 ```
 
-Run project commands in the ClipAnchor repository root. It contains both `package.json` and `src-tauri/`. If npm reports `Missing script: "clean"` or cannot read `package.json`, check `pwd` and `npm pkg get name`. The package name must be `clipanchor`. Use `npm run` to list the scripts available in this checkout.
+Run project commands in the ClipAnchor repository root. It contains both `package.json` and `src-tauri/`. If npm reports `Missing script: "clean"` or cannot read `package.json`, check `pwd` and `npm pkg get name`. The package name must be `clipanchor`.
 
 Use the following command when a clean rebuild is needed:
 
@@ -327,13 +336,15 @@ npm run clean && npm install --registry=https://registry.npmmirror.com && npm ru
 
 The script builds and collects x64 first, then ARM64, for [six installers](#release-artifact-names) in `release/`. Each architecture gets one NSIS EXE with an English/Simplified Chinese language selector and two MSIs (`en-US` and `zh-CN`).
 
+For each architecture, the [collector](scripts/collect-release.mjs) checks that the PE architecture of the executable inside each installer matches the standalone `clipanchor.exe`. It also checks each MSI’s platform, version and language. Only after all three staged copies match their originals by SHA-256 does it move them into `release/`.
+
 To add three x86 installers after the default build, run `npm run desktop:build:windows-x86`. To build all nine from scratch, use this command instead. It cleans and installs dependencies only once.
 
 ```cmd
 npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:windows:all && npm run desktop:build:windows-x86
 ```
 
-The build stops on the first failure. `clean` deletes `node_modules/` and `src-tauri/target/` but preserves `release/`. In particular, a default build leaves any older x86 installers in place. Use this run’s `Copied` lines to identify the new files.
+The build stops on the first failure. `clean` deletes `node_modules/` and `src-tauri/target/` but preserves `release/`. A default build leaves any older x86 installers in place. Identify this run’s installers by the filenames and digests in log lines matching `release/<filename> SHA-256 <digest>`.
 
 With dependencies installed, run any single target directly without cleaning again. Use `npm run desktop:build` for the host architecture.
 
@@ -342,6 +353,21 @@ npm run desktop:build:windows-x64
 npm run desktop:build:windows-x86
 npm run desktop:build:windows-arm64
 ```
+
+##### Package a Windows portable directory
+
+With dependencies installed, run these commands in `cmd.exe` at the repository root to build for the host architecture and package the result.
+
+```cmd
+npm run desktop:build
+node scripts/package-portable.mjs
+```
+
+The packager reads only `src-tauri/target/release/` on Windows. Its `--target` option is Linux-only. The per-target directories from `desktop:build:windows:all` and the individual `desktop:build:windows-*` scripts cannot be used directly. The combined build does not create a portable directory.
+
+By default, `portable/ClipAnchor/` contains `clipanchor.exe`, an empty `ClipAnchor.portable` marker, an empty `data/` directory and any `resources/` directory and DLLs present in the build. The packager refuses to overwrite an existing directory. To choose a new one, run `node scripts/package-portable.mjs portable/ClipAnchor-next`.
+
+To move a portable copy, quit ClipAnchor and move the entire folder together, including the executable, marker, [data directory](#data-location), resources and DLLs.
 
 ##### Troubleshooting Windows builds
 
@@ -354,6 +380,9 @@ Check the failing target and the final error from its build script. If `aws-lc-s
 | `link.exe not found` or missing `kernel32.lib` | Check MSVC for the target and the Windows SDK in Visual Studio Installer. Run `where cl` and `where link` in the target’s Developer Command Prompt. A regular Command Prompt may miss installed tools. |
 | `can't find crate for core` | Check `rustup show active-toolchain` and add the missing [Rust target](#windows-build-tools) with `rustup target add`. |
 | `failed to run light.exe` | Read the preceding WiX error, check the WiX download and enable VBScript in Windows Optional Features. |
+| `7z.exe` missing or extraction fails | Run `where 7z.exe` in `cmd.exe`. Check that `PATH` points to the full 7-Zip installation with NSIS, Compound and CAB support. |
+| `cscript.exe` or JScript fails | Run `where cscript.exe`. Check that Windows Script Host can run JScript and access Windows Installer through COM. |
+| `Unexpected MSI metadata` | Check the reported `Template` platform against the target (`Intel` means x86), `ProductVersion` against the Cargo version and `ProductLanguage` against the filename (`en-US` = 1033, `zh-CN` = 2052). |
 | `Missing script: "desktop:build:windows:all"` | Confirm the current directory contains both `package.json` and `src-tauri/`. Check that this checkout’s `package.json` defines the script. |
 
 #### Build both macOS architectures
@@ -396,7 +425,7 @@ Linux autostart entries are written to `$XDG_CONFIG_HOME/autostart/clipanchor.de
 3. Select **Pin** to keep a popup above other windows and reveal actions such as **Copy** and **Unpin**.
 4. On **Clipboard** or **Favorites**, use the fixed top bar to search the current list or select **Add text**. Text added from **Favorites** is automatically favorited. Use the record cards to favorite items, edit text, or pin items again.
 5. Use Settings to adjust theme, language, scale, privacy filtering, auto-destroy delay, cleanup behavior, and shortcuts on supported platforms. Linux hides shortcut and popup-position controls.
-6. After enabling launch at startup, ClipAnchor signs in silently in Lite mode. Double-click the tray icon or choose **Show ClipAnchor** to restore the main window; Windows and macOS can also use the configured shortcut.
+6. With launch at startup enabled, ClipAnchor starts in Lite mode when you sign in. To restore the main window, choose **Show ClipAnchor** from the tray menu or left-click the tray icon once on supported desktops. On Windows and macOS, you can also use the configured shortcut.
 
 **Find and copy a record.** On Windows and macOS, the global main-window shortcut selects the current search text on **Clipboard** or **Favorites** and preserves filters and checked items. Use ↑ or ↓ to choose a result and press Enter to copy. Settings inputs and open dialogs keep focus. Under **Main window after copying**, the default **Smart** setting hides the window after a successful copy only if you brought it up with the global shortcut. Choose **Keep open** or **Always hide** for a consistent action. These settings also apply to double-clicking a record and using its copy button.
 
@@ -475,13 +504,7 @@ Naming rules:
 
 ### Install a language pack
 
-Copy the completed JSON file to:
-
-```text
-data/locales/
-```
-
-Return to Settings and click **Reload language packs** beside **Open language folder**. The backend immediately rescans the active `data/locales/` directory, so the tray process and application do not need to restart.
+In Settings, click **Open language folder** to open `locales/` in the [active data directory](#data-location). Copy the completed JSON file there, then click **Reload language files** in Settings. ClipAnchor rescans the folder immediately without restarting.
 
 ### Incremental update rules
 
@@ -509,8 +532,8 @@ The incremental-update policy is:
 
 - **Update available** means the pack remains usable but has missing, changed, or retired keys.
 - **File error/corrupt** means the pack cannot be safely loaded.
-- When a language does not appear, confirm that the file is under `data/locales/`, uses `.json`, has a valid language-tag filename, and contains valid JSON.
-- After editing a file, click **Reload language packs**. If it still does not appear, verify the active language-directory path shown in Settings.
+- If a language is missing, use **Open language folder** in Settings to check that the file is in the active `locales/` folder. Check that its filename is a valid language tag followed by `.json` and that the JSON is valid.
+- After editing a file, click **Reload language files** in Settings.
 - English fallback text usually indicates missing message keys.
 - Broken runtime text usually indicates that an original `{...}` placeholder was changed or removed.
 
@@ -530,7 +553,8 @@ data/
 ├── settings.json
 ├── locales/
 ├── resources/
-├── exports/        # JSON and CSV history exports include record metadata.
+├── exports/        # History exports go to the location chosen in the system Save dialog.
+├── webview2/       # Windows only, under the active data directory.
 ├── updates/
 └── logs/
     ├── clipanchor.log
@@ -539,7 +563,7 @@ data/
 
 Logs rotate automatically when the active file grows too large. Settings → Log management provides log-size information, configurable retention, access to the log directory, refresh, and cleanup controls.
 
-For a portable installation, move the application and its `data/` directory together. Keep a backup before replacing either. Git ignores the default `portable/` and `release/portable/` directories in this repository. Keep custom output directories and their contents out of commits.
+To move a portable installation, copy the entire folder, including the application, `data/` and, on Windows, the `ClipAnchor.portable` marker. Back up the folder before replacing it. Git ignores the default `portable/` and `release/portable/` directories in this repository. Keep custom output directories and their contents out of commits.
 
 ## Privacy and data safety
 
@@ -559,14 +583,16 @@ A foreground prompt appears only when a compatible package is ready to install. 
 
 **Check update** shows progress and the result. Only stable `release-vX.Y.Z` versions are eligible. You can download previews manually from [Releases](https://github.com/SELFEMO/ClipAnchor/releases).
 
-- Windows updates use the NSIS EXE matching the running app’s architecture (x64, ARM64 or x86) with `/S`. If it is missing, the updater does not switch architectures or use an MSI. Portable layouts also pass `/D=` for the current directory. If an old WiX entry remains after an NSIS upgrade, uninstalling it can delete files in the portable folder.
+- On Windows, `install-windows.ps1` uses the native system architecture for a first install. In-app updates select the NSIS EXE for the running app’s architecture (x64, ARM64 or x86). If it is missing, the updater does not switch architectures or use an MSI. Installed copies use `/S`. Portable copies use `/S /NS /D=<original directory>` to update in place. If an old WiX entry remains after an NSIS upgrade, uninstalling it can delete files in the portable folder.
 - macOS selects the matching DMG and verifies the staged app before replacing the installed copy. It preserves any legacy in-bundle data under `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<attempt>`.
 - Linux system updates require the running architecture (x64 or ARM64), Tauri’s DEB/RPM marker, the distribution’s `ID` or `ID_LIKE` and the installed `clip-anchor` package record to agree. ClipAnchor resolves the executable path and checks ownership with `dpkg-query` or `rpm`. Ambiguous ownership or a missing asset stops automatic updates. It never substitutes another architecture or format. Update portable copies manually.
 - For Homebrew, use the upgrade command in the table above. ClipAnchor skips installer downloads when it identifies a managed copy from the Caskroom app link or Linux Cellar path.
 
 **Upgrading from 1.0.2.** That client requires a separate checksum file. For the first release without one, upgrade once via Homebrew or install the matching package manually. Subsequent builds use the GitHub digest directly.
 
-ClipAnchor reuses a complete file in `data/updates/` only if the asset URL fingerprint, expected size and SHA-256 match. It downloads over HTTPS from approved GitHub hosts, writes to a temporary file and renames it after verification. **Install now** rejects paths outside `data/updates/` and files that do not match the download record. On supported platforms a separate helper performs the replacement and restarts the app.
+ClipAnchor caches packages in `updates/` under the [active data directory](#data-location). It reuses a complete file only if the asset URL fingerprint, expected size and SHA-256 match. Reusing a cached file leaves older packages in place. For a new download, ClipAnchor uses HTTPS with approved GitHub hosts, writes to a temporary file and renames it after verification. Only then does it remove older packages. A cleanup failure produces a warning and does not block the update.
+
+**Install now** rejects paths outside this `updates/` folder and files that do not match the download record. On supported platforms a separate helper performs the replacement and restarts the app.
 
 On Linux, **Install now** rechecks the channel, cache filename, receipt, SHA-256 and package name, version and architecture. After you confirm, the helper checks the staged copy and uses `pkexec` only for `dpkg` or `rpm`. It restarts ClipAnchor as your desktop user and waits for the target executable to confirm startup. Without `pkexec`, ClipAnchor asks `xdg-open` to open the verified package and stays open. Complete the installation and restart manually.
 
@@ -578,7 +604,7 @@ On Linux, **Install now** rechecks the channel, cache filename, receipt, SHA-256
 | `src/` | React frontend, including the main shell, Clipboard page, Settings page, popup page, API wrapper, localization, hooks, and global styles. |
 | `src/locales/` | Built-in English and Simplified Chinese message sources. |
 | `src-tauri/` | Rust/Tauri backend for clipboard monitoring, database access, tray, autostart, shortcuts, single instance, updates, and window control. The product version is set only in `src-tauri/Cargo.toml`; installers inherit it, and npm package files are synced from it. |
-| `data/` | Portable runtime data for the database, settings, language packs, resources, exports, updates, and logs. |
+| `data/` | Portable runtime data for the database, settings, language packs, resources, updates and logs. The system Save dialog lets you choose a separate location for history exports. |
 | `docs/index.html` | Standalone website for GitHub Pages or static hosting; it is not part of the desktop runtime. |
 | `docs/i18n/` | Public extension-language documentation and JSON template. |
 | `scripts/` | Development, validation, cleanup, release collection, and portable-package scripts. |

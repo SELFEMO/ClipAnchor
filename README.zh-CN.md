@@ -29,17 +29,21 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ## 当前验证状态
 
-| 平台 | 状态 | 说明 |
-|---|---|---|
-| Windows x64 | 已验证 | 已通过桌面启动、托盘、剪贴板、历史记录、更新和命令行基础冒烟测试。 |
-| Windows x86 | 待验证 | v2.0.1 原生构建和安装包生成成功，离线完整性校验已通过。实际安装、运行、升级和卸载待验证。 |
-| Windows ARM64 | 待验证 | v2.0.1 原生构建和安装包生成成功，离线完整性校验已通过。实际安装、运行、升级和卸载待验证。 |
-| macOS ARM64 | 已验证 | 已通过 Apple Silicon APP/DMG 基础运行验证。 |
-| macOS x64 | 待验证 | release-v1.0.2 已发布 Intel DMG，仍需在 Intel Mac 上验证运行情况。 |
-| Linux x64 | 离线校验通过 | v2.0.1 已在 Ubuntu x64 上原生构建。此前的 Ubuntu x64 验证覆盖了桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置。 |
-| Linux ARM64 | 离线校验通过 | v2.0.1 已在 Ubuntu x64 上完成交叉编译和链接。ARM64 真机运行待验证。 |
+v2.0.1 开发版的两条双架构构建命令均已成功执行。本轮 `npm run desktop:build:windows:all` 生成六个安装包，`npm run desktop:build:linux:all` 生成四个软件包。
 
-v2.0.1 的两个 Linux 架构均完成了 DEB、RPM 和便携目录的离线检查，核对了文件完整性及架构。实际安装、桌面运行、应用内更新、Homebrew 安装和卸载仍需在目标系统验证。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
+| 平台 | 架构 | 构建与打包 | 运行与升级 |
+|---|---|---|---|
+| Windows | x64 | 本轮生成一个 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。 | 此前已通过桌面启动、托盘、剪贴板、历史记录、更新和命令行基础冒烟测试。 |
+| Windows | ARM64 | 本轮生成一个 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。此前原生构建的安装包已通过离线完整性校验。 | Windows ARM64 真机待验证。 |
+| Windows | x86 | 此前原生构建和打包成功，安装包已通过离线完整性校验。本轮未重建。 | x86 真机安装、运行、升级和卸载待验证。 |
+| Linux | x64 | 本轮生成一个 DEB 和一个 RPM。此前已在 Ubuntu x64 上完成原生构建。 | 此前的 Ubuntu x64 冒烟测试覆盖了桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置。 |
+| Linux | ARM64 | 本轮生成一个 DEB 和一个 RPM。此前已在 Ubuntu x64 上完成交叉编译和链接。 | Linux ARM64 真机待验证。 |
+| macOS | ARM64 | 本地已成功构建 APP 和 DMG。 | 此前已在 Apple Silicon 上通过 APP/DMG 运行冒烟测试。 |
+| macOS | x64 | 本地已成功构建 APP 和 DMG。`release-v1.0.2` 已发布 Intel DMG。 | Intel Mac 真机待验证。 |
+
+此前，v2.0.1 的两个 Linux 架构均已通过 DEB、RPM 和便携目录的离线完整性及架构检查。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
+
+这些产物仍需在对应目标系统上验证安装、桌面运行、应用内升级和卸载。macOS 和 Linux 还需验证通过 Homebrew Tap 安装的流程。
 
 该表仅作为精简发布检查清单。每次发布前仍应复测长时间后台运行、开机轻量模式、安装器交接和更新分发。
 
@@ -58,7 +62,7 @@ v2.0.1 的两个 Linux 架构均完成了 DEB、RPM 和便携目录的离线检�
 | 数据管理 | 支持导入/导出 JSON 或带完整属性的 CSV 历史记录、按天数清理、查看数据库位置，并管理自动轮转的运行日志。 |
 | 外观设置 | 支持深色、浅色、跟随系统、界面缩放、弹窗缩放、瞬态滚动条和动画控制。 |
 | 多语言 | 内置英文与简体中文，并支持可增量更新的本地扩展语言包。 |
-| 本地数据 | 历史记录、设置、资源、导出文件、语言包、更新包和日志均保存在同一个数据目录中。 |
+| 本地数据 | 历史记录、设置、资源、语言包、更新包和日志保存在同一个数据目录中。导出历史记录时，可在系统保存对话框中选择保存位置。 |
 
 ## 下载与安装
 
@@ -134,7 +138,7 @@ powershell -NoProfile -File .\scripts\install-windows.ps1 -Destination D:\ClipAn
 
 省略 `-Package` 时自动选择安装包。若指定，文件名须与系统原生架构对应的名称完全一致，例如 ARM64 上可用 `-Package 'ClipAnchor_Windows_arm64.exe'`。缺少对应 EXE 时脚本停止，不切换架构，也不改用 MSI。不同语言的 MSI 可供手动安装。
 
-若当前平台没有可用安装包，请从源码构建。升级或替换便携版前，建议先备份 `data/` 目录中的重要文件。
+`install-windows.ps1` 的 `-Destination` 只指定安装目录，不会创建 `ClipAnchor.portable` 标记。需要[制作 Windows 便携版](#windows-便携版打包)或当前平台没有可用安装包时，请从源码构建。升级或替换便携版前，请先备份 `data/` 目录。
 
 ## 快速开始
 
@@ -193,11 +197,16 @@ rustup target list --installed
 ```bash
 git clone https://github.com/SELFEMO/ClipAnchor.git
 cd ClipAnchor
+```
+
+`git clone` 默认检出仓库的默认分支。安装依赖前，请先检出所需版本对应的分支或标签，再用 `npm run` 核对该版本的 `package.json` 是否包含所需脚本。默认分支或较早的发布版本可能没有下文的 `desktop:build:windows:all` 和 `desktop:build:linux:all` 脚本。
+
+```bash
 npm install
 npm run desktop:dev
 ```
 
-所有项目命令都在 ClipAnchor 仓库根目录执行，目录中应同时存在 `package.json` 和 `src-tauri/`。若 npm 报 `Missing script: "clean"` 或找不到 `package.json`，请检查 `pwd` 和 `npm pkg get name`，包名应为 `clipanchor`。可用 `npm run` 列出当前检出版本的脚本。
+所有项目命令都在 ClipAnchor 仓库根目录执行，目录中应同时存在 `package.json` 和 `src-tauri/`。若 npm 报 `Missing script: "clean"` 或找不到 `package.json`，请检查 `pwd` 和 `npm pkg get name`，包名应为 `clipanchor`。
 
 需要干净重建时，请执行：
 
@@ -327,13 +336,15 @@ npm run clean && npm install --registry=https://registry.npmmirror.com && npm ru
 
 脚本先构建并收集 x64 产物，再构建 ARM64，共生成[六个安装包](#构建产物命名)，均写入 `release/`。每个架构包含一个可选择英语或简体中文的 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。
 
+[收集脚本](scripts/collect-release.mjs)按架构核对三个安装包内主程序的 PE 架构是否与独立的 `clipanchor.exe` 一致，并检查各 MSI 的平台、版本和语言。三个暂存副本的 SHA-256 均与各自原件一致后，脚本才将该架构的安装包移入 `release/`。
+
 默认构建完成后，可用 `npm run desktop:build:windows-x86` 追加三个 x86 安装包。若要从头构建全部九个安装包，直接使用以下命令，只清理一次、安装一次依赖。
 
 ```cmd
 npm run clean && npm install --registry=https://registry.npmmirror.com && npm run desktop:build:windows:all && npm run desktop:build:windows-x86
 ```
 
-任一步失败，构建即停止。`clean` 会删除 `node_modules/` 和 `src-tauri/target/`，保留 `release/`。默认构建会保留其中已有的 x86 安装包，请根据本次日志中的 `Copied` 记录识别新生成的文件。
+任一步失败，构建即停止。`clean` 会删除 `node_modules/` 和 `src-tauri/target/`，保留 `release/`。默认构建会保留其中已有的 x86 安装包。请按本轮日志中 `release/<文件名> SHA-256 <摘要>` 记录的文件名和摘要识别新生成的安装包。
 
 已安装依赖时，可直接执行以下任一单架构命令，无需重复清理。只构建本机架构时使用 `npm run desktop:build`。
 
@@ -342,6 +353,21 @@ npm run desktop:build:windows-x64
 npm run desktop:build:windows-x86
 npm run desktop:build:windows-arm64
 ```
+
+##### Windows 便携版打包
+
+依赖就绪后，在仓库根目录用 `cmd.exe` 依次执行以下命令，先构建本机架构，再打包便携版。
+
+```cmd
+npm run desktop:build
+node scripts/package-portable.mjs
+```
+
+便携打包脚本在 Windows 上只读取 `src-tauri/target/release/`。`--target` 仅适用于 Linux，无法直接使用 `desktop:build:windows:all` 或单架构脚本 `desktop:build:windows-*` 的分目标目录。双架构构建不会自动生成便携目录。
+
+默认输出目录 `portable/ClipAnchor/` 包含 `clipanchor.exe`、空标记文件 `ClipAnchor.portable` 和空目录 `data/`。构建产物中如有 `resources/` 或 DLL，也会一并复制。脚本拒绝覆盖已有目录，可用 `node scripts/package-portable.mjs portable/ClipAnchor-next` 指定新目录。
+
+迁移时请先完全退出 ClipAnchor，再整体移动便携目录，保留主程序、标记文件、[数据目录](#数据位置)、资源和 DLL。
 
 ##### Windows 构建常见问题
 
@@ -354,6 +380,9 @@ npm run desktop:build:windows-arm64
 | `link.exe not found` 或找不到 `kernel32.lib` | 在 Visual Studio Installer 中检查目标架构的 MSVC 和 Windows SDK。在对应架构的开发人员命令提示符中执行 `where cl` 和 `where link`。普通命令提示符可能找不到已安装的工具。 |
 | `can't find crate for core` | 用 `rustup show active-toolchain` 确认当前工具链，再用 `rustup target add` 补装缺少的 [Rust 目标](#windows-构建工具)。 |
 | `failed to run light.exe` | 查看前面的 WiX 报错，检查 WiX 是否下载成功，并在 Windows“可选功能”中启用 VBScript。 |
+| 找不到 `7z.exe` 或解包失败 | 在 `cmd.exe` 中执行 `where 7z.exe`，确认 `PATH` 指向支持 NSIS、Compound 和 CAB 的完整版 7-Zip。 |
+| `cscript.exe` 或 JScript 执行失败 | 执行 `where cscript.exe`，确认 Windows Script Host 可运行 JScript 并通过 COM 访问 Windows Installer。 |
+| `Unexpected MSI metadata` | 将报错中的 `Template` 平台与目标架构核对（`Intel` 表示 x86），将 `ProductVersion` 与 Cargo 版本核对，将 `ProductLanguage` 与文件名中的语言核对（`en-US` 为 1033，`zh-CN` 为 2052）。 |
 | `Missing script: "desktop:build:windows:all"` | 确认当前目录同时包含 `package.json` 和 `src-tauri/`，并检查当前版本的 `package.json` 是否定义了该脚本。 |
 
 #### macOS 双架构构建
@@ -396,7 +425,7 @@ Linux 自启动项写入 `$XDG_CONFIG_HOME/autostart/clipanchor.desktop`；未�
 3. 点击 **Pin** 后，弹窗保持置顶，并显示 **Copy**、**Unpin** 等操作。
 4. 在「剪贴板」或「收藏夹」的固定顶栏搜索当前列表，或点「新增文本」。从「收藏夹」新增的文本会自动收藏。记录卡片上可收藏、编辑文本或重新置顶。
 5. 在设置页面调整主题、语言、缩放、隐私过滤、自动销毁时间和数据清理策略；快捷键仅在受支持平台显示，Linux 同时隐藏快捷键和弹窗位置设置。
-6. 开启自启动后，下次登录系统时 ClipAnchor 会进入后台轻量模式；双击托盘图标或点击“显示 ClipAnchor”可恢复主窗口，Windows 与 macOS 也可使用已配置快捷键。
+6. 开启自启动后，下次登录系统时 ClipAnchor 会进入后台轻量模式。要恢复主窗口，请在托盘菜单中选择 **显示 ClipAnchor**，或在支持的桌面环境中用鼠标左键单击托盘图标。Windows 与 macOS 也可使用已配置的快捷键。
 
 **检索与复制**　Windows 和 macOS 上，用全局主窗口快捷键唤回「剪贴板」或「收藏夹」时，搜索框会选中原搜索词，保留筛选和勾选。按 ↑ 或 ↓ 定位，按回车复制。设置输入和打开的对话框会保留焦点。默认的「智能处理」仅在通过全局快捷键唤起后成功复制时收起主窗口。也可在「复制后主窗口」中选择「始终保持」或「始终收起」。该设置同样适用于双击记录和点击复制按钮。
 
@@ -475,13 +504,7 @@ ClipAnchor 内置英文和简体中文，其他语言可通过本地 JSON 扩展
 
 ### 安装语言包
 
-将完成的 JSON 文件复制到：
-
-```text
-data/locales/
-```
-
-返回 ClipAnchor 设置页，点击“打开语言目录”右侧的“刷新语言包”。后端会立即重新扫描当前 `data/locales/`，无需退出托盘进程或重启软件。
+在设置中点击 **打开语言目录**，进入[当前数据目录](#数据位置)下的 `locales/`。将完成的 JSON 文件复制到这里，再返回设置点击 **刷新语言文件**。ClipAnchor 会立即重新扫描该目录，无需重启。
 
 ### 增量更新判断
 
@@ -509,8 +532,8 @@ ClipAnchor 会将扩展语言包与当前英文界面文案进行比较：
 
 - **有可用更新**：语言包仍可使用，但存在缺失、变化或已删除的键；
 - **文件错误/损坏**：文件不能被安全加载，需要修复或重新生成；
-- 语言没有显示时，请确认文件位于 `data/locales/`、扩展名为 `.json`、文件名是有效语言标签，并且 JSON 格式正确；
-- 修改文件后点击“刷新语言包”即可重新读取；若文件仍未显示，请检查设置页展示的实际语言目录路径；
+- 如果语言未显示，请在设置中点击 **打开语言目录**，确认文件位于当前使用的 `locales/` 目录。检查文件名是否由有效语言标签和 `.json` 扩展名组成，以及 JSON 格式是否正确。
+- 修改文件后，请在设置中点击 **刷新语言文件**。
 - 界面出现英文回退通常表示某些键缺失；
 - 占位符显示异常通常表示原始 `{...}` 占位符被修改或删除。
 
@@ -530,7 +553,8 @@ data/
 ├── settings.json
 ├── locales/
 ├── resources/
-├── exports/        # JSON 和 CSV 历史导出均包含记录属性。
+├── exports/        # 历史记录导出到系统保存对话框中选定的位置。
+├── webview2/       # 仅 Windows，位于当前使用的数据目录中。
 ├── updates/
 └── logs/
     ├── clipanchor.log
@@ -539,7 +563,7 @@ data/
 
 日志会在当前文件过大时自动轮转。设置 → 日志管理中提供日志占用、保留天数、打开日志目录、刷新和清理入口。
 
-迁移便携版时，请一并复制程序和同级 `data/` 目录，替换前先备份。Git 会忽略本仓库中默认的 `portable/` 和 `release/portable/` 目录。自定义输出目录及其中的数据也请勿提交。
+迁移便携版时，请复制整个便携目录，保留程序和同级的 `data/`，Windows 上还须保留 `ClipAnchor.portable` 标记文件。替换前请先备份整个目录。Git 会忽略本仓库中默认的 `portable/` 和 `release/portable/` 目录。自定义输出目录及其中的数据也请勿提交。
 
 ## 隐私与数据安全
 
@@ -559,14 +583,16 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 
 点击 **检查更新** 可查看进度和结果。应用仅选择 `release-vX.Y.Z` 正式版。预发布版可从 [Releases](https://github.com/SELFEMO/ClipAnchor/releases) 手动下载。
 
-- Windows 更新按正在运行的应用架构（x64、ARM64 或 x86）选择 NSIS EXE，传入 `/S`，便携布局再传入 `/D=` 指定当前目录。缺少对应 EXE 时不切换架构，也不改用 MSI。NSIS 升级后如果仍有旧 WiX 安装项，请勿直接卸载该项，以免删除便携目录内的文件。
+- Windows 首次安装时，`install-windows.ps1` 按系统原生架构选包。应用内更新按正在运行的应用架构（x64、ARM64 或 x86）选择 NSIS EXE。缺少对应 EXE 时不切换架构，也不改用 MSI。安装版传入 `/S`，便携版传入 `/S /NS /D=<原目录>` 以原地更新。NSIS 升级后如果仍有旧 WiX 安装项，请勿直接卸载该项，以免删除便携目录内的文件。
 - macOS 选择对应架构的 DMG，替换前验证暂存应用的完整签名。旧应用包内遗留的数据会备份到 `~/Library/Application Support/ClipAnchor/legacy-bundle-data-<本次安装编号>`。
 - Linux 系统包更新要求运行中的程序架构（x64 或 ARM64）、Tauri 的 DEB/RPM 标记、发行版 `ID` 或 `ID_LIKE` 和已安装的 `clip-anchor` 软件包记录一致。ClipAnchor 解析主程序真实路径，并通过 `dpkg-query` 或 `rpm` 核对归属。归属不明或缺少对应资产时停止自动更新，不切换架构或包型。便携版请手动更新。
 - Homebrew 用户请使用上表的升级命令。应用通过 Caskroom 中的应用链接或 Linux Cellar 路径识别受管理的副本，识别后会跳过安装包下载。
 
 **从 1.0.2 升级**。该版本客户端仍依赖独立校验文件。首次升级到不附带该文件的版本时，请使用 Homebrew 或手动安装对应安装包。此后新客户端会直接使用 GitHub 提供的摘要。
 
-复用 `data/updates/` 中的完整安装包前，应用会核对资产 URL 指纹、预期大小和 SHA-256。下载只允许通过 HTTPS 访问指定的 GitHub 主机，文件先写入同目录临时文件，校验通过后再重命名。点击 **立即更新** 时，若安装包路径超出 `data/updates/` 或与下载记录不符，应用将拒绝安装。在支持自动安装的平台上，独立助手会执行替换并重启应用。
+安装包缓存在[活动数据目录](#数据位置)下的 `updates/` 中。复用完整安装包前，应用会核对资产 URL 指纹、预期大小和 SHA-256。复用有效缓存时保留旧安装包。下载新包时，应用只通过 HTTPS 访问指定的 GitHub 主机，先写入同目录临时文件，校验通过并重命名后才清理旧安装包。清理失败仅产生警告，不阻止更新。
+
+点击 **立即更新** 时，若安装包路径超出该 `updates/` 目录或与下载记录不符，应用将拒绝安装。在支持自动安装的平台上，独立助手会执行替换并重启应用。
 
 Linux 端会在 **立即更新** 时重新核对安装渠道、缓存文件名、校验收据、SHA-256 及软件包名称、版本和架构。用户确认后，安装助手再次校验暂存副本，仅通过 `pkexec` 提权执行 `dpkg` 或 `rpm`。助手以当前桌面用户身份重启 ClipAnchor，并等待目标程序确认启动。若缺少 `pkexec`，ClipAnchor 会请求 `xdg-open` 打开已校验的安装包并保持运行，请手动完成安装和重启。
 
@@ -578,7 +604,7 @@ Linux 端会在 **立即更新** 时重新核对安装渠道、缓存文件名�
 | `src/` | React 前端，包括主界面、剪贴板页、设置页、弹窗页、接口封装、多语言、Hooks 和全局样式。 |
 | `src/locales/` | 内置英文与简体中文界面文案。 |
 | `src-tauri/` | Rust/Tauri 后端，包括剪贴板监听、数据库、托盘、自启动、快捷键、单实例、更新和窗口控制。产品版本只写在 `src-tauri/Cargo.toml`；安装包继承该版本，npm 包版本也从这里同步。 |
-| `data/` | 便携运行数据目录，用于保存数据库、设置、语言包、资源、导出文件、更新包和日志。 |
+| `data/` | 便携运行数据目录，用于保存数据库、设置、语言包、资源、更新包和日志。历史记录的导出位置可在系统保存对话框中另选。 |
 | `docs/index.html` | 独立官网页面，用于 GitHub Pages 或静态托管，不参与桌面应用运行。 |
 | `docs/i18n/` | 可公开发布的扩展语言包说明与 JSON 模板。 |
 | `scripts/` | 开发、校验、清理、构建产物收集和便携包打包脚本。 |

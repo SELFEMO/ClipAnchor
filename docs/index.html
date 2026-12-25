@@ -545,6 +545,7 @@
             <div id="packages"></div>
             <div class="release-links">
               <a class="link" href="https://github.com/SELFEMO/ClipAnchor/releases"><span data-zh="全部版本">All releases</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+              <span data-zh="可用架构以 GitHub 正式版为准。">Available architectures vary by release.</span>
             </div>
             <p id="macNote" hidden><span data-zh="新构建采用 Ad-hoc 签名，尚无 Developer ID 签名和 Apple 公证。如提示无法验证开发者，确认来源和完整性后可按 Apple 指引单独允许打开。若提示应用已损坏，请先核对架构、DMG 摘要和应用签名。">New builds use Ad-hoc signing without Developer ID or Apple notarization. If macOS cannot verify the developer, check the source and integrity before following Apple’s instructions. For a damaged-app alert, check the CPU, DMG digest and app signature first.</span> <a class="link" id="apple" href="https://support.apple.com/en-us/102445"><span data-zh="Apple 指引">Apple guidance</span></a></p>
             <p data-zh="Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。" id="linuxNote" hidden>Linux requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator.</p>
@@ -557,6 +558,7 @@
             <p data-zh="Intel 需要双架构 Cask。若配方仅列出 ARM64，请下载 Intel DMG。">Intel requires the dual-architecture Cask. If the Cask lists only ARM64, download the Intel DMG.</p>
             <div class="terminal"><code>brew install --cask selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <strong>Linux · x86_64 / ARM64</strong>
+            <p data-zh="可用架构及各自版本以 Linux Formula 为准。">Check the Linux Formula for supported architectures and their versions.</p>
             <div class="terminal"><code>brew install --formula selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <span id="copyResult" role="status"></span>
             <details>
@@ -583,7 +585,7 @@
         <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/FAQ"><span data-zh="查看完整手册">More in the Wiki</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
       </div>
       <div>
-        <details><summary><span data-zh="数据保存在哪里？">Where is my data stored?</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p data-zh="请在「设置 → 数据管理」查看数据库路径。Windows 使用程序旁的 data/，macOS 使用 ~/Library/Application Support/ClipAnchor。Linux 使用可写的程序同级目录或 XDG 数据目录。Linux Homebrew 通过 CLIPANCHOR_DATA_DIR 指定路径。">Open Settings → Data management to see the database path. Windows uses data/ next to the executable. macOS uses ~/Library/Application Support/ClipAnchor. Linux uses a writable local folder or the XDG data directory. Homebrew on Linux sets CLIPANCHOR_DATA_DIR.</p></details>
+        <details><summary><span data-zh="数据保存在哪里？">Where is my data stored?</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p data-zh="请以「设置 → 数据管理」显示的数据库路径为准。Windows v2.0.1 安装版使用 %LOCALAPPDATA%\ClipAnchor\data。只有 clipanchor.exe 旁有 ClipAnchor.portable 文件时，才会启用便携模式并使用同级 data/ 目录。仅有 data/ 目录不会启用便携模式。macOS 使用 ~/Library/Application Support/ClipAnchor。Linux 使用可写的程序同级目录或 XDG 数据目录。Linux Homebrew 通过 CLIPANCHOR_DATA_DIR 指定路径。">Check Settings → Data management for the actual database path. On Windows, the installed version of v2.0.1 uses %LOCALAPPDATA%\ClipAnchor\data. Portable mode uses data/ next to clipanchor.exe only if the ClipAnchor.portable file is also there. The data/ folder alone does not enable portable mode. macOS uses ~/Library/Application Support/ClipAnchor. Linux uses a writable local folder or the XDG data directory. Homebrew on Linux sets CLIPANCHOR_DATA_DIR.</p></details>
         <details><summary><span data-zh="能只记录历史，不显示弹窗吗？">Can I keep history without popups?</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p data-zh="可以。在基础设置里关闭置顶服务，保留历史记录服务。暂停监听会同时暂停两项服务。">Yes. Turn off Pin service and keep History service enabled. Pausing listening stops both services until you resume.</p></details>
         <details><summary><span data-zh="怎么备份文字、图片和文件？">How do I back up my clips?</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p data-zh="JSON 和 CSV 导出记录及资源路径。要保留图片和设置，请彻底退出应用，再备份整个数据目录。引用的原始文件需要另外保存。">Export JSON or CSV for records and paths. To keep images and settings, quit the app and back up the entire data folder. Keep referenced files separately.</p></details>
         <details><summary><span data-zh="Mac 应该选哪种安装包？">Which Mac installer do I need?</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p data-zh="打开苹果菜单 → 关于本机。Apple M 系列芯片选 Apple Silicon，英特尔处理器选 Intel。打开 DMG 后，将 ClipAnchor 拖入「应用程序」，推出镜像再启动已安装的副本。">Open Apple menu → About This Mac. Choose Apple Silicon for an Apple M-series chip or Intel for an Intel processor. In the DMG, drag ClipAnchor into Applications, eject the disk and open the installed copy.</p></details>
@@ -830,7 +832,9 @@
         windows: [windowsPrefix + '.exe', windowsPrefix + '_en-US.msi', windowsPrefix + '_zh-CN.msi'],
         linux: [linuxPrefix + linuxFormat]
       };
-      status.textContent = version;
+      status.textContent = os === 'windows'
+        ? version + ' · ' + tr('Use the NSIS EXE for installation and updates. For manual installation, choose the MSI for your language.','安装和更新请用 NSIS 安装包（EXE）。手动安装可按语言选择 MSI。')
+        : version;
       for (const name of names[os]) {
         const matches = release.assets.filter(asset => asset?.name === name);
         if (!matches.length) continue;

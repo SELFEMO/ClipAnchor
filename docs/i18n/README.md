@@ -33,7 +33,7 @@ Use `-`, not `_`.
 
 ## 3. Keep placeholders unchanged
 
-The following tokens are inserted at runtime and must not be translated or removed:
+Use the `messages` object in `src/locales/en.js` to find all placeholders for each key. These are just a few examples of placeholders that ClipAnchor fills in at runtime.
 
 ```text
 {language}
@@ -41,9 +41,11 @@ The following tokens are inserted at runtime and must not be translated or remov
 {error}
 {days}
 {size}
+{favorites}
+{preview}
 ```
 
-A translated sentence may move the placeholder to a natural position, but the placeholder spelling must remain identical.
+You may move placeholders to suit the word order of your translation. Keep each placeholder's spelling, braces and number of occurrences identical to the English message.
 
 ## 4. Validate JSON
 
@@ -58,13 +60,9 @@ Requirements:
 
 ## 5. Install the pack
 
-Copy the completed file to:
+Go to **Settings → Appearance → Open language folder**. Copy the completed file into the folder that opens (`locales/` inside the active data directory).
 
-```text
-data/locales/
-```
-
-Return to Settings and click **Reload language packs** beside **Open language folder**. ClipAnchor rescans the active directory immediately without restarting.
+Return to Settings and click **Reload language files** beside **Open language folder**. ClipAnchor rescans the active directory immediately without restarting.
 
 ## 6. Update detection
 
