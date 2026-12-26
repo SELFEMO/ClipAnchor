@@ -17,7 +17,7 @@
 
 ClipAnchor is a cross-platform clipboard pinning tool built with Rust, Tauri, and React. It monitors copied text, images, and files in the background, turns them into compact desktop popups, and saves non-sensitive content into local history. Important items can be favorited, pinned again, copied back to the clipboard, searched, and managed from the history list.
 
-**v2.1.0 is in development and has not been released.** It adds **Quick Entry** on Windows and macOS so you can paste recently copied text or a saved snippet into the field where you’re typing. The latest stable release, [release-v2.0.1](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v2.0.1), does not include Quick Entry.
+**v2.1.0 is in development and has not been released.** It adds **Quick Entry** on Windows and macOS so you can paste recently copied text or a saved snippet into the field where you’re typing. The latest stable release, [release-v2.1.0](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v2.1.0), does not include Quick Entry.
 
 ClipAnchor is designed to stay **portable** and **quiet**. Portable layouts keep a `data/` folder beside the executable. Homebrew installations use a separate [user data folder](#data-location). When launched at system startup, ClipAnchor enters Lite mode by default: no main window is shown, while the tray icon, clipboard monitor, and database service keep running silently.
 
