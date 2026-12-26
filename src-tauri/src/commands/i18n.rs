@@ -101,10 +101,43 @@ fn language_pack_for_disk(pack: &LanguagePackPayload) -> LanguagePackPayload {
 
 #[tauri::command]
 pub fn list_language_packs(required_keys: serde_json::Value, state: State<'_, AppState>) -> Result<Vec<LanguagePackPayload>, String> {
+    scan_language_packs(required_keys, &state)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn quick_entry_language_pack(state: &AppState, locale: &str) -> Option<(String, HashMap<String, String>)> {
+    let keys = [
+        "quickEntryTitle", "quickEntryRecent", "quickEntryBlank", "quickEntryLines", "quickEntryKeys",
+        "quickEntryEmpty", "quickEntryPermissionRequired", "quickEntryNoTarget", "quickEntryTargetLost",
+        "quickEntryWriteFailed", "quickEntryCopied",
+    ];
+    window_language_pack(state, locale, |key| keys.contains(&key))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn window_language_pack(
+    state: &AppState,
+    locale: &str,
+    include: impl Fn(&str) -> bool,
+) -> Option<(String, HashMap<String, String>)> {
+    let code = normalize_language_code(locale);
+    if code.is_empty() || code == "auto" || is_core_language_code(&code) { return None; }
+    let packs = scan_language_packs(serde_json::Value::Null, state).ok()?;
+    let base = code.split('-').next()?;
+    let pack = packs.iter().find(|pack| pack.code == code && pack.integrity != "corrupt")
+        .or_else(|| packs.iter().find(|pack| pack.code == base && pack.integrity != "corrupt"))?;
+    let messages = pack.messages.iter()
+        .filter(|(key, _)| include(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Some((pack.code.clone(), messages))
+}
+
+fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Result<Vec<LanguagePackPayload>, String> {
     let reference_messages = language_pack_reference_messages(required_keys);
     let mut required_keys = reference_messages.keys().cloned().collect::<Vec<_>>();
     required_keys.sort();
-    let directory = language_pack_dir(&state);
+    let directory = language_pack_dir(state);
     if !directory.exists() { return Ok(Vec::new()); }
     app_log::info(&state.paths, "i18n", format!("checking language pack directory {}", directory.to_string_lossy()));
 

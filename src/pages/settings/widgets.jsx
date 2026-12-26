@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckCircle2, HelpCircle, Info, Minus, Plus, RotateCcw, TriangleAlert } from 'lucide-react';
+import { Check, CheckCircle2, ChevronDown, HelpCircle, Info, Minus, Plus, RotateCcw, TriangleAlert } from 'lucide-react';
 import { captureShortcutValue } from '../../shortcutDisplay.js';
 
 export function Switch({ checked, onChange }) {
@@ -43,38 +43,96 @@ export function Segmented({ value, options, onChange, className = '' }) {
 }
 
 export function DropdownSelect({ value, options, onChange, disabled = false, ariaLabel = '' }) {
-  const [open, setOpen] = useState(false);
-  const current = options.find((option) => option.value === value) || options[0];
+  const trigger = useRef(null);
+  const menu = useRef(null);
+  const [highlight, setHighlight] = useState(null);
+  const open = highlight !== null && !disabled;
+  const selected = Math.max(0, options.findIndex((option) => option.value === value));
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const button = trigger.current;
+    const pane = button.closest('.settings-scroll');
+    const bounds = pane.getBoundingClientRect();
+    const rect = button.getBoundingClientRect();
+    const above = rect.top - Math.max(0, bounds.top) - 8 - 6;
+    const below = Math.min(window.innerHeight, bounds.bottom) - rect.bottom - 8 - 6;
+    const list = menu.current;
+    const row = Math.max(...Array.from(list.children, (item) => item.getBoundingClientRect().height));
+    list.style.setProperty('--option-height', `${row}px`);
+    const height = (count) => count * row + (count - 1) * 2 + 12;
+    let count = Math.min(6, options.length);
+    const up = below < height(count) && above > below;
+    const space = up ? above : below;
+    while (count > 1 && height(count) > space) count--;
+    list.classList.toggle('above', up);
+    list.style.maxHeight = `${Math.min(space, height(count))}px`;
+    list.style.left = `${Math.max(Math.max(0, bounds.left) + 8 - rect.left,
+      Math.min(0, Math.min(window.innerWidth, bounds.right) - 8 - rect.right))}px`;
+    const close = () => setHighlight(null);
+    pane.addEventListener('scroll', close);
+    window.addEventListener('resize', close);
+    return () => {
+      pane.removeEventListener('scroll', close);
+      window.removeEventListener('resize', close);
+    };
+  }, [open, options.length]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const item = menu.current.children[highlight];
+    item.focus({ preventScroll: true });
+    item.scrollIntoView({ block: 'nearest' });
+  }, [open, highlight]);
 
   function choose(optionValue) {
-    setOpen(false);
+    setHighlight(null);
+    trigger.current.focus({ preventScroll: true });
     if (optionValue !== value) onChange(optionValue);
+  }
+
+  function handleKey(event) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = highlight + (event.key === 'ArrowDown' ? 1 : -1);
+      setHighlight(open ? Math.max(0, Math.min(options.length - 1, next)) : selected);
+    } else if (open && event.key === 'Escape') {
+      event.preventDefault();
+      choose(value);
+    } else if (open && event.key === 'Enter') {
+      event.preventDefault();
+      choose(options[highlight].value);
+    }
   }
 
   return (
     <div
       className={`codex-dropdown ${open ? 'open' : ''}`}
+      onKeyDown={handleKey}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+        if (!event.currentTarget.contains(event.relatedTarget)) setHighlight(null);
       }}
     >
       <button
+        ref={trigger}
         type="button"
         className="codex-dropdown-button"
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel}
         disabled={disabled}
-        onClick={() => setOpen((next) => !next)}
+        onMouseDown={(event) => { if (open) event.preventDefault(); }}
+        onClick={() => setHighlight(open ? null : selected)}
       >
-        <span>{current?.label || value}</span>
-        <i aria-hidden="true">⌄</i>
+        <span title={options[selected]?.label}>{options[selected]?.label || value}</span>
+        <ChevronDown size={16} aria-hidden="true" />
       </button>
       {open ? (
-        <div className="codex-dropdown-menu" role="listbox">
+        <div className="codex-dropdown-menu" role="listbox" aria-label={ariaLabel} ref={menu}>
           {options.map((option) => (
             <button
               key={option.value}
+              tabIndex={-1}
               type="button"
               role="option"
               aria-selected={option.value === value}
@@ -83,7 +141,7 @@ export function DropdownSelect({ value, options, onChange, disabled = false, ari
               onClick={() => choose(option.value)}
             >
               <span>{option.label}</span>
-              {option.value === value ? <em>✓</em> : null}
+              {option.value === value ? <Check size={16} aria-hidden="true" /> : null}
             </button>
           ))}
         </div>

@@ -2,6 +2,10 @@
 // objc 运行时桥接宏会展开旧的 cargo-clippy cfg；在 crate 根部收敛该依赖噪声，是为了让 macOS release 构建输出只保留真正需要处理的问题。
 // The Objective-C runtime bridge macros expand an old cargo-clippy cfg; containing that dependency noise at the crate root keeps macOS release output focused on actionable issues.
 
+#[cfg(target_os = "macos")]
+mod accessibility_drag;
+#[cfg(target_os = "macos")]
+mod accessibility_guide;
 mod app_log;
 mod atomic_file;
 mod app_menu;
@@ -17,6 +21,12 @@ mod secrets;
 mod macos_native;
 mod paths;
 mod popup;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod quick_entry;
+#[cfg(target_os = "macos")]
+mod quick_entry_macos;
+#[cfg(target_os = "windows")]
+mod quick_entry_windows;
 mod settings;
 mod shortcut;
 mod tray;
@@ -117,7 +127,7 @@ pub fn run() {
         app_log::error(&panic_log_paths, "panic", format!("{}", info));
     }));
 
-    let app = match tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             match shortcut::handle_external_shortcut_args(app, &args) {
@@ -166,7 +176,10 @@ pub fn run() {
             }
             _ => {}
         })
-        .manage(state)
+        .manage(state);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let builder = builder.manage(quick_entry::SessionState::default());
+    let app = match builder
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             list_language_packs,
@@ -186,6 +199,32 @@ pub fn run() {
             set_clipboard_paused,
             set_autostart,
             list_history,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::list_quick_entries,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::create_quick_entry,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::update_quick_entry,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::delete_quick_entry,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::move_quick_entry,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::get_quick_entry_panel,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::select_quick_entry,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quick_entry::cancel_quick_entry,
+            #[cfg(target_os = "macos")]
+            quick_entry::open_quick_entry_accessibility,
+            #[cfg(target_os = "macos")]
+            accessibility_guide::get_accessibility_guide,
+            #[cfg(target_os = "macos")]
+            accessibility_guide::is_accessibility_trusted,
+            #[cfg(target_os = "macos")]
+            accessibility_guide::show_accessibility_app,
+            #[cfg(target_os = "macos")]
+            accessibility_drag::set_accessibility_drag_region,
             delete_records,
             delete_records_force,
             clear_all_data,

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Activity, CheckCircle2, ClipboardList, Copy, Download, Info, Loader2, LogOut, Minus, Moon, RefreshCw, Settings, Sparkles, Square, Star, Sun, TriangleAlert, X } from 'lucide-react';
+import { Activity, CheckCircle2, ClipboardList, Copy, Download, Info, Loader2, LogOut, Minus, Moon, RefreshCw, Settings, Sparkles, Square, Star, Sun, TextCursorInput, TriangleAlert, X } from 'lucide-react';
 import { api } from './api.js';
 import { acceptSettings } from './settingsState.js';
 import { updateAction } from './updateState.js';
@@ -9,8 +9,11 @@ import { createTranslator, getReferenceMessages } from './i18n.js';
 import { resolveThemeClass, useDocumentThemeSync, useSystemThemePreference } from './theme.js';
 import { shortcutDisplayTokens } from './shortcutDisplay.js';
 import ClipboardPage from './pages/ClipboardPage.jsx';
+import QuickEntryPage from './pages/QuickEntryPage.jsx';
 import SettingsPage from './pages/SettingsPage.jsx';
 import PopupWindow from './popup/PopupWindow.jsx';
+import QuickEntryWindow from './popup/QuickEntryWindow.jsx';
+import AccessibilityGuideWindow from './popup/AccessibilityGuideWindow.jsx';
 import appIcon from './assets/clipanchor-icon.png';
 
 function viewFromUrl() {
@@ -214,6 +217,8 @@ export default function App() {
   const route = useMemo(viewFromUrl, []);
   // 弹窗使用独立生命周期，避免它消费主窗口更新提示或调用无权限的主窗口命令。
   // Popups have a separate lifecycle so they cannot consume main-window update prompts or invoke main-only commands.
+  if (route.view === 'quick-entry') return <QuickEntryWindow />;
+  if (route.view === 'accessibility-guide') return <AccessibilityGuideWindow />;
   return route.view === 'popup' ? <PopupWindow id={route.id} /> : <MainApp route={route} />;
 }
 
@@ -223,6 +228,7 @@ function MainApp({ route }) {
   const [actionError, setActionError] = useState('');
   const applySettings = (settings) => setBoot((current) => current ? { ...current, settings: acceptSettings(current.settings, settings) } : current);
   const [tab, setTab] = useState('clipboard');
+  const [focusQuickShortcut, setFocusQuickShortcut] = useState(false);
   const [titlebarContent, setTitlebarContent] = useState(null);
   const [shortcutActivation, setShortcutActivation] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -505,6 +511,7 @@ function MainApp({ route }) {
   }
 
   const isMacOS = boot.capabilities.platform === 'macos';
+  const quickEntrySupported = isMacOS || boot.capabilities.platform === 'windows';
   const hideAfterCopy = boot.settings.after_copy_behavior === 'hide'
     || (boot.settings.after_copy_behavior === 'smart' && shortcutActivation);
   const privacyMode = boot.settings.privacy_filter_mode === 'light' ? 'light' : 'off';
@@ -545,7 +552,13 @@ function MainApp({ route }) {
               <Star size={17} />
               <span>{t('favoritesNav')}</span>
             </button>
-            <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
+            {quickEntrySupported && (
+              <button className={tab === 'quick-entry' ? 'active' : ''} onClick={() => setTab('quick-entry')}>
+                <TextCursorInput size={17} />
+                <span>{t('quickEntryTitle')}</span>
+              </button>
+            )}
+            <button className={tab === 'settings' ? 'active' : ''} onClick={() => { setFocusQuickShortcut(false); setTab('settings'); }}>
               <Settings size={17} />
               <span>{t('settings')}</span>
             </button>
@@ -584,18 +597,28 @@ function MainApp({ route }) {
             {(boot.startup_issues || []).map((issue, index) => <RuntimeWarning key={index}>{issue}</RuntimeWarning>)}
             {boot.settings.credential_warning ? <RuntimeWarning>{credentialWarning(t, boot.settings)}</RuntimeWarning> : null}
             {actionError ? <RuntimeWarning error>{actionError}</RuntimeWarning> : null}
-            {tab !== 'settings' ? (
+            {tab === 'quick-entry' ? (
+              <QuickEntryPage
+                t={t}
+                titlebarContent={titlebarContent}
+                isMacOS={isMacOS}
+                shortcut={boot.settings.shortcuts.quick_entry}
+                onOpenShortcut={() => { setFocusQuickShortcut(true); setTab('settings'); }}
+                onEditingChange={setEditing}
+              />
+            ) : tab === 'clipboard' || tab === 'favorites' ? (
               <ClipboardPage
                 t={t}
                 refreshKey={refreshKey}
                 mode={tab}
+                quickEntrySupported={quickEntrySupported}
                 titlebarContent={titlebarContent}
                 updateDialogOpen={updateDialogOpen}
                 hideAfterCopy={hideAfterCopy}
                 onEditingChange={setEditing}
               />
             ) : (
-              <SettingsPage t={t} boot={boot} onBootChange={setBoot} onEditingChange={setEditing} updateStatus={updateStatus} onCheckUpdate={checkUpdate} languagePacks={languagePacks} onLanguagePacksChange={setLanguagePacks} />
+              <SettingsPage t={t} boot={boot} focusQuickShortcut={focusQuickShortcut} onBootChange={setBoot} onEditingChange={setEditing} updateStatus={updateStatus} onCheckUpdate={checkUpdate} languagePacks={languagePacks} onLanguagePacksChange={setLanguagePacks} />
             )}
           </div>
         </section>

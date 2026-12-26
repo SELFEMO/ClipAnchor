@@ -16,6 +16,37 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 
 #[cfg(target_os = "macos")]
+pub(crate) fn current_app_bundle() -> Option<std::path::PathBuf> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let directory = executable.parent()?;
+    let bundle = directory.parent()?.parent()?;
+    (directory.ends_with("Contents/MacOS") && bundle.extension()? == "app")
+        .then(|| bundle.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reveal_current_app() -> Result<(), String> {
+    let path = match current_app_bundle() {
+        Some(bundle) => bundle,
+        None => std::env::current_exe().map_err(|error| error.to_string())?,
+    };
+    unsafe {
+        let workspace_class = Class::get("NSWorkspace").ok_or("NSWorkspace is unavailable")?;
+        let workspace: *mut Object = msg_send![workspace_class, sharedWorkspace];
+        let url_class = Class::get("NSURL").ok_or("NSURL is unavailable")?;
+        let array_class = Class::get("NSArray").ok_or("NSArray is unavailable")?;
+        let ns_path = ns_string(path.to_str().ok_or("Application path is not valid UTF-8")?)?;
+        let url: *mut Object = msg_send![url_class, fileURLWithPath: ns_path];
+        if url.is_null() {
+            return Err("Cannot create the application file URL".into());
+        }
+        let urls: *mut Object = msg_send![array_class, arrayWithObject: url];
+        let _: () = msg_send![workspace, activateFileViewerSelectingURLs: urls];
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub fn read_file_paths_from_pasteboard() -> Result<Vec<String>, String> {
     // macOS Finder 复制文件时优先暴露 pasteboard item 的 file-url，读取它可以得到真实文件对象而不是退化文本。
     // macOS Finder exposes file-url pasteboard items for file copies; reading them preserves real file objects instead of falling back to text.

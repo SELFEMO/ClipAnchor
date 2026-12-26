@@ -5,6 +5,7 @@ import { ArrowUp, Copy, FileIcon, FolderOpen, ImageIcon, Layers, Pencil, Pin, Pl
 import { api } from '../api.js';
 import { safeImageSrc } from '../safeImageSrc.js';
 import { useTransientScrollbar } from '../useTransientScrollbar.js';
+import { QuickEntryEditor, QuickEntryNotice } from './QuickEntryPage.jsx';
 
 function iconFor(kind) {
   if (kind === 'image') return <ImageIcon size={18} />;
@@ -127,7 +128,7 @@ function TextRecordDialog({ mode, value, error, t, onChange, onCancel, onSave })
   );
 }
 
-export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, updateDialogOpen, hideAfterCopy, onEditingChange }) {
+export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, quickEntrySupported, updateDialogOpen, hideAfterCopy, onEditingChange }) {
   const favoriteMode = mode === 'favorites';
   const paneRef = useRef(null);
   useTransientScrollbar(paneRef);
@@ -141,6 +142,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, up
   const [visibleRecords, setRecords] = useState([]);
   const [selected, setSelected] = useState(new Set());
   const [dialogMode, setDialogMode] = useState(null);
+  const [savedEntry, setSavedEntry] = useState(null);
   const [editingId, setEditingId] = useState('');
   const [draftText, setDraftText] = useState('');
   const [textError, setTextError] = useState(null);
@@ -173,6 +175,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, up
 
   useEffect(() => {
     setKind('all');
+    setSavedEntry(null);
     setSelected(new Set());
     setActiveId(null);
   }, [favoriteMode]);
@@ -435,6 +438,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, up
         titlebarContent
       )}
       {actionError ? <p className="runtime-warning is-error" role="alert">{actionError}</p> : null}
+      {savedEntry && <QuickEntryNotice t={t} entry={savedEntry} onChange={setSavedEntry} />}
       <div className="clipboard-hero compact-history-hero">
         <div>
           <p className="eyebrow">{favoriteMode ? t('favoritesEyebrow') : t('historyEyebrow')}</p>
@@ -526,6 +530,13 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, up
                   <small>{new Date(record.created_at).toLocaleString()} · {humanBytes(record.bytes)}</small>
                 </div>
                 <div className="record-actions" onDoubleClick={(event) => event.stopPropagation()}>
+                  {favoriteMode && quickEntrySupported && record.kind === 'text' && (
+                    <button className="quick-entry-link" onClick={() => {
+                      setSavedEntry(null);
+                      setDraftText(record.text_content);
+                      setDialogMode('snippet');
+                    }}>{t('quickEntryFromFavorite')}</button>
+                  )}
                   {record.kind === 'text' && (
                     <button className="icon-action" onClick={() => startEditText(record)} title={t('editText')}>
                       <Pencil size={16} />
@@ -556,15 +567,20 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, up
 
       <ConfirmDialog config={confirmConfig} onClose={() => setConfirmConfig(null)} />
 
-      <TextRecordDialog
-        mode={dialogMode}
-        value={draftText}
-        error={textError}
-        t={t}
-        onChange={(value) => { setDraftText(value); setTextError(null); }}
-        onCancel={closeDialog}
-        onSave={saveTextRecord}
-      />
+      {dialogMode === 'snippet' ? (
+        <QuickEntryEditor t={t} draft={{ text: draftText }} onCancel={closeDialog}
+          onSaved={(entry) => { setSavedEntry(entry); closeDialog(); }} />
+      ) : (
+        <TextRecordDialog
+          mode={dialogMode}
+          value={draftText}
+          error={textError}
+          t={t}
+          onChange={(value) => { setDraftText(value); setTextError(null); }}
+          onCancel={closeDialog}
+          onSave={saveTextRecord}
+        />
+      )}
     </section>
   );
 }

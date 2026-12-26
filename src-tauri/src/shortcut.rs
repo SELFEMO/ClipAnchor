@@ -30,6 +30,8 @@ pub(crate) enum ShortcutAction {
     EnterLightMode,
     ToggleThemeMode,
     ToggleClipboardPause,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    QuickEntry,
 }
 
 impl ShortcutAction {
@@ -203,19 +205,10 @@ pub fn sync_shortcuts(app: &AppHandle, shortcuts: &ShortcutSettings) -> Result<(
     {
         let manager = app.global_shortcut();
         manager.unregister_all().map_err(|error| error.to_string())?;
-        let configured = [
-            &shortcuts.toggle_pin_service,
-            &shortcuts.toggle_history_service,
-            &shortcuts.toggle_main_window,
-            &shortcuts.enter_light_mode,
-            &shortcuts.toggle_theme_mode,
-            &shortcuts.toggle_clipboard_pause,
-        ];
-
         let mut errors = Vec::new();
         #[cfg(target_os = "windows")]
         let mut failed_bindings = HashSet::new();
-        for shortcut in configured {
+        for (_, shortcut) in shortcut_entries(shortcuts) {
             match parse_shortcut(shortcut) {
                 Ok(parsed) => {
                     if let Err(error) = manager.register(parsed) {
@@ -375,6 +368,10 @@ fn action_for_pressed_shortcut(shortcuts: &ShortcutSettings, pressed: &Shortcut)
     } else if shortcut_matches(&shortcuts.toggle_clipboard_pause, pressed) {
         Some(ShortcutAction::ToggleClipboardPause)
     } else {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if shortcut_matches(&shortcuts.quick_entry, pressed) {
+            return Some(ShortcutAction::QuickEntry);
+        }
         None
     }
 }
@@ -393,6 +390,11 @@ pub(crate) fn handle_portal_action(
 fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: ShortcutAction) -> Result<(), String> {
     app_log::info(&state.paths, "shortcut", format!("shortcut action: {:?}", action));
     match action {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        ShortcutAction::QuickEntry => {
+            crate::quick_entry::open(app);
+            return Ok(());
+        }
         ShortcutAction::ToggleMainWindow => return toggle_main_window(app),
         ShortcutAction::EnterLightMode => return crate::window_control::hide_main_window(app, crate::window_control::HideReason::Lite),
         ShortcutAction::ToggleThemeMode => {}
@@ -407,6 +409,8 @@ fn handle_action(app: &AppHandle, state: &crate::models::AppState, action: Short
             ShortcutAction::ToggleThemeMode => settings.theme = if settings.theme == "light" { "dark".into() } else { "light".into() },
             ShortcutAction::ToggleClipboardPause => settings.clipboard_paused = !settings.clipboard_paused,
             ShortcutAction::ToggleMainWindow | ShortcutAction::EnterLightMode => {}
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            ShortcutAction::QuickEntry => {}
         }
     })?;
     // 快捷键与界面共享原子提交和脱敏广播，避免保存失败或凭据跨窗口暴露。
@@ -482,7 +486,7 @@ fn canonical_shortcut_token(token: &str) -> String {
 }
 
 
-fn shortcut_entries(shortcuts: &ShortcutSettings) -> [(&'static str, &str); 6] {
+fn shortcut_entries(shortcuts: &ShortcutSettings) -> impl IntoIterator<Item = (&'static str, &str)> {
     [
         ("toggle_pin_service", shortcuts.toggle_pin_service.as_str()),
         ("toggle_history_service", shortcuts.toggle_history_service.as_str()),
@@ -490,6 +494,8 @@ fn shortcut_entries(shortcuts: &ShortcutSettings) -> [(&'static str, &str); 6] {
         ("enter_light_mode", shortcuts.enter_light_mode.as_str()),
         ("toggle_theme_mode", shortcuts.toggle_theme_mode.as_str()),
         ("toggle_clipboard_pause", shortcuts.toggle_clipboard_pause.as_str()),
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        ("quick_entry", shortcuts.quick_entry.as_str()),
     ]
 }
 
@@ -1519,6 +1525,7 @@ fn ensure_windows_keyboard_fallback(app: AppHandle) {
                 (ShortcutAction::EnterLightMode, settings_snapshot.shortcuts.enter_light_mode.as_str()),
                 (ShortcutAction::ToggleThemeMode, settings_snapshot.shortcuts.toggle_theme_mode.as_str()),
                 (ShortcutAction::ToggleClipboardPause, settings_snapshot.shortcuts.toggle_clipboard_pause.as_str()),
+                (ShortcutAction::QuickEntry, settings_snapshot.shortcuts.quick_entry.as_str()),
             ];
             let failed = WINDOWS_FALLBACK_BINDINGS.get_or_init(|| Mutex::new(HashSet::new()))
                 .lock().map(|bindings| bindings.clone()).unwrap_or_default();

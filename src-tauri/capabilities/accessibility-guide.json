@@ -1,0 +1,11 @@
+{
+  "identifier": "accessibility-guide",
+  "description": "macOS Quick Entry permission guide",
+  "windows": ["clipanchor-accessibility-guide"],
+  "platforms": ["macOS"],
+  "permissions": [
+    "allow-accessibility-guide-commands",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close"
+  ]
+}

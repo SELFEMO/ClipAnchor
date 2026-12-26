@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-accessibility-guide-commands"
+description = "Allow the macOS permission guide to check access and present the current app."
+commands.allow = ["get_accessibility_guide", "is_accessibility_trusted", "show_accessibility_app", "set_accessibility_drag_region"]

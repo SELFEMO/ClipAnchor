@@ -37,6 +37,7 @@ pub struct ShortcutSettings {
     pub enter_light_mode: String,
     pub toggle_theme_mode: String,
     pub toggle_clipboard_pause: String,
+    pub quick_entry: String,
 }
 
 impl Default for ShortcutSettings {
@@ -48,6 +49,7 @@ impl Default for ShortcutSettings {
             enter_light_mode: "Ctrl+Shift+L".into(),
             toggle_theme_mode: "Ctrl+Shift+T".into(),
             toggle_clipboard_pause: "Ctrl+Shift+S".into(),
+            quick_entry: if cfg!(target_os = "macos") { "Control+Option+J" } else { "Ctrl+Alt+J" }.into(),
         }
     }
 }
@@ -92,6 +94,8 @@ pub struct AppSettings {
     pub ui_scale_percent: u32,
     pub dock_visibility: DockVisibility,
     pub after_copy_behavior: AfterCopyBehavior,
+    #[serde(deserialize_with = "deserialize_quick_entry_selection")]
+    pub quick_entry_default_selection: u8,
     pub auto_light_mode_enabled: bool,
     pub light_mode_minutes: u64,
     pub auto_hide_actions: bool,
@@ -123,6 +127,13 @@ pub struct AppSettings {
     pub shortcuts: ShortcutSettings,
 }
 
+fn deserialize_quick_entry_selection<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    match u8::deserialize(deserializer)? {
+        selection @ 0..=10 => Ok(selection),
+        _ => Err(serde::de::Error::custom("Quick Entry selection must be between 0 and 10")),
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -138,6 +149,7 @@ impl Default for AppSettings {
             ui_scale_percent: 100,
             dock_visibility: DockVisibility::Always,
             after_copy_behavior: AfterCopyBehavior::Smart,
+            quick_entry_default_selection: 1,
             auto_light_mode_enabled: false,
             light_mode_minutes: 5,
             auto_hide_actions: true,

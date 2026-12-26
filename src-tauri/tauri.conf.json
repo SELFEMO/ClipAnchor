@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "dragDropEnabled": false,
         "title": "ClipAnchor",
         "width": 1240,
         "height": 820,

@@ -1,6 +1,16 @@
 use crate::{clipboard_service, models::{ClipItem, ClipKind, ClipRecord, HistoryRecord}, paths::DataPaths};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, TransactionBehavior};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use rusqlite::OptionalExtension;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, serde::Serialize)]
+pub struct QuickEntry {
+    pub id: String,
+    pub text: String,
+    pub position: i64,
+}
 
 #[derive(Clone, Debug)]
 pub struct CaptureSaveOutcome {
@@ -34,6 +44,15 @@ pub fn init(paths: &DataPaths) -> Result<(), String> {
             content_hash TEXT NOT NULL DEFAULT '',
             is_pinned INTEGER NOT NULL DEFAULT 0
         );"
+    ).map_err(|error| error.to_string())?;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS quick_entries (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            position INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS quick_entries_position ON quick_entries(position);"
     ).map_err(|error| error.to_string())?;
     ensure_columns(&db)?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS records_created_at ON records(created_at); CREATE INDEX IF NOT EXISTS records_is_pinned ON records(is_pinned);").map_err(|error| error.to_string())?;
@@ -237,6 +256,76 @@ pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Ve
     ).map_err(|error| error.to_string())?;
     let rows = stmt.query_map(params![favorites, record_kind, query.to_ascii_lowercase(), limit], row_to_record).map_err(|error| error.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn list_quick_entries(paths: &DataPaths, limit: Option<u32>) -> Result<Vec<QuickEntry>, String> {
+    let db = conn(paths)?;
+    let mut stmt = db.prepare("SELECT id, text, position FROM quick_entries ORDER BY position LIMIT ?1").map_err(|error| error.to_string())?;
+    let rows = stmt.query_map(params![limit.map(i64::from).unwrap_or(-1)], row_to_quick_entry).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn row_to_quick_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuickEntry> {
+    Ok(QuickEntry { id: row.get(0)?, text: row.get(1)?, position: row.get(2)? })
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn create_quick_entry(paths: &DataPaths, text: &str) -> Result<QuickEntry, String> {
+    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let position: i64 = tx.query_row("SELECT min(coalesce(max(position), 0) + 1, 11) FROM quick_entries", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    tx.execute("UPDATE quick_entries SET position = position + 1 WHERE position >= ?1", params![position]).map_err(|error| error.to_string())?;
+    let entry = QuickEntry { id: uuid::Uuid::new_v4().to_string(), text: text.to_string(), position };
+    tx.execute("INSERT INTO quick_entries (id, text, position) VALUES (?1, ?2, ?3)", params![entry.id, entry.text, position]).map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(entry)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn update_quick_entry(paths: &DataPaths, id: &str, text: &str) -> Result<QuickEntry, String> {
+    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
+    let db = conn(paths)?;
+    db.query_row("UPDATE quick_entries SET text = ?1 WHERE id = ?2 RETURNING id, text, position", params![text, id], row_to_quick_entry)
+        .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn delete_quick_entry(paths: &DataPaths, id: &str) -> Result<(), String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let position: i64 = tx.query_row("DELETE FROM quick_entries WHERE id = ?1 RETURNING position", params![id], |row| row.get(0))
+        .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())?;
+    tx.execute("UPDATE quick_entries SET position = position - 1 WHERE position > ?1", params![position]).map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn move_quick_entry(paths: &DataPaths, id: &str, before_id: Option<&str>) -> Result<(), String> {
+    let mut connection = conn(paths)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
+    let from = quick_entry_position(&tx, id)?;
+    let to = if let Some(before_id) = before_id {
+        let before = quick_entry_position(&tx, before_id)?;
+        before - i64::from(from < before)
+    } else {
+        tx.query_row("SELECT max(position) FROM quick_entries", [], |row| row.get(0)).map_err(|error| error.to_string())?
+    };
+    let shift = if from < to { -1 } else { 1 };
+    tx.execute(
+        "UPDATE quick_entries SET position = CASE WHEN id = ?1 THEN ?2 ELSE position + ?3 END
+         WHERE position BETWEEN ?4 AND ?5",
+        params![id, to, shift, from.min(to), from.max(to)],
+    ).map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn quick_entry_position(db: &Connection, id: &str) -> Result<i64, String> {
+    db.query_row("SELECT position FROM quick_entries WHERE id = ?1", params![id], |row| row.get(0))
+        .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())
 }
 
 pub fn get(paths: &DataPaths, id: &str) -> Result<Option<HistoryRecord>, String> {

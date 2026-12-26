@@ -9,7 +9,7 @@ import { AppearanceSection } from './settings/AppearanceSection.jsx';
 import { DataSection } from './settings/DataSection.jsx';
 import { PositionMap } from './settings/PositionMap.jsx';
 import { PrivacySection } from './settings/PrivacySection.jsx';
-import { captureShortcut, HelpTip, SettingName, SettingsSoftDialog, Switch } from './settings/widgets.jsx';
+import { captureShortcut, DropdownSelect, HelpTip, SettingName, SettingsSoftDialog, Switch } from './settings/widgets.jsx';
 
 const shortcutLabels = {
   toggle_pin_service: 'shortcutPinService',
@@ -17,7 +17,8 @@ const shortcutLabels = {
   toggle_main_window: 'shortcutMainWindow',
   enter_light_mode: 'shortcutLiteMode',
   toggle_theme_mode: 'shortcutThemeMode',
-  toggle_clipboard_pause: 'shortcutClipboardPause'
+  toggle_clipboard_pause: 'shortcutClipboardPause',
+  quick_entry: 'quickEntryTitle'
 };
 
 const defaultShortcuts = {
@@ -26,7 +27,8 @@ const defaultShortcuts = {
   toggle_main_window: 'Ctrl+Shift+X',
   enter_light_mode: 'Ctrl+Shift+L',
   toggle_theme_mode: 'Ctrl+Shift+T',
-  toggle_clipboard_pause: 'Ctrl+Shift+S'
+  toggle_clipboard_pause: 'Ctrl+Shift+S',
+  quick_entry: 'Ctrl+Alt+J'
 };
 
 const shortcutOrder = [
@@ -35,7 +37,8 @@ const shortcutOrder = [
   'toggle_main_window',
   'enter_light_mode',
   'toggle_theme_mode',
-  'toggle_clipboard_pause'
+  'toggle_clipboard_pause',
+  'quick_entry'
 ];
 
 function shortcutConflictMessage(conflict, t) {
@@ -160,7 +163,15 @@ function readMessageStatus(status, key) {
   };
 }
 
-export default function SettingsPage({ t, boot, onBootChange, onEditingChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
+export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange, onEditingChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
+  const quickShortcut = useRef(null);
+  useEffect(() => {
+    if (focusQuickShortcut) {
+      quickShortcut.current.scrollIntoView({ block: 'center' });
+      quickShortcut.current.focus({ preventScroll: true });
+    }
+  }, [focusQuickShortcut]);
+
   const [settings, setSettings] = useState(() => normalizeSettings(boot.settings));
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -917,6 +928,7 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
                     <span className={`shortcut-input-shell ${warning ? 'has-warning' : ''}`}>
                       <input
                         className={warning ? 'conflict' : ''}
+                        ref={key === 'quick_entry' ? quickShortcut : null}
                         value={formatShortcutForDisplay(value)}
                         onKeyDown={(event) => captureShortcut(event, (nextValue) => updateShortcuts(key, nextValue))}
                         onChange={() => {}}
@@ -941,6 +953,27 @@ export default function SettingsPage({ t, boot, onBootChange, onEditingChange, u
                 );
               })}
             </div>
+            <div className="setting-row window-preference quick-entry-preference">
+              <SettingName>{t('quickEntryDefault')}</SettingName>
+              <DropdownSelect
+                ariaLabel={t('quickEntryDefault')}
+                value={settings.quick_entry_default_selection}
+                onChange={(quick_entry_default_selection) => update({ quick_entry_default_selection })}
+                options={Array.from({ length: 11 }, (_, value) => ({
+                  value,
+                  label: value === 0 ? t('quickEntryLatest') : t('quickEntryPosition').replace('{position}', value)
+                }))}
+              />
+            </div>
+            {isMac && (
+              <div className="setting-row window-preference">
+                <SettingName>{t('quickEntryPermissionRequired')}</SettingName>
+                <button className="soft-button" onClick={() => api.openQuickEntryAccessibility()
+                  .catch((error) => showSettingsAlert(t('quickEntryTitle'), String(error), 'error'))}>
+                  {t('quickEntryAccessibility')}
+                </button>
+              </div>
+            )}
           </div>
         ) : null}
 

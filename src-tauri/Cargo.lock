@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "clipanchor"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -610,6 +610,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "url",
  "uuid",
+ "windows",
  "windows-sys 0.59.0",
  "winreg",
 ]

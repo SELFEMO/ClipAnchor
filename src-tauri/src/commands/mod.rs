@@ -42,6 +42,10 @@ pub fn get_bootstrap(window: tauri::WebviewWindow, state: State<'_, AppState>) -
         payload["settings"] = popup_settings(&settings);
         payload["startup_issues"] = serde_json::json!([]);
     }
+    #[cfg(target_os = "macos")]
+    if window.label() == "main" {
+        payload["capabilities"]["quick_entry_accessibility_trusted"] = crate::quick_entry_macos::accessibility_trusted().into();
+    }
     Ok(payload)
 }
 

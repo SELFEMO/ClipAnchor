@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-quick-entry-panel-commands"
+description = "Allow the Quick Entry panel to read and act on its current session."
+commands.allow = ["get_quick_entry_panel", "select_quick_entry", "cancel_quick_entry"]

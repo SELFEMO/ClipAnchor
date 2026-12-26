@@ -43,7 +43,11 @@ Use the `messages` object in `src/locales/en.js` to find all placeholders for ea
 {size}
 {favorites}
 {preview}
+{position}
+{shortcut}
 ```
+
+Quick Entry uses `{position}` for a snippet’s position in the panel and `{shortcut}` for the key combination to paste manually.
 
 You may move placeholders to suit the word order of your translation. Keep each placeholder's spelling, braces and number of occurrences identical to the English message.
 

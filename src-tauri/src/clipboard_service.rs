@@ -359,7 +359,13 @@ fn poll_once(app: &AppHandle, state: &AppState, last_signature: &mut String, las
             match read_clipboard_text() {
                 Ok(Some(text)) => {
                     let signature = clipboard_change_signature(&content_hash_for_bytes("text", text.as_bytes()));
-                    process_changed_signature(last_signature, signature, || process_capture(app, state, &settings, epoch, || Ok(item_from_text(text, &settings))))?;
+                    process_changed_signature(last_signature, signature, || {
+                        #[cfg(target_os = "windows")]
+                        if crate::quick_entry_windows::clipboard_has_quick_entry_marker() { return Ok(()); }
+                        #[cfg(target_os = "macos")]
+                        if crate::quick_entry_macos::clipboard_has_quick_entry_marker() { return Ok(()); }
+                        process_capture(app, state, &settings, epoch, || Ok(item_from_text(text, &settings)))
+                    })?;
                 }
                 Ok(None) => {}
                 Err(error) => return Err(format!("text clipboard read failed: {}", error)),

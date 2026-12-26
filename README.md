@@ -17,6 +17,8 @@
 
 ClipAnchor is a cross-platform clipboard pinning tool built with Rust, Tauri, and React. It monitors copied text, images, and files in the background, turns them into compact desktop popups, and saves non-sensitive content into local history. Important items can be favorited, pinned again, copied back to the clipboard, searched, and managed from the history list.
 
+**v2.1.0 is in development and has not been released.** It adds **Quick Entry** on Windows and macOS so you can paste recently copied text or a saved snippet into the field where you’re typing. The latest stable release, [release-v2.0.1](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v2.0.1), does not include Quick Entry.
+
 ClipAnchor is designed to stay **portable** and **quiet**. Portable layouts keep a `data/` folder beside the executable. Homebrew installations use a separate [user data folder](#data-location). When launched at system startup, ClipAnchor enters Lite mode by default: no main window is shown, while the tray icon, clipboard monitor, and database service keep running silently.
 
 > This project is still undergoing continuous development. Before downloading, installing, or upgrading, we recommend that you read the release notes and back up your important data.
@@ -28,6 +30,10 @@ This project was implemented with AI-assisted programming.
 Before public release or production use, review the code, test every target platform, verify clipboard capture, popup, history, autostart, installer, and update behavior with your own sample set, and confirm all third-party binary licenses.
 
 ## Current Verification Status
+
+**v2.1.0** — The local release build succeeded on Apple Silicon (ARM64). The standalone app and the app inside the DMG passed strict signature checks. First launch, permissions and Quick Entry after installation still need testing. Windows, Linux and Intel Mac testing is pending.
+
+### v2.0.1 and earlier builds
 
 Both multi-architecture builds succeeded for the v2.0.1 development version. `npm run desktop:build:windows:all` produced six installers and `npm run desktop:build:linux:all` produced four packages.
 
@@ -51,14 +57,15 @@ This table is a compact release checklist. Re-test long-running background behav
 
 | Area | Capability |
 |---|---|
-| Pinned popups | Creates an independent desktop popup for each copy action, with Pin, Copy, Unpin, auto-destroy, drag, and smart stacking. |
+| Pinned popups | Copied items appear in independent desktop popups with Pin, Copy, Unpin, auto-destroy, drag, and smart stacking. |
 | Clipboard types | Supports text, images, files, and mixed clipboard content. |
 | Lite mode | Startup launch runs silently without showing the main window; the UI can be restored from the tray, or from a shortcut on supported platforms. |
 | Single instance | Relaunching ClipAnchor activates and foregrounds the existing main window instead of leaving another long-running process. |
 | History | Local SQLite history with search, type filters, text editing, single delete, batch delete, and pin-from-history. |
 | Favorites | Favorite items are shown separately and remain in normal history; normal cleanup keeps them by default. |
+| Quick Entry | Press **Ctrl+Alt+J** on Windows or **Control+Option+J** on macOS by default. Quick Entry only pastes into editable, non-password text fields and skips recording its own clipboard writes in history. |
 | Privacy filter | Off by default. Light checks copied text and file paths and skips potentially sensitive content. |
-| Shortcuts | Global actions for the pin service, history service, main window, Lite mode, and theme on Windows and macOS; the setting is hidden on Linux. |
+| Shortcuts | Global actions for Quick Entry, the pin service, history service, main window, Lite mode, and theme on Windows and macOS; the setting is hidden on Linux. |
 | Data tools | Import/export JSON or metadata-complete CSV history, clean records by age, show the database location, and manage rotated runtime logs. |
 | Appearance | Dark, light, and system themes, UI scale, popup scale, transient scrollbars, and animation controls. |
 | Localization | Built-in English and Simplified Chinese, plus local extension language packs with incremental updates. |
@@ -107,8 +114,17 @@ If an earlier build shows “Stored credentials are unavailable”, start with t
 
 New builds use Ad-hoc signing. They have no Developer ID signature or Apple notarization. The Cask preserves quarantine.
 
-- **Developer cannot be verified.** If you trust the source and have verified the download, try opening ClipAnchor, then use **System Settings → Privacy & Security → Open Anyway** for this app. See [Apple’s instructions](https://support.apple.com/en-us/102445).
+- **Developer cannot be verified.** If you trust the source and have verified the download, try opening ClipAnchor. If macOS offers **Open Anyway** for ClipAnchor under **System Settings → Privacy & Security**, follow [Apple’s instructions](https://support.apple.com/en-us/102445).
 - **App is damaged.** Stop and check the CPU architecture and the DMG’s SHA-256 against the digest for that exact GitHub asset. Check the installed bundle with `codesign --verify --deep --strict --verbose=2 "/Applications/ClipAnchor.app"`. A modified resource or invalid nested signature can cause this alert. If verification fails, download a fresh copy or report the release.
+
+### Quick Entry permissions on macOS
+
+Quick Entry needs permission to find the active text field and paste the text you select. Choose **Open permission guide** in **Settings** or on the **Quick Entry** page when prompted. The guide opens the appropriate pane in System Settings. This permission is separate from Gatekeeper’s first-launch check and cannot resolve an “App is damaged” alert.
+
+- **Before macOS 27** — Open **Accessibility**. On **macOS 27.0–27.2**, use **Device Control and Data Access** instead. In either pane, enable ClipAnchor in the list. If it’s missing, drag the app icon from the guide to the list, or click **+** and select the running copy of ClipAnchor.app.
+- **macOS 27.3 and later** — In **System & App Protection Override**, click **+** and select ClipAnchor from recent requests. If it’s missing, use **Choose App…** to select the running copy. Select only the apps you want to paste into and confirm.
+
+Use **Show in Finder** to locate the running copy. When running a development executable outside an app bundle, the guide omits the drag icon and reveals the executable in Finder. Approve the request for that process. Once the guide detects access, try the displayed shortcut in an app you authorized. If the text was only copied, press **⌘V** to paste.
 
 ### Homebrew
 
@@ -446,6 +462,22 @@ Linux autostart entries are written to `$XDG_CONFIG_HOME/autostart/clipanchor.de
 
 **Enter Lite automatically.** This option is off by default under **Settings → Sizing and timing**. Once enabled, Lite starts after the main window stays out of focus for 5 minutes. You can adjust the delay from 1 to 180 minutes. Refocusing or closing the window cancels the timer. Editing text or having unsaved settings prevents automatic entry. Lite temporarily hides the macOS Dock icon. Reopening the main window restores your Dock preference.
 
+### Quick Entry on Windows and macOS
+
+**Save and organize snippets.** In **Favorites**, choose **Save as snippet** on a text record. You can edit the snippet without changing the original favorite. In **Quick Entry**, choose **New snippet** to start from scratch. Clear the search box to drag snippets into order.
+
+The first 10 positions form **Panel snippets**. When all 10 are taken, a new snippet goes into position 11, at the top of **More snippets**. Choose **Move to panel** to put a snippet in position 10. The previous occupant moves to **More snippets** and stays available.
+
+**Paste into another app.** Focus an editable text field and press the Quick Entry shortcut. The panel shows up to two recent text records from history and up to 10 saved snippets. Click an item or use ↑ and ↓ to select it and press Enter to paste. To cancel, press Esc, press the shortcut again, or switch away from the panel.
+
+The selected text stays on the clipboard after pasting. If the original field is no longer available or the clipboard write fails, the panel tells you what went wrong. If copying succeeded but the paste failed, you can paste the text manually.
+
+**Choose the initial selection.** In Settings, **Default panel selection** offers 11 choices. Select **Most recently copied text** or a frequent snippet position from 1 to 10. The default is **Frequent snippet 1**. The position follows the current order. If that position is missing, the panel selects the first snippet for that session. If the chosen group is empty, it selects the first item in the other group. Your preference stays saved.
+
+Settings dropdowns open above or below the control to fit the available space. Scroll to see more options, or use ↑ and ↓ to move, Enter to confirm and Esc to cancel.
+
+**History transfers.** JSON and CSV history exports do not include independently saved snippets or their order. Importing history leaves your snippets unchanged.
+
 ## Extension language packs
 
 ClipAnchor includes English and Simplified Chinese. Other languages can be loaded from local JSON extension packs.
@@ -616,7 +648,7 @@ The helper does not download missing dependencies. When upgrading an older Linux
 | Path | Purpose |
 |---|---|
 | `src/index.html` | Vite entry for the desktop application. Production builds emit `dist/index.html` for the Tauri main and popup windows. |
-| `src/` | React frontend, including the main shell, Clipboard page, Settings page, popup page, API wrapper, localization, hooks, and global styles. |
+| `src/` | React frontend, including the main shell, Clipboard and Favorites, Quick Entry, Settings, clipboard popups, the Quick Entry panel, the macOS permission guide, API wrapper, localization, hooks, and global styles. |
 | `src/locales/` | Built-in English and Simplified Chinese message sources. |
 | `src-tauri/` | Rust/Tauri backend for clipboard monitoring, database access, tray, autostart, shortcuts, single instance, updates, and window control. The product version is set only in `src-tauri/Cargo.toml`; installers inherit it, and npm package files are synced from it. |
 | `data/` | Portable runtime data for the database, settings, language packs, resources, updates and logs. The system Save dialog lets you choose a separate location for history exports. |
