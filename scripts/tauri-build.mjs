@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { resolveNodeBinary } from './node-tool.mjs';
 import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, parseBuildTarget, prepareWindowsBuildEnv, resolveRepoRoot } from './toolchain.mjs';
 import { syncNpmPackageVersion } from './app-version.mjs';
@@ -52,7 +52,7 @@ function main() {
         ? ['deb', 'rpm']
         : [];
 
-  if (linuxEnv?.bundleEnv) {
+  if (isLinuxTarget) {
     tauriArgs.push('--no-bundle');
   } else if (bundleTargets.length) {
     // 每个平台只请求其支持的安装包，是为了避免 Tauri 在 npm run 构建期间为其他平台目标输出无意义警告。
@@ -72,13 +72,13 @@ function main() {
     tauriArgs.push('--target', targetTriple);
   }
 
+  const releaseDir = join(root, 'src-tauri', 'target', targetTriple, 'release');
   const previous = new Map();
   const statOptions = { bigint: true, throwIfNoEntry: false };
   if (isWindowsTarget || isLinuxTarget) {
     stage = 'installer snapshot';
-    const bundle = join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle');
     for (const format of bundleTargets) {
-      const dir = join(bundle, format);
+      const dir = join(releaseDir, 'bundle', format);
       if (!existsSync(dir)) continue;
       const prefix = format === 'rpm' ? `ClipAnchor-${version}-` : `ClipAnchor_${version}_`;
       for (const name of readdirSync(dir)) {
@@ -92,9 +92,22 @@ function main() {
 
   stage = 'Tauri build';
   runTauri(tauriArgs, isMacTarget ? { ...process.env, TAURI_BUNDLER_DMG_IGNORE_CI: 'true' } : linuxEnv?.buildEnv || buildEnv);
-  if (linuxEnv?.bundleEnv) {
+  if (isLinuxTarget) {
     stage = 'Tauri bundle';
-    runTauri([tauriEntry, 'bundle', '--ci', '--bundles', bundleTargets.join(','), '--target', targetTriple], linuxEnv.bundleEnv);
+    process.umask(0o022);
+    chmodSync(join(releaseDir, 'clipanchor'), 0o755);
+    const iconDir = mkdtempSync(join(releaseDir, 'bundle-icons-'));
+    process.once('exit', () => rmSync(iconDir, { recursive: true, force: true }));
+    const config = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+    const icon = config.bundle.icon.filter(file => file.endsWith('.png')).map(file => {
+      const copy = join(iconDir, basename(file));
+      writeFileSync(copy, readFileSync(join(root, 'src-tauri', file)), { mode: 0o644 });
+      return copy;
+    });
+    const bundleArgs = [tauriEntry, 'bundle', '--ci', '--bundles', bundleTargets.join(','),
+      '--config', JSON.stringify({ bundle: { icon } })];
+    if (targetTriple) bundleArgs.push('--target', targetTriple);
+    runTauri(bundleArgs, linuxEnv.bundleEnv || linuxEnv.buildEnv);
   }
 
   stage = 'installer freshness check';
