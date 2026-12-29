@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use std::sync::atomic::Ordering;
 
 #[tauri::command]
+// ACL 已限制凭据命令仅主窗口可调，后端仍显式核验窗口 label 作为纵深防御；弹窗 bootstrap 必须保持脱敏视图。
+// ACL restricts credential commands to the main window, and the backend re-checks the label for defense in depth; popup bootstraps stay redacted.
 pub fn get_bootstrap(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let is_popup = window.label().starts_with("clipanchor-popup-");
     let settings = state.settings.lock().map_err(|error| error.to_string())?.clone();
@@ -40,6 +42,7 @@ pub fn get_bootstrap(window: tauri::WebviewWindow, state: State<'_, AppState>) -
     }).map_err(|error| error.to_string())?;
     if is_popup {
         payload["settings"] = popup_settings(&settings);
+        payload["paths"] = serde_json::json!({});
         payload["startup_issues"] = serde_json::json!([]);
     }
     #[cfg(target_os = "macos")]
@@ -93,8 +96,15 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
     // 与捕获共用写入顺序，让暂停确认后不再出现使用旧设置的延迟提交。
     // Sharing the capture write order prevents delayed commits using old settings after a pause has been acknowledged.
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
-    let mut guard = state.settings.lock().map_err(|error| error.to_string())?;
-    let previous = guard.clone();
+    for (key, range) in [("ui_scale_percent", 50..=200), ("auto_destroy_seconds", 2..=60), ("history_limit", 0..=10_000)] {
+        if patch.0.get(key).and_then(serde_json::Value::as_u64).is_some_and(|value| !range.contains(&value)) {
+            return Err(format!("Setting value out of range: {}", key));
+        }
+    }
+    for key in ["popup_x", "popup_y"] {
+        if let Some(value) = patch.0.get(key).and_then(serde_json::Value::as_f64) { validate_popup_coordinate(value)?; }
+    }
+    let previous = state.settings.lock().map_err(|error| error.to_string())?.clone();
     let mut next = settings::merge_patch(&previous, patch)?;
     if !crate::shortcut::global_shortcuts_supported() { next.shortcuts = previous.shortcuts.clone(); }
     validate_shortcuts(&next)?;
@@ -111,7 +121,6 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
     let persistence = (|| {
         if autostart_changed {
             autostart::apply_with_data(next.auto_start, &state.paths.root, &state.paths.data)?;
-            next.auto_start = autostart::reconcile_with_data(next.auto_start, &state.paths.root, &state.paths.data)?;
         }
         settings::save(&state.paths, &next)
     })();
@@ -125,6 +134,7 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
         }
         return Err(if failures.is_empty() { error } else { format!("{}; {}", error, failures.join("; ")) });
     }
+    let mut guard = state.settings.lock().map_err(|error| error.to_string())?;
     if settings::capture_settings_changed(&previous, &next) { state.capture_epoch.fetch_add(1, Ordering::SeqCst); }
     next.settings_epoch = previous.settings_epoch.saturating_add(1);
     *guard = next.clone();
@@ -137,11 +147,21 @@ pub fn save_settings(patch: settings::SettingsPatch, app: AppHandle, state: Stat
     Ok(next)
 }
 
+fn validate_popup_coordinate(value: f64) -> Result<(), String> {
+    if !value.is_finite() || value < 0.0 { return Err("Invalid popup position".into()); }
+    Ok(())
+}
+
+const MAX_CREDENTIAL_BYTES: usize = 4096;
+
 #[tauri::command]
+// ACL 已限制凭据命令仅主窗口可调，后端仍显式核验窗口 label 作为纵深防御；弹窗 bootstrap 必须保持脱敏视图。
+// ACL restricts credential commands to the main window, and the backend re-checks the label for defense in depth; popup bootstraps stay redacted.
 pub fn set_translation_credential(provider: String, value: String, window: tauri::WebviewWindow, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
     if window.label() != "main" { return Err("credentialMainWindowOnly".into()); }
     if !matches!(provider.as_str(), "uapis" | "mymemory") { return Err("translationApiInvalid".into()); }
-    if value.len() > 4096 { return Err("credentialTooLong".into()); }
+    if value.len() > MAX_CREDENTIAL_BYTES { return Err("credentialTooLong".into()); }
+    if value.chars().any(char::is_control) { return Err("credentialInvalid".into()); }
     let _storage = state.storage_lock.lock().map_err(|_| "credentialChangeFailed")?;
     let mut guard = state.settings.lock().map_err(|_| "credentialChangeFailed")?;
     let mut next = guard.clone();
@@ -172,106 +192,33 @@ pub fn set_translation_credential(provider: String, value: String, window: tauri
 }
 
 #[tauri::command]
-pub fn set_pin_service(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    app_log::info(&state.paths, "settings", format!("pin service set to {}", enabled));
-    let updated = update_settings_flag(&state, |settings| settings.pin_service_enabled = enabled)?;
-    // 手动点击和快捷键都必须广播同一个设置事件，避免主界面、设置页和弹窗出现状态不一致。
-    // Manual clicks and shortcuts must broadcast the same settings event so the main UI, settings page, and popups never drift apart.
-    emit_settings(&app, &updated);
-    Ok(updated)
-}
-
-#[tauri::command]
-pub fn set_history_service(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    app_log::info(&state.paths, "settings", format!("history service set to {}", enabled));
-    let updated = update_settings_flag(&state, |settings| settings.history_service_enabled = enabled)?;
-    // 手动点击和快捷键都必须广播同一个设置事件，避免主界面、设置页和弹窗出现状态不一致。
-    // Manual clicks and shortcuts must broadcast the same settings event so the main UI, settings page, and popups never drift apart.
-    emit_settings(&app, &updated);
-    Ok(updated)
-}
-
-#[tauri::command]
-pub fn set_privacy_mode(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    app_log::info(&state.paths, "settings", format!("legacy privacy mode set to {}", enabled));
-    let updated = update_settings_flag(&state, |settings| {
-        settings.privacy_mode = enabled;
-        settings.privacy_filter_mode = if enabled { "light".into() } else { "off".into() };
-    })?;
-    emit_settings(&app, &updated);
-    Ok(updated)
-}
-
-#[tauri::command]
-pub fn set_privacy_filter_mode(mode: String, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    app_log::info(&state.paths, "settings", format!("privacy filter mode requested: {}", mode));
-    let normalized = match mode.as_str() {
-        "off" | "light" => mode,
-        "smart" => "light".into(),
-        _ => "light".into(),
-    };
-    let updated = update_settings_flag(&state, |settings| {
-        // 新旧设置同时写入，是为了兼容已有 settings.json 中的布尔隐私字段和新三段式过滤模式。
-        // Both the legacy boolean and the new three-level mode are written so existing settings.json files remain compatible.
-        settings.privacy_mode = normalized != "off";
-        settings.privacy_filter_mode = normalized;
-    })?;
-    emit_settings(&app, &updated);
-    Ok(updated)
-}
-
-#[tauri::command]
-pub fn set_clipboard_paused(paused: bool, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    app_log::info(&state.paths, "settings", format!("clipboard pause set to {}", paused));
-    let updated = update_settings_flag(&state, |settings| settings.clipboard_paused = paused)?;
-    emit_settings(&app, &updated);
-    Ok(updated)
-}
-
-#[tauri::command]
 pub fn set_autostart(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
     save_settings(settings::SettingsPatch(serde_json::json!({"auto_start": enabled})), app, state)
-}
-
-fn update_settings_flag<F>(state: &State<'_, AppState>, change: F) -> Result<AppSettings, String>
-where
-    F: FnOnce(&mut AppSettings),
-{
-    settings::commit(state.inner(), change)
 }
 
 #[tauri::command]
 pub fn get_data_usage(state: State<'_, AppState>) -> Result<DataUsagePayload, String> {
     let bytes = directory_size(&state.paths.data)?;
-    Ok(DataUsagePayload { bytes, display: human_size(bytes as i64) })
+    Ok(DataUsagePayload { bytes, display: app_log::human_size(bytes) })
 }
 
 fn directory_size(path: &Path) -> Result<u64, String> {
-    if !path.exists() {
-        return Ok(0);
-    }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.to_string()),
+    };
     let mut total = 0u64;
-    for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
+    for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
-        let metadata = entry.metadata().map_err(|error| error.to_string())?;
-        if metadata.is_dir() {
-            total += directory_size(&entry.path())?;
-        } else {
-            total += metadata.len();
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        if kind.is_dir() {
+            total = total.saturating_add(directory_size(&entry.path())?);
+        } else if kind.is_file() {
+            total = total.saturating_add(entry.metadata().map_err(|error| error.to_string())?.len());
         }
     }
     Ok(total)
-}
-
-fn human_size(bytes: i64) -> String {
-    let units = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value > 1024.0 && unit < units.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{:.1} {}", value, units[unit])
 }
 
 #[tauri::command]

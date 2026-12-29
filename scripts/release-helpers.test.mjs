@@ -1,3 +1,5 @@
+// 覆盖 Homebrew 配方筛选/不可变摘要保护及便携版载荷校验逻辑的离线单元测试。
+// Offline unit tests covering Homebrew recipe selection, digest immutability, and portable payload checks.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';

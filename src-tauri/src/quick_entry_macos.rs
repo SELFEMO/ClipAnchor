@@ -1,3 +1,6 @@
+// macOS 快捷入口原生适配：AX 可编辑目标捕获、焦点恢复、剪贴板防回环标记与 CGEvent 粘贴投递。
+// macOS Quick Entry native adapter: AX editable-target capture, focus restoration, clipboard loop marker, and CGEvent paste delivery.
+
 use objc::{
     msg_send,
     rc::autoreleasepool,
@@ -8,6 +11,7 @@ use std::{
     cell::RefCell,
     ffi::{c_char, c_void},
     ptr::{self, NonNull},
+    sync::OnceLock,
 };
 use tauri::WebviewWindow;
 
@@ -113,6 +117,8 @@ struct Rect {
     size: Size,
 }
 
+// CfObject 接管 CoreFoundation +1 引用并在 Drop 时 CFRelease；NativeTarget 滞留主线程 TLS，跨线程仅传递会话编号 id。
+// CfObject owns a +1 CoreFoundation reference and calls CFRelease on Drop; NativeTarget stays in main-thread TLS while only the numeric session ID crosses threads.
 struct CfObject(NonNull<c_void>);
 
 impl CfObject {
@@ -130,12 +136,12 @@ impl CfObject {
         self.0.as_ptr()
     }
 
-    fn equals(&self, other: CfRef) -> bool {
-        unsafe { CFEqual(self.as_ptr(), other) != 0 }
+    fn equals(&self, other: &Self) -> bool {
+        unsafe { CFEqual(self.as_ptr(), other.as_ptr()) != 0 }
     }
 
     fn equals_string(&self, text: &str) -> bool {
-        Self::string(text).is_some_and(|value| self.equals(value.as_ptr()))
+        Self::string(text).is_some_and(|value| self.equals(&value))
     }
 
     fn attribute(&self, name: &str) -> Result<Option<Self>, i32> {
@@ -163,10 +169,11 @@ impl CfObject {
         self.attribute(name)
             .ok()
             .flatten()
-            .is_some_and(|current| current.equals(expected.as_ptr()))
+            .is_some_and(|current| current.equals(expected))
     }
 
-    // The caller must pair the requested AXValue kind with its matching C layout.
+    // SAFETY: 调用方必须保证请求的 AXValue 类型枚举与输出结构体 C 内存布局严格一致。
+    // SAFETY: The caller must pair the requested AXValue kind with its matching C layout.
     unsafe fn ax_value<T: Default>(&self, kind: u32) -> Option<T> {
         if CFGetTypeID(self.as_ptr()) != AXValueGetTypeID() {
             return None;
@@ -345,7 +352,7 @@ impl Drop for Target {
 
 extern "C" fn release_target(context: *mut c_void) {
     let _ = NATIVE_TARGET.try_with(|slot| {
-        let mut slot = slot.borrow_mut();
+        let Ok(mut slot) = slot.try_borrow_mut() else { return };
         if slot.0 == context as usize {
             slot.1 = None;
         }
@@ -386,6 +393,7 @@ pub(crate) fn capture_target() -> Result<Option<Target>, String> {
     let Some(system) = CfObject::from_owned(unsafe { AXUIElementCreateSystemWide() }) else {
         return Ok(None);
     };
+    unsafe { AXUIElementSetMessagingTimeout(system.as_ptr(), 0.25) };
     let Some(app) = CfObject::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
         return Ok(None);
     };
@@ -442,7 +450,7 @@ fn is_editable_text(element: &CfObject) -> bool {
         .attribute("AXEnabled")
         .ok()
         .flatten()
-        .is_some_and(|enabled| enabled.equals(unsafe { kCFBooleanTrue }))
+        .is_some_and(|enabled| unsafe { enabled.as_ptr() == kCFBooleanTrue })
     {
         return false;
     }
@@ -561,28 +569,31 @@ pub(crate) fn accessibility_trusted() -> bool {
 fn has_post_event_access() -> bool {
     // 保留仓库现有的最低 macOS 版本。旧版系统以辅助功能授权为准。
     // Preserve this app's existing macOS minimum. Older systems rely on Accessibility trust.
-    unsafe {
+    type Preflight = unsafe extern "C" fn() -> bool;
+    static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
+    let preflight = PREFLIGHT.get_or_init(|| unsafe {
         let symbol = dlsym(RTLD_DEFAULT, c"CGPreflightPostEventAccess".as_ptr());
-        if symbol.is_null() {
-            return true;
-        }
-        let preflight: unsafe extern "C" fn() -> bool = std::mem::transmute(symbol);
-        preflight()
-    }
+        (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(symbol))
+    });
+    preflight.is_none_or(|check| unsafe { check() })
 }
 
-pub(crate) fn macos_version() -> (isize, isize) {
+pub(crate) fn macos_version() -> Result<(isize, isize), String> {
     #[repr(C)]
     struct OperatingSystemVersion {
         major: isize,
         minor: isize,
         patch: isize,
     }
-    unsafe {
-        let info: *mut Object = msg_send![Class::get("NSProcessInfo").unwrap(), processInfo];
+    autoreleasepool(|| unsafe {
+        let class = Class::get("NSProcessInfo").ok_or("NSProcessInfo is unavailable")?;
+        let info: *mut Object = msg_send![class, processInfo];
+        if info.is_null() {
+            return Err("Could not read the macOS version".into());
+        }
         let version: OperatingSystemVersion = msg_send![info, operatingSystemVersion];
-        (version.major, version.minor)
-    }
+        Ok((version.major, version.minor))
+    })
 }
 
 pub(crate) fn open_accessibility_settings() -> Result<(), String> {
@@ -590,7 +601,8 @@ pub(crate) fn open_accessibility_settings() -> Result<(), String> {
     autoreleasepool(|| unsafe {
         let workspace = workspace().ok_or("NSWorkspace is unavailable")?;
         let url_class = Class::get("NSURL").ok_or("NSURL is unavailable")?;
-        let address = CfObject::string(if macos_version().0 >= 13 {
+        let version = macos_version()?;
+        let address = CfObject::string(if version.0 >= 13 {
             "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
         } else {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -600,7 +612,7 @@ pub(crate) fn open_accessibility_settings() -> Result<(), String> {
         if url.is_null() {
             return Err("Could not create the macOS Accessibility settings URL".into());
         }
-        if crate::accessibility_guide::uses_app_picker() && !accessibility_trusted() {
+        if crate::accessibility_guide::uses_app_picker(version) && !accessibility_trusted() {
             let dictionary = Class::get("NSDictionary").ok_or("NSDictionary is unavailable")?;
             let options: CfRef = msg_send![dictionary, dictionaryWithObject: kCFBooleanTrue forKey: kAXTrustedCheckOptionPrompt];
             AXIsProcessTrustedWithOptions(options);
@@ -637,6 +649,9 @@ pub(crate) fn write_text(_window: &WebviewWindow, text: &str) -> Result<(), Stri
             return Err("Could not prepare the macOS clipboard item".into());
         }
         let items: *mut Object = msg_send![array_class, arrayWithObject: item];
+        if items.is_null() {
+            return Err("Could not prepare the macOS clipboard items".into());
+        }
         // 标记与原文放在同一个 item，目标应用照常读取纯文本，本应用监听可以跳过该次写入。
         // The marker and the original text share one item. The destination reads plain text and ClipAnchor's monitor skips this write.
         let _: isize = msg_send![pasteboard, clearContents];

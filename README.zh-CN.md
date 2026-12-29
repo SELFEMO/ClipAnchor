@@ -13,11 +13,15 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/SELFEMO/ClipAnchor/releases/latest">
+    <img src="https://img.shields.io/github/v/release/SELFEMO/ClipAnchor?display_name=release&label=Release" alt="Latest Release" />
+  </a>
+</p>
+
 ## 项目简介
 
 ClipAnchor 是一个使用 Rust、Tauri 与 React 构建的跨平台剪贴板置顶工具。它会在后台监听文本、图片和文件复制行为，把内容整理成轻量桌面弹窗，并把非敏感内容写入本地历史记录。重要内容可以收藏、再次置顶、复制回剪贴板，也可以在历史列表中快速搜索和管理。
-
-**主线 v2.1.0 尚未发布。** 该版本在 Windows 和 macOS 上新增「快捷键入」，可将最近复制的文本或保存的片段直接粘贴到当前输入框。
 
 ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布局使用程序同级 `data/` 目录，Homebrew 安装使用独立的[用户数据目录](#数据位置)。开机自启动时默认进入后台轻量模式，不弹出主界面，只保留托盘图标、剪贴板监听和数据库服务。
 
@@ -31,23 +35,21 @@ ClipAnchor 的核心目标是 **“便携”** 和 **“安静”**。便携布�
 
 ## 当前验证状态
 
-**v2.1.0**　在 Apple Silicon（ARM64）本机上已完成发布构建，独立应用和 DMG 内的应用均通过严格签名校验。安装后的首次启动、权限授予和快捷键入功能仍待验收。Windows、Linux 和 Intel Mac 尚未验收。
+下表汇总以往的构建和测试记录。各版本的发版验收结果以 [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases) 中对应的发行说明为准。
 
-### v2.0.1 及更早版本的构建记录
-
-v2.0.1 开发版的两条双架构构建命令均已成功执行。本轮 `npm run desktop:build:windows:all` 生成六个安装包，`npm run desktop:build:linux:all` 生成四个软件包。
+在以往的 x64 和 ARM64 双架构构建中，`npm run desktop:build:windows:all` 生成了六个安装包，`npm run desktop:build:linux:all` 生成了四个软件包。
 
 | 平台 | 架构 | 构建与打包 | 运行与升级 |
 |---|---|---|---|
-| Windows | x64 | 本轮生成一个 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。 | 此前已通过桌面启动、托盘、剪贴板、历史记录、更新和命令行基础冒烟测试。 |
-| Windows | ARM64 | 本轮生成一个 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。此前原生构建的安装包已通过离线完整性校验。 | Windows ARM64 真机待验证。 |
-| Windows | x86 | 此前原生构建和打包成功，安装包已通过离线完整性校验。本轮未重建。 | x86 真机安装、运行、升级和卸载待验证。 |
-| Linux | x64 | 本轮生成一个 DEB 和一个 RPM。此前已在 Ubuntu x64 上完成原生构建。 | 此前的 Ubuntu x64 冒烟测试覆盖了桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置。 |
-| Linux | ARM64 | 本轮生成一个 DEB 和一个 RPM。此前已在 Ubuntu x64 上完成交叉编译和链接。 | Linux ARM64 真机待验证。 |
-| macOS | ARM64 | 本地已成功构建 APP 和 DMG。 | 此前已在 Apple Silicon 上通过 APP/DMG 运行冒烟测试。 |
-| macOS | x64 | 本地已成功构建 APP 和 DMG。`release-v1.0.2` 已发布 Intel DMG。 | Intel Mac 真机待验证。 |
+| Windows | x64 | 生成了一个 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。 | 此前已通过桌面启动、托盘、剪贴板、历史记录、更新和命令行基础冒烟测试。 |
+| Windows | ARM64 | 生成了一个 NSIS EXE 和两个 MSI（`en-US`、`zh-CN`）。此前原生构建的安装包已通过离线完整性校验。 | Windows ARM64 真机待验证。 |
+| Windows | x86 | 此前原生构建和打包成功，安装包已通过离线完整性校验。双架构构建不包含 x86。 | x86 真机安装、运行、升级和卸载待验证。 |
+| Linux | x64 | 生成了一个 DEB 和一个 RPM。此前已在 Ubuntu x64 上完成原生构建。 | 此前的 Ubuntu x64 冒烟测试覆盖了桌面启动、托盘、剪贴板、历史记录、轻量模式自启动和核心设置。 |
+| Linux | ARM64 | 生成了一个 DEB 和一个 RPM。此前已在 Ubuntu x64 上完成交叉编译和链接。 | Linux ARM64 真机待验证。 |
+| macOS | ARM64 | 本地已成功构建发布版 APP 和 DMG。独立应用和 DMG 内的应用均通过严格签名校验。 | 此前已在 Apple Silicon 上通过 APP/DMG 运行冒烟测试。安装后的首次启动、权限授予和快捷键入功能仍待验收。 |
+| macOS | x64 | 本地已成功构建 APP 和 DMG。此前已发布过 Intel DMG。 | Intel Mac 真机待验证。 |
 
-本地重新构建的四个 v2.0.1 Linux 安装包均已通过离线检查，确认了包完整性、ELF 架构和 `secret-tool` 强制依赖声明。两个架构的便携目录此前已通过完整性及架构检查。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
+本地重新构建的四个 Linux 安装包均已通过离线检查，确认了包完整性、ELF 架构和 `secret-tool` 强制依赖声明。两个架构的便携目录此前已通过完整性及架构检查。全局快捷键和窗口定位的现有限制见 [Linux 桌面说明](#linux-桌面说明)。
 
 这些产物仍需在对应目标系统上验证安装、桌面运行、应用内升级和卸载。macOS 和 Linux 还需验证通过 Homebrew Tap 安装的流程。
 
@@ -84,7 +86,7 @@ v2.0.1 开发版的两条双架构构建命令均已成功执行。本轮 `npm r
 
 ClipAnchor 面向使用 glibc 的 GNU/Linux。在目标机器上运行 `uname -m`，`x86_64` 选 **x64**，`aarch64` 选 **ARM64**。请按检测结果核对[官网下载页](https://selfemo.github.io/ClipAnchor/#download)的预选架构。若浏览器无法识别，请手动选择。按发行版选择 DEB 或 RPM，升级时保持原包型。
 
-请核对所选版本实际发布的文件。例如，[release-v1.0.2](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v1.0.2) 的 Linux 安装包仅有 x64 版。若缺少所需架构或包型，请[从源码构建](#linux-安装包构建)或等待对应文件发布。
+不同版本提供的 Linux 架构和包型可能不同，请以所选 Release 的实际资产列表为准。若缺少所需架构或包型，请[从源码构建](#linux-安装包构建)或等待对应文件发布。
 
 在下载目录运行 `sha256sum ./ClipAnchor_Linux_x64.deb`，将文件名换成实际下载的文件名。逐位比对该文件的 GitHub SHA-256 摘要，摘要缺失或不一致时停止安装。升级或卸载前请完全退出 ClipAnchor，并备份[实际使用的数据目录](#数据位置)。
 
@@ -95,7 +97,7 @@ ClipAnchor 面向使用 glibc 的 GNU/Linux。在目标机器上运行 `uname -m
 
 两种安装包的软件包名均为 `clip-anchor`，主程序均安装到 `/usr/bin/clipanchor`。请勿混装不同渠道的副本，保留包管理器的依赖和签名检查。桌面运行需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator，各发行版的软件包名称可能不同。
 
-**兼容性。** 在 Ubuntu 26.04.1 LTS（glibc 2.43）上构建的两个 v2.0.1 主程序均需要 `GLIBC_2.39` 符号版本，旧系统可能无法加载。目前尚未确定各发行版的最低支持版本。面向旧系统构建时请参考 [Tauri 构建环境选择说明](https://v2.tauri.app/distribute/debian/)。
+**兼容性。** 在 Ubuntu 26.04.1 LTS（glibc 2.43）上构建的 Linux 主程序均需要 `GLIBC_2.39` 符号版本，旧系统可能无法加载。目前尚未确定各发行版的最低支持版本。面向旧系统构建时请参考 [Tauri 构建环境选择说明](https://v2.tauri.app/distribute/debian/)。
 
 #### Linux 翻译密钥
 
@@ -633,7 +635,7 @@ ClipAnchor 会处理用户复制的文本、图片和文件路径。
 - Linux 系统包更新要求运行中的程序架构（x64 或 ARM64）、Tauri 的 DEB/RPM 标记、发行版 `ID` 或 `ID_LIKE` 和已安装的 `clip-anchor` 软件包记录一致。ClipAnchor 解析主程序真实路径，并通过 `dpkg-query` 或 `rpm` 核对归属。归属不明或缺少对应资产时停止自动更新，不切换架构或包型。便携版请手动更新。
 - Homebrew 用户请使用上表的升级命令。应用通过 Caskroom 中的应用链接或 Linux Cellar 路径识别受管理的副本，识别后会跳过安装包下载。
 
-**从 1.0.2 升级**。该版本客户端仍依赖独立校验文件。首次升级到不附带该文件的版本时，请使用 Homebrew 或手动安装对应安装包。此后新客户端会直接使用 GitHub 提供的摘要。
+**从依赖独立校验文件的旧版升级**。首次升级到不再提供独立校验文件的版本时，请使用 Homebrew 或手动安装对应的安装包。此后升级会直接使用 GitHub 提供的摘要。
 
 安装包缓存在[活动数据目录](#数据位置)下的 `updates/` 中。复用完整安装包前，应用会核对资产 URL 指纹、预期大小和 SHA-256。复用有效缓存时保留旧安装包。下载新包时，应用只通过 HTTPS 访问指定的 GitHub 主机，先写入同目录临时文件，校验通过并重命名后才清理旧安装包。清理失败仅产生警告，不阻止更新。
 
@@ -692,9 +694,9 @@ ClipAnchor_Linux_arm64.rpm
 3. 确认每个 [GitHub 发布资产](https://docs.github.com/en/rest/releases/assets) 的状态为 `uploaded`，摘要为 `sha256:` 加 64 位十六进制值。正式版不要勾选 **Set as a pre-release**。预发布版使用 `pre-release-vX.Y.Z` 并勾选该选项。
 4. 发布后查看 [Homebrew 工作流](.github/workflows/homebrew.yml)。工作流会核对发布标签与 Cargo 版本。两个 DMG 齐备才能更新 Cask。Linux Formula 按架构独立记录 DEB 的版本、URL 和 SHA-256。ARM64 缺包或上传未完成时保留其原有记录，首次发布缺包则暂不提供该架构。x64 配方条目和 macOS Cask 仍可更新。同名资产重复、已上传目标的 URL 异常或摘要无效，都会在写入任何配方前中止同步。
 
-工作流以 `contents: read` 读取 ClipAnchor。现有 `HOMEBREW_TAP_TOKEN` 仅需对 `SELFEMO/homebrew-tap` 具有 **Contents → Read and write** 权限。工作流使用本仓库的[模板](.github/homebrew/)，只向 Tap 的 `main` 推送有变化的 ClipAnchor 配方。根目录旧配方继续冻结，等待安装与迁移验收。
+工作流以 `contents: read` 读取 ClipAnchor。现有 `HOMEBREW_TAP_TOKEN` 仅需对 `SELFEMO/homebrew-tap` 具有 **Contents → Read and write** 权限。工作流使用本仓库的[模板](.github/homebrew/)，只向 Tap 的 `main` 推送有变化的 ClipAnchor 配方。
 
-**手动补同步**。补齐资产或处理推送冲突后，打开 [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml)，选择 **Run workflow** 和 `main` 分支，在 `release_tag` 填写原标签，例如 `release-v1.0.2`。工作流使用当前同步逻辑和原标签的 Cargo 版本，分别为 Cask 和每个 Linux 架构跳过旧版本，内容不变时不提交。
+**手动补同步**。补齐资产或处理推送冲突后，打开 [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml)，选择 **Run workflow** 和 `main` 分支，在 `release_tag` 填写原标签，格式为 `release-vX.Y.Z`。工作流使用当前同步逻辑和原标签的 Cargo 版本，分别为 Cask 和每个 Linux 架构跳过旧版本，内容不变时不提交。
 
 禁止替换正式标签下的同名安装包。修复时请提升补丁版本号。同一标签已写入配方的摘要发生变化时，同步会失败。GitHub 摘要用于验证下载内容与上传资产一致，无法证明开发者身份，也无法单独防范发布账号失陷。
 

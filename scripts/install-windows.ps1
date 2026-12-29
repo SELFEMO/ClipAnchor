@@ -6,10 +6,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Destination = $Destination.Trim().TrimEnd('\')
-if ([string]::IsNullOrWhiteSpace($Destination)) {
-    throw 'Destination is required.'
+$Destination = $Destination.Trim(' ').Replace('/', '\')
+if ($Destination -notmatch '^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+)' -or
+    $Destination -match '["\r\n\0]|(?:^|\\)\.\.(?:\\|$)') {
+    throw 'Destination must be an absolute Windows path without quotes, line breaks, NUL or parent segments.'
 }
+$Destination = [System.IO.Path]::GetFullPath($Destination)
+if ($Destination -ne [System.IO.Path]::GetPathRoot($Destination)) {
+    $Destination = $Destination.TrimEnd('\')
+}
+# 通过 IsWow64Process2 读取宿主原生架构，避免在 32 位 PowerShell 下误装错误架构安装包。
+# Query native OS architecture via IsWow64Process2 so 32-bit PowerShell never installs the wrong arch.
 if (-not ('ClipAnchor.NativeSystem' -as [type])) {
     Add-Type -Namespace ClipAnchor -Name NativeSystem -MemberDefinition @'
 [DllImport("kernel32.dll")]
@@ -34,7 +41,10 @@ if ($PSBoundParameters.ContainsKey('Package') -and -not [string]::Equals($Packag
 }
 $Package = $expectedPackage
 
-$releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/SELFEMO/ClipAnchor/releases' -Headers @{
+# 选取最新正式版并强制核对 GitHub 提供的 SHA-256 摘要，校验通过后再以静默模式运行安装程序。
+# Pick the newest stable release, enforce the GitHub SHA-256 digest, and run the installer silently.
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/SELFEMO/ClipAnchor/releases?per_page=100' -Headers @{
     Accept = 'application/vnd.github+json'
     'User-Agent' = 'ClipAnchor-Install'
 }

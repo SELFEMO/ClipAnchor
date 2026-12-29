@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
+# 在 Ubuntu amd64 上构建隔离的 APT 缓存、ARM64 sysroot 与交叉编译工具链，避免污染宿主系统包。
+# Provision an isolated APT cache, ARM64 sysroot, and cross-toolchain on Ubuntu amd64 without mutating host packages.
 set -euo pipefail
+shopt -s nullglob
 export LC_ALL=C
 
 cd "$(dirname "$0")/.."
@@ -9,12 +12,22 @@ if [[ $ID != ubuntu || $(dpkg --print-architecture) != amd64 ]]; then
   exit 1
 fi
 
+if [[ $PWD == *[$'\"\'\\\r\n']* ]]; then
+  echo "Invalid checkout path for apt.conf." >&2
+  exit 1
+fi
+mirror=${CLIPANCHOR_UBUNTU_PORTS_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/}
+if [[ ! $mirror =~ ^https://[^[:space:]#]+$ ]]; then
+  echo "Expected an HTTPS Ubuntu ports mirror URL without whitespace or fragments." >&2
+  exit 1
+fi
 root="$PWD/.cache/linux-arm64"
 apt="$root/apt"
 mkdir -p "$apt"/{empty,lists/partial}
 touch "$apt/status"
-printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ %s main\n' \
-  "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security" > "$apt/arm64.list"
+for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
+  printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s %s main\n' "$mirror" "$suite"
+done > "$apt/arm64.list"
 cat > "$apt/apt.conf" <<EOF
 Dir::Etc::parts "$apt/empty";
 Dir::Etc::main "/dev/null";
@@ -27,6 +40,7 @@ Dir::Log "$apt/";
 APT::Architecture "arm64";
 APT::Architectures { "arm64"; };
 Acquire::Languages "none";
+Acquire::AllowInsecureRepositories "false";
 EOF
 
 echo "[aarch64-unknown-linux-gnu] Downloading target development libraries"

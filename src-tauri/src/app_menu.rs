@@ -1,3 +1,6 @@
+// macOS 原生菜单栏注册（应用/Edit/Window），确保 Cmd+W、Cmd+Q 与标准文本编辑 responder 快捷键生效。
+// Native macOS menu bar registration (App/Edit/Window) so Cmd+W, Cmd+Q, and standard text-editing responder actions work reliably.
+
 #[cfg(target_os = "macos")]
 use tauri::{AppHandle, menu::{Menu, MenuItem, PredefinedMenuItem, Submenu}};
 

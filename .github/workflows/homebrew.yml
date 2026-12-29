@@ -1,3 +1,5 @@
+# 正式版发布或手动调度时校验 Release 资产摘要，并将更新后的 Cask/Formula 推送至 Homebrew Tap。
+# Verify stable Release asset digests and push updated Cask/Formula recipes to the Homebrew Tap.
 name: Publish ClipAnchor to Homebrew
 
 on:
@@ -23,26 +25,29 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^release-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
       - name: Read the original release version for manual sync
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v5
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          ref: refs/tags/${{ inputs.release_tag }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           path: release-source
           sparse-checkout: src-tauri/Cargo.toml
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           repository: SELFEMO/homebrew-tap
           ref: main
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
           path: tap
 
       - name: Verify release assets and render available recipes
@@ -51,7 +56,8 @@ jobs:
           RELEASE_ID: ${{ github.event.release.id }}
         run: node scripts/homebrew.mjs
 
-      - name: Publish changed ClipAnchor recipes to the tap default branch
+      - name: Commit changed ClipAnchor recipes
+        id: recipes
         working-directory: tap
         run: |
           for file in Casks/clipanchor.rb Formula/clipanchor.rb; do
@@ -60,4 +66,11 @@ jobs:
           if git diff --cached --quiet; then exit 0; fi
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "Sync ClipAnchor from $RELEASE_TAG"
-          git push origin HEAD:main
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Push changed recipes to the tap default branch
+        if: steps.recipes.outputs.changed == 'true'
+        working-directory: tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: git -c credential.https://github.com.helper='!gh auth git-credential' push origin HEAD:main

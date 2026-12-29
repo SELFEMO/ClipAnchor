@@ -3,6 +3,8 @@
 [registries.crates-io]
 protocol = "sparse"
 
+# 启用系统 git CLI 并允许重试 5 次，降低受限网络环境下依赖拉取失败的概率。
+# Use the system git CLI with 5 retries to reduce dependency fetch failures on unstable networks.
 [net]
 git-fetch-with-cli = true
 retry = 5

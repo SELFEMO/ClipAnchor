@@ -1,3 +1,6 @@
+// macOS 辅助功能权限引导浮窗生命周期及按系统主/次版本分流（accessibility/device_control/system_override）的 IPC 命令。
+// macOS Accessibility permission guide window lifecycle and IPC commands branched by OS version (accessibility/device_control/system_override).
+
 use crate::{commands, macos_native, models::AppState, quick_entry, quick_entry_macos as native};
 use std::collections::HashMap;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -6,16 +9,16 @@ const LABEL: &str = "clipanchor-accessibility-guide";
 const WIDTH: f64 = 360.0;
 const HEIGHT: f64 = 440.0;
 
-fn pane() -> &'static str {
-    match native::macos_version() {
+fn pane(version: (isize, isize)) -> &'static str {
+    match version {
         (major, _) if major < 27 => "accessibility",
         (27, 0..=2) => "device_control",
         _ => "system_override",
     }
 }
 
-pub(crate) fn uses_app_picker() -> bool {
-    pane() == "system_override"
+pub(crate) fn uses_app_picker(version: (isize, isize)) -> bool {
+    pane(version) == "system_override"
 }
 
 pub(crate) fn show(main: &WebviewWindow) -> Result<(), String> {
@@ -73,7 +76,7 @@ pub fn get_accessibility_guide(
     let settings = state.settings.lock().map_err(|error| error.to_string())?;
     let mut guide = GuidePayload {
         trusted: native::accessibility_trusted(),
-        pane: pane(),
+        pane: pane(native::macos_version()?),
         has_bundle: macos_native::current_app_bundle().is_some(),
         shortcut: settings.shortcuts.quick_entry.clone(),
         theme: settings.theme.clone(),

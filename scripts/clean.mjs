@@ -1,7 +1,8 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { resolveRepoRoot } from './toolchain.mjs';
 
-const root = process.cwd();
+const root = resolveRepoRoot();
 const targets = [
   'node_modules',
   join('src-tauri', 'target')

@@ -1,3 +1,6 @@
+// macOS 原生桥接：应用束路径探测、访达定位、剪贴板文件 URL 读写、Dock 图标策略与全屏 Space 浮窗配置。
+// macOS native bridge: app bundle lookup, Finder reveal, pasteboard file URL I/O, Dock visibility policy, and fullscreen Space popup configuration.
+
 #![allow(unexpected_cfgs)]
 // 旧版 objc 消息宏内部仍会声明 cargo-clippy cfg；新版 Rust 会把它报告为依赖宏噪声，因此在本模块内收敛该告警，避免正式构建输出被无关警告污染。
 // Legacy objc messaging macros still declare the cargo-clippy cfg; newer Rust reports it as dependency-macro noise, so this module contains the allowance to keep release builds free of unrelated warnings.
@@ -6,7 +9,7 @@
 #[allow(unused_imports)]
 use objc::{msg_send, sel, sel_impl};
 #[cfg(target_os = "macos")]
-use objc::runtime::{Class, Object};
+use objc::{rc::autoreleasepool, runtime::{Class, Object, BOOL, YES}};
 #[cfg(target_os = "macos")]
 use std::{collections::HashSet, ffi::{CStr, CString}, os::raw::c_char, path::Path};
 #[cfg(target_os = "macos")]
@@ -30,9 +33,12 @@ pub(crate) fn reveal_current_app() -> Result<(), String> {
         Some(bundle) => bundle,
         None => std::env::current_exe().map_err(|error| error.to_string())?,
     };
-    unsafe {
+    autoreleasepool(|| unsafe {
         let workspace_class = Class::get("NSWorkspace").ok_or("NSWorkspace is unavailable")?;
         let workspace: *mut Object = msg_send![workspace_class, sharedWorkspace];
+        if workspace.is_null() {
+            return Err("Cannot open the macOS workspace".into());
+        }
         let url_class = Class::get("NSURL").ok_or("NSURL is unavailable")?;
         let array_class = Class::get("NSArray").ok_or("NSArray is unavailable")?;
         let ns_path = ns_string(path.to_str().ok_or("Application path is not valid UTF-8")?)?;
@@ -41,16 +47,19 @@ pub(crate) fn reveal_current_app() -> Result<(), String> {
             return Err("Cannot create the application file URL".into());
         }
         let urls: *mut Object = msg_send![array_class, arrayWithObject: url];
+        if urls.is_null() {
+            return Err("Cannot create the application URL list".into());
+        }
         let _: () = msg_send![workspace, activateFileViewerSelectingURLs: urls];
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "macos")]
 pub fn read_file_paths_from_pasteboard() -> Result<Vec<String>, String> {
     // macOS Finder 复制文件时优先暴露 pasteboard item 的 file-url，读取它可以得到真实文件对象而不是退化文本。
     // macOS Finder exposes file-url pasteboard items for file copies; reading them preserves real file objects instead of falling back to text.
-    unsafe {
+    autoreleasepool(|| unsafe {
         let pasteboard = general_pasteboard()?;
         let mut paths = read_file_url_items_from_pasteboard(pasteboard);
         if paths.is_empty() {
@@ -59,7 +68,7 @@ pub fn read_file_paths_from_pasteboard() -> Result<Vec<String>, String> {
             paths = read_legacy_filenames_from_pasteboard(pasteboard);
         }
         Ok(paths)
-    }
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -75,7 +84,7 @@ pub fn write_file_paths_to_pasteboard(paths: &[String]) -> Result<(), String> {
         return Err("No valid files to copy".into());
     }
 
-    unsafe {
+    autoreleasepool(|| unsafe {
         let pasteboard = general_pasteboard()?;
         let Some(array_class) = Class::get("NSMutableArray") else {
             return Err("NSMutableArray is unavailable".into());
@@ -102,24 +111,24 @@ pub fn write_file_paths_to_pasteboard(paths: &[String]) -> Result<(), String> {
         }
 
         let _: isize = msg_send![pasteboard, clearContents];
-        let ok: bool = msg_send![pasteboard, writeObjects: urls];
-        if ok {
+        let ok: BOOL = msg_send![pasteboard, writeObjects: urls];
+        if ok == YES {
             Ok(())
         } else {
             Err("Cannot place files on macOS clipboard".into())
         }
-    }
+    })
 }
 
 #[cfg(target_os = "macos")]
 pub fn pasteboard_change_count() -> Option<isize> {
     // 轮询时读取 changeCount，是为了区分“用户再次复制同一内容”和“同一次复制的多种剪贴板表示”，避免 macOS 文件复制在文本与文件弹窗间循环刷新。
     // Reading changeCount during polling distinguishes a repeated copy of the same content from multiple representations of one pasteboard change, preventing macOS file copies from cycling between text and file popups.
-    unsafe {
+    autoreleasepool(|| unsafe {
         let pasteboard = general_pasteboard().ok()?;
         let change_count: isize = msg_send![pasteboard, changeCount];
         Some(change_count)
-    }
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -172,11 +181,22 @@ unsafe fn read_legacy_filenames_from_pasteboard(pasteboard: *mut Object) -> Vec<
     if list.is_null() {
         return Vec::new();
     }
+    let (Some(array_class), Some(string_class)) = (Class::get("NSArray"), Class::get("NSString")) else {
+        return Vec::new();
+    };
+    let is_array: BOOL = msg_send![list, isKindOfClass: array_class];
+    if is_array != YES {
+        return Vec::new();
+    }
     let count: usize = msg_send![list, count];
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     for index in 0..count {
         let value: *mut Object = msg_send![list, objectAtIndex: index];
+        let is_string: BOOL = msg_send![value, isKindOfClass: string_class];
+        if is_string != YES {
+            continue;
+        }
         if let Some(text) = ns_string_to_string(value) {
             push_normalized_pasteboard_path(&mut paths, &mut seen, &text);
         }
@@ -184,6 +204,8 @@ unsafe fn read_legacy_filenames_from_pasteboard(pasteboard: *mut Object) -> Vec<
     paths
 }
 
+// SAFETY: 以下 ObjC 辅助函数返回 autoreleased 对象，调用链必须位于 autoreleasepool 内以避免无 RunLoop 线程泄漏内存。
+// SAFETY: These ObjC helpers return autoreleased objects; callers must run inside an autoreleasepool to prevent leaks on threads without an NSRunLoop.
 #[cfg(target_os = "macos")]
 unsafe fn ns_string(value: &str) -> Result<*mut Object, String> {
     let c_value = CString::new(value).map_err(|_| "String contains an interior NUL byte".to_string())?;
@@ -225,20 +247,20 @@ fn normalize_macos_pasteboard_path(value: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let path = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
-        rest.to_string()
-    } else if let Some(rest) = trimmed.strip_prefix("file://") {
-        if rest.starts_with('/') {
-            rest.to_string()
+    let path = if let Some(rest) = trimmed.strip_prefix("file:") {
+        let path = if let Some(authority_path) = rest.strip_prefix("//") {
+            authority_path.strip_prefix("localhost").unwrap_or(authority_path)
         } else {
-            format!("/{}", rest)
+            rest
+        };
+        if !path.starts_with('/') {
+            return None;
         }
-    } else if let Some(rest) = trimmed.strip_prefix("file:") {
-        rest.to_string()
+        path
     } else {
-        trimmed.to_string()
+        trimmed
     };
-    let decoded = percent_decode_macos_path(&path);
+    let decoded = percent_decode_macos_path(path);
     if Path::new(&decoded).exists() {
         Some(decoded)
     } else {
@@ -253,8 +275,9 @@ fn percent_decode_macos_path(value: &str) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(hex);
+            let hex = &bytes[index + 1..index + 3];
+            if let (Some(high), Some(low)) = ((hex[0] as char).to_digit(16), (hex[1] as char).to_digit(16)) {
+                output.push((high * 16 + low) as u8);
                 index += 3;
                 continue;
             }
@@ -324,7 +347,8 @@ unsafe fn set_activation_policy_now(policy: isize) -> bool {
     if ns_app.is_null() {
         return false;
     }
-    msg_send![ns_app, setActivationPolicy: policy]
+    let ok: BOOL = msg_send![ns_app, setActivationPolicy: policy];
+    ok == YES
 }
 
 #[cfg(target_os = "macos")]

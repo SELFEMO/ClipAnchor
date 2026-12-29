@@ -1,3 +1,5 @@
+// 集中封装所有前端到 Tauri 后端的 invoke 命令与参数名，使页面与弹窗只依赖统一的 JS 契约层。
+// Centralize all frontend-to-Tauri invoke commands and payload keys so pages and popups depend on one consistent JS contract layer.
 import { invoke } from '@tauri-apps/api/core';
 import { createLatestLoader } from './settingsState.js';
 
@@ -37,10 +39,6 @@ export const api = {
   setTranslationCredential: (provider, value) => invoke('set_translation_credential', { provider, value }),
   updatePopupText: (id, text) => invoke('update_popup_text', { id, text }),
   checkShortcutConflicts: (shortcuts) => invoke('check_shortcut_conflicts', { shortcuts }),
-  setPinService: (enabled) => invoke('set_pin_service', { enabled }),
-  setHistoryService: (enabled) => invoke('set_history_service', { enabled }),
-  setPrivacyFilterMode: (mode) => invoke('set_privacy_filter_mode', { mode }),
-  setClipboardPaused: (paused) => invoke('set_clipboard_paused', { paused }),
   setAutostart: (enabled) => invoke('set_autostart', { enabled }),
   savePopupPosition: (x, y) => invoke('save_popup_position', { x, y }),
   exportHistory: (format = 'json') => invoke('export_history', { format }),
@@ -52,9 +50,8 @@ export const api = {
   dismissUpdatePrompt: () => invoke('dismiss_update_prompt'),
   getDataUsage: () => invoke('get_data_usage'),
   listLanguagePacks: createLatestLoader((referenceMessages = {}) => {
-    // Pass the full English dictionary whenever available. The backend uses each source string's
-    // lightweight hash to detect changed UI copy, while key-only arrays remain accepted for
-    // compatibility with older frontend builds.
+    // 尽量传入完整英文字典，便于后端用轻量哈希识别上游文案变更；旧前端的纯 key 数组仍保持兼容。
+    // Pass the full English dictionary whenever available. The backend uses each source string's lightweight hash to detect changed UI copy, while key-only arrays remain accepted for compatibility with older frontend builds.
     const normalizedReference = Array.isArray(referenceMessages)
       ? referenceMessages.filter((key) => typeof key === 'string')
       : (referenceMessages && typeof referenceMessages === 'object' ? referenceMessages : {});

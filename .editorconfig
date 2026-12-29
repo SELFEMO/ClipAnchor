@@ -1,3 +1,5 @@
+# 统一跨平台缩进与换行规范；PowerShell/批处理脚本强制使用 CRLF 以兼容 Windows 宿主。
+# Enforce cross-platform indentation and line endings; keep PowerShell/batch scripts CRLF for Windows compatibility.
 root = true
 
 [*]
@@ -12,6 +14,9 @@ indent_size = 2
 indent_size = 4
 
 [*.ps1]
+end_of_line = crlf
+
+[*.{cmd,bat}]
 end_of_line = crlf
 
 [*.md]

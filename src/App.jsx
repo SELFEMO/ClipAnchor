@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Activity, CheckCircle2, ClipboardList, Copy, Download, Info, Loader2, LogOut, Minus, Moon, RefreshCw, Settings, Sparkles, Square, Star, Sun, TextCursorInput, TriangleAlert, X } from 'lucide-react';
 import { api } from './api.js';
-import { acceptSettings } from './settingsState.js';
+import { acceptSettings, createMutationQueue } from './settingsState.js';
 import { updateAction } from './updateState.js';
 import { createTranslator, getReferenceMessages } from './i18n.js';
 import { resolveThemeClass, useDocumentThemeSync, useSystemThemePreference } from './theme.js';
@@ -53,8 +53,30 @@ function credentialWarning(t, settings) {
   return t(settings.credential_providers?.length ? 'credentialSessionActive' : 'credentialSessionOnly').replace('{reason}', message);
 }
 
+const updateMessageKeys = {
+  auto_update_disabled: 'updateAutoDisabled',
+  release_check_failed: 'updateReleaseCheckFailed',
+  release_metadata_invalid: 'updateReleaseMetadataInvalid',
+  download_failed: 'updateDownloadFailed',
+  release_checksum_unavailable: 'updateChecksumUnavailable',
+  download_digest_mismatch: 'updateDigestMismatch',
+  asset_ambiguous: 'updateDuplicateAsset',
+  asset_not_uploaded: 'updateUploadPending',
+  asset_url_invalid: 'updateInvalidAssetUrl',
+  homebrew_cask_update: 'updateHomebrewCask',
+  homebrew_formula_update: 'updateHomebrewFormula',
+  manual_update_required: 'updateManualChannel',
+  update_install_failed: 'updateInstallFailed',
+  update_install_succeeded: 'updateInstallSucceeded'
+};
+
+// 将后端离散更新状态映射为统一的弹窗图标、忙碌态与文案，未知状态回退到安装完成或占位提示。
+// Map discrete backend update states to uniform dialog icons, busy flags, and copy, falling back to installed or placeholder copy for unknown states.
 function updateDialogCopy(t, status) {
   const key = status?.status || 'checking';
+  if (key === 'disabled') {
+    return { icon: Info, tone: 'is-info', title: t('autoUpdate'), message: t('updateAutoDisabled') };
+  }
   if (key === 'checking') {
     return { icon: Loader2, busy: true, title: t('updateCheckingTitle'), message: t('updateCheckingMessage'), detail: t('updateCheckingDetail') };
   }
@@ -85,18 +107,6 @@ function updateDialogCopy(t, status) {
 
 function UpdateStatusDialog({ t, status, onClose, onInstall }) {
   const copy = updateDialogCopy(t, status);
-  const updateMessageKeys = {
-    release_checksum_unavailable: 'updateChecksumUnavailable',
-    download_digest_mismatch: 'updateDigestMismatch',
-    asset_ambiguous: 'updateDuplicateAsset',
-    asset_not_uploaded: 'updateUploadPending',
-    asset_url_invalid: 'updateInvalidAssetUrl',
-    homebrew_cask_update: 'updateHomebrewCask',
-    homebrew_formula_update: 'updateHomebrewFormula',
-    manual_update_required: 'updateManualChannel',
-    update_install_failed: 'updateInstallFailed',
-    update_install_succeeded: 'updateInstallSucceeded'
-  };
   const resultMessage = updateMessageKeys[status?.message] ? t(updateMessageKeys[status.message]) : '';
   const Icon = copy.icon || Info;
   const downloaded = Number(status?.downloaded_bytes || 0);
@@ -122,7 +132,7 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
         <span className={`settings-dialog-icon update-placeholder-icon ${copy.busy ? 'is-spinning' : copy.tone || 'is-info'}`}><Icon size={19} /></span>
         <div className="settings-dialog-copy update-placeholder-copy update-status-copy">
           <strong>{copy.title}</strong>
-          <p>{copy.message}</p>
+          {!resultMessage || !['disabled', 'update_failed'].includes(status?.status) ? <p>{copy.message}</p> : null}
           {resultMessage ? <p role="status">{resultMessage}</p> : null}
           {copy.detail && !resultMessage ? <p className="update-placeholder-note">{copy.detail}</p> : null}
           {progress !== null ? (
@@ -160,12 +170,12 @@ function UpdateStatusDialog({ t, status, onClose, onInstall }) {
 }
 
 function AppTitlebar({ t, isWindowMaximized }) {
-  const actionLockRef = useMemo(() => ({ active: false }), []);
+  const actionLockRef = useRef(false);
   const resizeLabel = t(isWindowMaximized ? 'restore' : 'maximize');
 
   async function runWindowAction(action, fallback) {
-    if (actionLockRef.active) return;
-    actionLockRef.active = true;
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     // 窗口控制按钮直接在 pointerup 阶段触发，是为了绕开 Windows 无边框拖拽区可能吞掉 click 事件的问题。
     // Window controls fire on pointerup to bypass Windows borderless drag regions that can swallow click events.
     try {
@@ -174,7 +184,7 @@ function AppTitlebar({ t, isWindowMaximized }) {
       console.error('ClipAnchor window action failed:', error);
       if (fallback) await fallback().catch((fallbackError) => console.error('ClipAnchor fallback window action failed:', fallbackError));
     } finally {
-      window.setTimeout(() => { actionLockRef.active = false; }, 120);
+      window.setTimeout(() => { actionLockRef.current = false; }, 120);
     }
   }
 
@@ -203,7 +213,7 @@ function AppTitlebar({ t, isWindowMaximized }) {
   }
 
   return (
-    <div className="native-window-controls" aria-label="Window controls">
+    <div className="native-window-controls" aria-label={t('windowControls')}>
       <button {...windowButtonProps(() => api.minimizeWindow(), () => getCurrentWindow().minimize())} title={t('minimize') || 'Minimize'} aria-label={t('minimize') || 'Minimize'}><Minus size={14} /></button>
       <button {...windowButtonProps(() => api.toggleMaximizeWindow(), () => getCurrentWindow().toggleMaximize())} title={resizeLabel} aria-label={resizeLabel}>
         {isWindowMaximized ? <Copy size={13} /> : <Square size={13} />}
@@ -219,10 +229,10 @@ export default function App() {
   // Popups have a separate lifecycle so they cannot consume main-window update prompts or invoke main-only commands.
   if (route.view === 'quick-entry') return <QuickEntryWindow />;
   if (route.view === 'accessibility-guide') return <AccessibilityGuideWindow />;
-  return route.view === 'popup' ? <PopupWindow id={route.id} /> : <MainApp route={route} />;
+  return route.view === 'popup' ? <PopupWindow id={route.id} /> : <MainApp />;
 }
 
-function MainApp({ route }) {
+function MainApp() {
   const [boot, setBoot] = useState(null);
   const [bootError, setBootError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -234,92 +244,111 @@ function MainApp({ route }) {
   const [editing, setEditing] = useState(false);
   const liteTimerRef = useRef(null);
   const mainHiddenRef = useRef(false);
-  const autoLite = boot?.settings.auto_light_mode_enabled;
   const liteMinutes = boot?.settings.light_mode_minutes;
+  const autoLite = boot?.settings.auto_light_mode_enabled && Number.isFinite(liteMinutes) && liteMinutes > 0;
   const [refreshKey, setRefreshKey] = useState(0);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState(null);
+  const queueUpdate = useMemo(createMutationQueue, []);
+  const updateSequence = useRef(0);
+  const pendingPromptRef = useRef(false);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const [languagePacks, setLanguagePacks] = useState([]);
   const systemPrefersDark = useSystemThemePreference();
   const activeThemeClass = resolveThemeClass(boot?.settings || { theme: 'system' }, systemPrefersDark);
   useDocumentThemeSync(activeThemeClass);
 
-  useEffect(() => {
-    const showActionError = (event) => setActionError(String(event.detail || 'Operation failed.'));
-    window.addEventListener('clipanchor-action-error', showActionError);
-    const requiredLanguageMessages = getReferenceMessages('en');
-    Promise.all([api.bootstrap(), api.listLanguagePacks(requiredLanguageMessages).catch(() => [])]).then(([payload, packs]) => {
-      setBoot((current) => ({ ...payload, settings: acceptSettings(current?.settings, payload.settings) }));
-      setLanguagePacks(Array.isArray(packs) ? packs : []);
-      return api.getUpdateStatus();
-    }).then((status) => {
-      if (!status) return;
-      setUpdateStatus(status);
-      if (status.prompt_on_main_open) {
-        setUpdateDialogOpen(true);
-      }
-    }).catch((error) => { console.error('ClipAnchor initialization failed:', error); setBootError(String(error)); });
-    const historyUnlistenPromise = listen('history-updated', () => setRefreshKey((value) => value + 1));
-    const recordUnlistenPromise = listen('record-updated', () => setRefreshKey((value) => value + 1));
-    const languageUnlistenPromise = listen('language-packs-changed', () => {
-      api.listLanguagePacks(requiredLanguageMessages).then(setLanguagePacks).catch(console.error);
-    });
-    const settingsUnlistenPromise = listen('clipanchor-settings-changed', (event) => {
-      // 快捷键会直接修改后端设置，因此主窗口必须监听设置广播，确保“基础设置”里的开关实时同步。
-      // Shortcuts mutate backend settings directly, so the main window listens for broadcasts to keep Basic Settings switches in sync.
-      applySettings(event.payload);
-    });
-    const updateUnlistenPromise = listen('clipanchor-update-status', (event) => {
+  function refreshUpdateStatus(isDisposed) {
+    const request = updateSequence.current;
+    return queueUpdate(async () => {
       // 后台更新检查只记录状态，真正的提示延后到主界面可见时展示，避免自启动静默模式打断用户。
       // Background update checks only store status, and prompts are delayed until the main UI is visible so startup Lite mode stays silent.
-      setUpdateStatus(event.payload);
-      if (event.payload?.prompt_on_main_open) {
+      if (isDisposed() || request !== updateSequence.current || mainHiddenRef.current || document.hidden) return;
+      const persisted = await api.getUpdateStatus();
+      if (request !== updateSequence.current || !persisted) return;
+      if (persisted.prompt_on_main_open) pendingPromptRef.current = true;
+      if (isDisposed()) return;
+      setUpdateStatus((current) => ({ ...(current || {}), ...(persisted || {}), prompt_on_main_open: false }));
+      if (pendingPromptRef.current && !mainHiddenRef.current && !document.hidden) {
+        pendingPromptRef.current = false;
         setUpdateDialogOpen(true);
-        // 只有事件确实抵达可见主界面后才消费提示位，是为了既不丢失后台检查结果，也不让同一提示在以后每次唤醒时重复出现。
-        // The prompt bit is consumed only after the event reaches a visible main window, preserving missed background results while preventing the same prompt from reopening on every later wake.
-        api.dismissUpdatePrompt()
-          .then((persisted) => setUpdateStatus((current) => ({ ...(persisted || {}), ...(current || {}), prompt_on_main_open: false })))
-          .catch((error) => console.error('ClipAnchor update prompt consumption failed:', error));
       }
+    }).catch((error) => console.error('ClipAnchor update status refresh failed:', error));
+  }
+
+  useEffect(() => {
+    let disposed = false;
+    let bootSequence = 0;
+    let latestSettings;
+    const refreshUpdate = () => refreshUpdateStatus(() => disposed);
+    const showActionError = (event) => setActionError(String(event.detail || 'Operation failed.'));
+    const requiredLanguageMessages = getReferenceMessages('en');
+    const refreshLanguagePacks = () => api.listLanguagePacks(requiredLanguageMessages).then((packs) => {
+      if (!disposed) setLanguagePacks(Array.isArray(packs) ? packs : []);
+    }).catch(console.error);
+    const refreshHistory = () => setRefreshKey((value) => value + 1);
+    async function refreshBoot(waking) {
+      const request = ++bootSequence;
+      const updateRequest = updateSequence.current;
+      try {
+        const [payload] = await Promise.all([api.bootstrap(), refreshLanguagePacks()]);
+        if (disposed || request !== bootSequence) return;
+        const settings = acceptSettings(latestSettings, payload.settings);
+        setBoot((current) => ({ ...payload, settings: acceptSettings(current?.settings, settings) }));
+        if (waking) refreshHistory();
+        if (updateRequest === updateSequence.current) refreshUpdate();
+      } catch (error) {
+        if (disposed || request !== bootSequence) return;
+        console.error(waking ? 'ClipAnchor wake refresh failed:' : 'ClipAnchor initialization failed:', error);
+        setBootError(String(error));
+      }
+    }
+
+    const subscriptions = [];
+    function subscribe(name, handler) {
+      subscriptions.push(listen(name, (event) => {
+        if (!disposed) handler(event);
+      }).catch(console.error));
+    }
+    window.addEventListener('clipanchor-action-error', showActionError);
+    document.addEventListener('visibilitychange', refreshUpdate);
+    subscribe('history-updated', refreshHistory);
+    subscribe('record-updated', refreshHistory);
+    subscribe('language-packs-changed', refreshLanguagePacks);
+    subscribe('clipanchor-settings-changed', (event) => {
+      // 快捷键会直接修改后端设置，因此主窗口必须监听设置广播，确保“基础设置”里的开关实时同步。
+      // Shortcuts mutate backend settings directly, so the main window listens for broadcasts to keep Basic Settings switches in sync.
+      latestSettings = acceptSettings(latestSettings, event.payload);
+      applySettings(latestSettings);
     });
-    const activationUnlistenPromise = listen('clipanchor-main-window-activated', async (event) => {
+    subscribe('clipanchor-update-status', refreshUpdate);
+    subscribe('clipanchor-main-window-hidden', () => {
+      mainHiddenRef.current = true;
+      window.clearTimeout(liteTimerRef.current);
+    });
+    subscribe('clipanchor-main-window-activated', (event) => {
       mainHiddenRef.current = false;
       window.clearTimeout(liteTimerRef.current);
       setShortcutActivation(event.payload);
-      try {
-        // 主界面从长时间轻量模式恢复时主动重新拉取基础状态，是为了避免隐藏期间的设置、更新和历史变更让界面停留在旧快照。
-        // When the main UI returns from a long Lite-mode session, refreshing bootstrap state prevents settings, update, and history views from showing stale snapshots.
-        const [payload, status, packs] = await Promise.all([api.bootstrap(), api.getUpdateStatus(), api.listLanguagePacks(requiredLanguageMessages).catch(() => [])]);
-        setBoot((current) => ({ ...payload, settings: acceptSettings(current?.settings, payload.settings) }));
-        setLanguagePacks(Array.isArray(packs) ? packs : []);
-        setUpdateStatus(status);
-        setRefreshKey((value) => value + 1);
-        if (status?.prompt_on_main_open) {
-          setUpdateDialogOpen(true);
-        }
-      } catch (error) {
-        console.error('ClipAnchor wake refresh failed:', error);
-      }
+      // 主界面从长时间轻量模式恢复时主动重新拉取基础状态，是为了避免隐藏期间的设置、更新和历史变更让界面停留在旧快照。
+      // When the main UI returns from a long Lite-mode session, refreshing bootstrap state prevents settings, update, and history views from showing stale snapshots.
+      refreshBoot(true);
     });
+    refreshBoot(false);
     return () => {
+      disposed = true;
+      updateSequence.current += 1;
       window.removeEventListener('clipanchor-action-error', showActionError);
-      recordUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
-      languageUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
-      historyUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
-      settingsUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
-      updateUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
-      activationUnlistenPromise.then((unlisten) => unlisten()).catch(() => {});
+      document.removeEventListener('visibilitychange', refreshUpdate);
+      for (const subscription of subscriptions) subscription.then((off) => off?.()).catch(console.error);
     };
   }, []);
 
+  // 主界面失焦超过设定分钟数后自动转入轻量模式；编辑态暂停计时，隐藏事件与重新聚焦立即取消待执行定时。
+  // Transition the main window to Lite mode after staying unfocused for the configured minutes; editing suspends the timer, while hide and focus cancel it.
   useEffect(() => {
     if (!autoLite || editing) return;
     const cancelTimer = () => window.clearTimeout(liteTimerRef.current);
-    const onFocus = () => {
-      mainHiddenRef.current = false;
-      cancelTimer();
-    };
     const onBlur = () => {
       if (mainHiddenRef.current) return;
       cancelTimer();
@@ -327,22 +356,16 @@ function MainApp({ route }) {
         api.closeMainWindow('lite').catch((error) => setActionError(String(error)));
       }, liteMinutes * 60_000);
     };
-    const hidden = listen('clipanchor-main-window-hidden', () => {
-      mainHiddenRef.current = true;
-      cancelTimer();
-    });
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', cancelTimer);
     window.addEventListener('blur', onBlur);
     return () => {
       cancelTimer();
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', cancelTimer);
       window.removeEventListener('blur', onBlur);
-      hidden.then((off) => off());
     };
   }, [autoLite, liteMinutes, editing]);
 
   useEffect(() => {
-    if (route.view === 'popup') return undefined;
     let disposed = false;
     let resizeTimer = 0;
     const appWindow = getCurrentWindow();
@@ -375,26 +398,28 @@ function MainApp({ route }) {
       window.removeEventListener('resize', scheduleWindowStateSync);
       resizedUnlistenPromise.then((unlisten) => { if (unlisten) unlisten(); }).catch(() => {});
     };
-  }, [route.view]);
+  }, []);
 
   useEffect(() => {
     const linuxHandoff = updateStatus?.status === 'installing' && updateStatus.message === 'linux_auto_install_started';
     if (!updateDialogOpen || (!linuxHandoff && !['checking', 'downloading'].includes(updateStatus?.status))) return undefined;
     // 更新请求由后端后台线程执行，前端轮询状态文件是为了不阻塞 UI，同时让检查和下载阶段保持可见。
     // Update work runs in a backend thread; polling the status file keeps the UI responsive while checking and downloading stay visible.
+    let disposed = false;
+    let polling = false;
     const timer = window.setInterval(async () => {
-      try {
-        const status = await api.getUpdateStatus();
-        if (status) setUpdateStatus(status);
-      } catch (error) {
-        console.error('ClipAnchor update polling failed:', error);
-      }
+      if (polling || disposed || mainHiddenRef.current || document.hidden) return;
+      polling = true;
+      await refreshUpdateStatus(() => disposed);
+      polling = false;
     }, 900);
-    return () => window.clearInterval(timer);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
   }, [updateDialogOpen, updateStatus?.status, updateStatus?.message]);
 
   useEffect(() => {
-    if (route.view === 'popup') return undefined;
     function handleCommandW(event) {
       const key = String(event.key || '').toLowerCase();
       if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || key !== 'w') return;
@@ -408,13 +433,10 @@ function MainApp({ route }) {
     return () => {
       window.removeEventListener('keydown', handleCommandW, true);
     };
-  }, [route.view]);
+  }, []);
 
-  if (route.view === 'popup') {
-    return <PopupWindow id={route.id} />;
-  }
-
-  const t = createTranslator(boot?.settings.locale ?? 'auto', languagePacks);
+  const locale = boot?.settings.locale ?? 'auto';
+  const t = useMemo(() => createTranslator(locale, languagePacks), [locale, languagePacks]);
   if (!boot) {
     return (
       <main className={`boot-screen ${activeThemeClass}`}>
@@ -460,12 +482,15 @@ function MainApp({ route }) {
     }
     // 手动检查先打开进度页，是为了让网络慢或 GitHub 响应慢时用户也能明确知道按钮已经生效。
     // Manual checks open the progress page first so users know the click worked even when network or GitHub responses are slow.
+    const request = ++updateSequence.current;
+    pendingPromptRef.current = false;
     setUpdateStatus({ status: 'checking', service_enabled: true, prompt_on_main_open: false, attention_required: false, current_version: updateStatus?.current_version || '' });
     setUpdateDialogOpen(true);
     try {
-      const status = await api.checkUpdate('manual');
-      setUpdateStatus(status);
+      const status = await queueUpdate(() => api.checkUpdate('manual'));
+      if (request === updateSequence.current) setUpdateStatus(status);
     } catch (error) {
+      if (request !== updateSequence.current) return;
       console.error('ClipAnchor update check failed:', error);
       // 手动检查窗口已经可见，因此错误无需写入下次启动提示位，否则会把一次网络错误变成重复弹窗。
       // The manual-check window is already visible, so an error must not set a next-launch prompt bit that would turn one network failure into repeated dialogs.
@@ -474,12 +499,14 @@ function MainApp({ route }) {
   }
 
   async function dismissUpdateDialog() {
+    const request = ++updateSequence.current;
+    pendingPromptRef.current = false;
     setUpdateDialogOpen(false);
     try {
       // 关闭更新弹窗时同步清除后端提示位，是为了避免同一条检查结果在下一次打开主界面时再次弹出。
       // Closing the update dialog also clears the backend prompt flag so the same check result does not pop up again on the next main-window open.
-      const status = await api.dismissUpdatePrompt();
-      setUpdateStatus(status);
+      const status = await queueUpdate(() => api.dismissUpdatePrompt());
+      if (request === updateSequence.current) setUpdateStatus(status);
     } catch (error) {
       console.error('ClipAnchor update prompt dismiss failed:', error);
     }
@@ -493,12 +520,16 @@ function MainApp({ route }) {
     }
     // 安装按钮只调用后端统一入口，是为了避免前端按平台拼接安装命令导致 Windows、macOS、Linux 行为分叉。
     // The install button calls one backend entry so the frontend does not duplicate platform-specific installer commands.
+    const request = ++updateSequence.current;
+    pendingPromptRef.current = false;
     setUpdateStatus((current) => ({ ...(current || {}), status: 'installing' }));
     try {
-      const status = await api.installDownloadedUpdate();
+      const status = await queueUpdate(() => api.installDownloadedUpdate());
+      if (request !== updateSequence.current) return;
       setUpdateStatus(status);
-      setUpdateDialogOpen(status?.status === 'update_failed');
+      setUpdateDialogOpen(status?.status === 'update_failed' || (status?.status === 'installing' && status?.message === 'linux_auto_install_started'));
     } catch (error) {
+      if (request !== updateSequence.current) return;
       console.error('ClipAnchor install handoff failed:', error);
       setUpdateStatus((current) => ({ ...(current || {}), status: 'update_failed', update_failed: true, attention_required: true, message: String(error) }));
     }
@@ -507,7 +538,11 @@ function MainApp({ route }) {
   async function quitApp() {
     // 侧边栏退出是明确的一键退出入口，不再弹出二次确认，避免用户误以为按钮无效。
     // The sidebar exit is an explicit quit action, so it skips a second confirmation that could make the button feel broken.
-    await api.quitApp();
+    try {
+      await api.quitApp();
+    } catch (error) {
+      setActionError(String(error));
+    }
   }
 
   const isMacOS = boot.capabilities.platform === 'macos';
@@ -596,13 +631,18 @@ function MainApp({ route }) {
           <div className="content-surface">
             {(boot.startup_issues || []).map((issue, index) => <RuntimeWarning key={index}>{issue}</RuntimeWarning>)}
             {boot.settings.credential_warning ? <RuntimeWarning>{credentialWarning(t, boot.settings)}</RuntimeWarning> : null}
-            {actionError ? <RuntimeWarning error>{actionError}</RuntimeWarning> : null}
+            {actionError ? (
+              <RuntimeWarning error>
+                {actionError}
+                <button type="button" className="icon-action" onClick={() => setActionError('')} aria-label={t('close')}><X size={14} /></button>
+              </RuntimeWarning>
+            ) : null}
             {tab === 'quick-entry' ? (
               <QuickEntryPage
                 t={t}
                 titlebarContent={titlebarContent}
                 isMacOS={isMacOS}
-                shortcut={boot.settings.shortcuts.quick_entry}
+                shortcut={boot.settings.shortcuts?.quick_entry}
                 onOpenShortcut={() => { setFocusQuickShortcut(true); setTab('settings'); }}
                 onEditingChange={setEditing}
               />

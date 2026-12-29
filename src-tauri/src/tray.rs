@@ -1,3 +1,6 @@
+// 系统托盘图标安装、菜单构建与刷新、暂停/隐私快捷切换及托盘文案中英回退逻辑。
+// System tray installation, menu construction and refresh, pause/privacy toggles, and Chinese/English tray label fallback.
+
 use crate::app_log;
 use tauri::{AppHandle, Emitter, Manager, menu::{Menu, MenuItem}, tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}};
 
@@ -5,9 +8,10 @@ use tauri::{AppHandle, Emitter, Manager, menu::{Menu, MenuItem}, tray::{MouseBut
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
 pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_tray_menu(app)?;
+    let labels = tray_labels(app);
+    let menu = build_tray_menu(app, &labels)?;
     let mut builder = TrayIconBuilder::with_id("clipanchor-tray")
-        .tooltip("ClipAnchor")
+        .tooltip(labels.tooltip)
         .menu(&menu)
         // Windows 用户通常期望左键打开主界面、右键打开菜单，因此这里关闭左键弹菜单以避免和唤醒窗口的行为冲突。
         // Windows users usually expect left click to open the app and right click to open the menu, so this disables left-click menus to avoid conflicting with window wake-up.
@@ -67,21 +71,17 @@ pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn refresh_tray(app: &AppHandle) -> tauri::Result<()> {
     if let Some(tray) = app.tray_by_id("clipanchor-tray") {
-        let menu = build_tray_menu(app)?;
+        let labels = tray_labels(app);
+        let menu = build_tray_menu(app, &labels)?;
         // 直接替换菜单而不是先传入 None，是为了兼容 Tauri v2 对 set_menu 泛型参数的推断，同时仍让托盘使用最新语言文本。
         // Replacing the menu directly instead of passing None keeps Tauri v2 generic inference valid while still applying the latest localized labels.
         tray.set_menu(Some(menu))?;
-        let paused = app.try_state::<crate::models::AppState>()
-            .and_then(|state| state.settings.lock().ok().map(|settings| settings.clipboard_paused))
-            .unwrap_or(false);
-        let tooltip = if paused { "ClipAnchor — paused" } else { "ClipAnchor" };
-        let _ = tray.set_tooltip(Some(tooltip));
+        let _ = tray.set_tooltip(Some(labels.tooltip));
     }
     Ok(())
 }
 
-fn build_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-    let labels = tray_labels(app);
+fn build_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>, labels: &TrayLabels) -> tauri::Result<Menu<R>> {
     let show = MenuItem::with_id(app, "show", labels.show.as_str(), true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", labels.pause.as_str(), true, None::<&str>)?;
     let privacy = MenuItem::with_id(app, "privacy", labels.privacy.as_str(), true, None::<&str>)?;
@@ -90,6 +90,7 @@ fn build_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
 }
 
 struct TrayLabels {
+    tooltip: &'static str,
     show: String,
     pause: String,
     privacy: String,
@@ -102,6 +103,11 @@ fn tray_labels<R: tauri::Runtime>(app: &AppHandle<R>) -> TrayLabels {
     let is_chinese = settings.as_ref().map(|settings| locale_is_chinese(&settings.locale)).unwrap_or_else(system_locale_is_chinese);
     let privacy_enabled = settings.as_ref().map(|settings| settings.privacy_filter_mode != "off").unwrap_or(true);
     let paused = settings.as_ref().map(|settings| settings.clipboard_paused).unwrap_or(false);
+    let tooltip = match (is_chinese, paused) {
+        (true, true) => "ClipAnchor — 已暂停",
+        (false, true) => "ClipAnchor — paused",
+        (_, false) => "ClipAnchor",
+    };
     let pause = match (is_chinese, paused) {
         (true, true) => "恢复剪贴板监听".to_string(),
         (true, false) => "暂停剪贴板监听".to_string(),
@@ -109,15 +115,19 @@ fn tray_labels<R: tauri::Runtime>(app: &AppHandle<R>) -> TrayLabels {
         (false, false) => "Pause clipboard listening".to_string(),
     };
     match (is_chinese, privacy_enabled) {
-        (true, true) => TrayLabels { show: "显示 ClipAnchor".into(), pause, privacy: "关闭隐私过滤".into(), quit: "退出".into() },
-        (true, false) => TrayLabels { show: "显示 ClipAnchor".into(), pause, privacy: "开启隐私过滤".into(), quit: "退出".into() },
-        (false, true) => TrayLabels { show: "Show ClipAnchor".into(), pause, privacy: "Disable privacy filter".into(), quit: "Quit".into() },
-        (false, false) => TrayLabels { show: "Show ClipAnchor".into(), pause, privacy: "Enable privacy filter".into(), quit: "Quit".into() },
+        (true, true) => TrayLabels { tooltip, show: "显示 ClipAnchor".into(), pause, privacy: "关闭隐私过滤".into(), quit: "退出".into() },
+        (true, false) => TrayLabels { tooltip, show: "显示 ClipAnchor".into(), pause, privacy: "开启隐私过滤".into(), quit: "退出".into() },
+        (false, true) => TrayLabels { tooltip, show: "Show ClipAnchor".into(), pause, privacy: "Disable privacy filter".into(), quit: "Quit".into() },
+        (false, false) => TrayLabels { tooltip, show: "Show ClipAnchor".into(), pause, privacy: "Enable privacy filter".into(), quit: "Quit".into() },
     }
 }
 
+fn has_chinese_language(locale: &str) -> bool {
+    locale.split(['-', '_', '.']).next().is_some_and(|lang| lang.eq_ignore_ascii_case("zh"))
+}
+
 fn locale_is_chinese(locale: &str) -> bool {
-    if locale == "zh" || locale == "zh-CN" {
+    if has_chinese_language(locale) {
         return true;
     }
     if locale == "en" {
@@ -136,9 +146,22 @@ fn system_locale_is_chinese() -> bool {
             return true;
         }
     }
-    std::env::var("LANG")
-        .or_else(|_| std::env::var("LANGUAGE"))
-        .or_else(|_| std::env::var("LC_ALL"))
-        .map(|value| value.to_lowercase().contains("zh"))
-        .unwrap_or(false)
+    #[cfg(target_os = "macos")]
+    if let Some(chinese) = objc::rc::autoreleasepool(|| unsafe {
+        use objc::{msg_send, runtime::{Class, Object}, sel, sel_impl};
+        let class = Class::get("NSLocale")?;
+        let languages: *mut Object = msg_send![class, preferredLanguages];
+        if languages.is_null() { return None; }
+        let first: *mut Object = msg_send![languages, firstObject];
+        if first.is_null() { return None; }
+        let value: *const std::ffi::c_char = msg_send![first, UTF8String];
+        if value.is_null() { return None; }
+        Some(has_chinese_language(std::ffi::CStr::from_ptr(value).to_str().ok()?))
+    }) {
+        return chinese;
+    }
+    ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty())
+        .is_some_and(|value| has_chinese_language(value.trim()))
 }

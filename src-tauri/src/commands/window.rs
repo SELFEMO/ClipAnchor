@@ -56,6 +56,8 @@ fn native_minimize_main_window(app: &AppHandle) -> bool {
     let Some(hwnd) = crate::window_control::main_window_hwnd(app) else {
         return false;
     };
+    // SAFETY: hwnd 来自已存活的 main 原生窗口句柄，Win32 允许对有效 HWND 调用 ShowWindow 与 IsZoomed。
+    // SAFETY: hwnd originates from the live main native window handle, and Win32 permits calling ShowWindow and IsZoomed on a valid HWND.
     unsafe { ShowWindow(hwnd, SW_MINIMIZE); }
     true
 }
@@ -65,6 +67,8 @@ fn native_toggle_maximize_main_window(app: &AppHandle) -> bool {
     let Some(hwnd) = crate::window_control::main_window_hwnd(app) else {
         return false;
     };
+    // SAFETY: hwnd 来自已存活的 main 原生窗口句柄，Win32 允许对有效 HWND 调用 ShowWindow 与 IsZoomed。
+    // SAFETY: hwnd originates from the live main native window handle, and Win32 permits calling ShowWindow and IsZoomed on a valid HWND.
     unsafe {
         if IsZoomed(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);

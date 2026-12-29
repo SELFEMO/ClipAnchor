@@ -1,3 +1,6 @@
+// Windows 无激活快捷入口面板的全局键盘/鼠标低级钩子、前景切换事件与窗口子类化处理。
+// Global low-level keyboard/mouse hooks, foreground WinEvent hook, and window subclass handler for the non-activating Windows Quick Entry panel.
+
 use crate::quick_entry_windows::Target;
 use std::{cell::RefCell, ptr, sync::Arc};
 use tauri::{Emitter, WebviewWindow};
@@ -61,15 +64,21 @@ impl Drop for InputSession {
     }
 }
 
+// 钩子与子类化均在面板消息循环线程安装与卸载；部分挂载失败时由 Drop 自动回收已安装的句柄。
+// Hooks and window subclassing are installed and removed on the panel message-loop thread; Drop unwinds any partially installed handles on error.
 pub(super) fn attach(
     panel: &WebviewWindow,
     target: Arc<Target>,
     has_choices: bool,
 ) -> Result<(), String> {
-    if INPUT_SESSION.with(|session| session.borrow().is_some()) {
-        return Ok(());
+    let hwnd = crate::window_control::native_window_hwnd(panel)
+        .ok_or("Cannot obtain the Quick Entry panel window")?;
+    if let Some(current) = INPUT_SESSION.with(|slot| slot.borrow().as_ref().map(|session| session.hwnd)) {
+        if current == hwnd {
+            return Ok(());
+        }
+        detach_hwnd(current);
     }
-    let hwnd = panel.hwnd().map_err(|error| error.to_string())?.0.cast();
     let mut session = InputSession {
         hwnd,
         panel: panel.clone(),
@@ -105,8 +114,8 @@ pub(super) fn attach(
 }
 
 pub(super) fn detach(panel: &WebviewWindow) {
-    if let Ok(hwnd) = panel.hwnd() {
-        detach_hwnd(hwnd.0.cast());
+    if let Some(hwnd) = crate::window_control::native_window_hwnd(panel) {
+        detach_hwnd(hwnd);
     }
 }
 
@@ -133,7 +142,7 @@ fn navigation_key(key: u16) -> Option<(&'static str, u8, bool)> {
 }
 
 unsafe extern "system" fn keyboard_event(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && matches!(message as u32, WM_KEYDOWN | WM_KEYUP) {
+    if code == HC_ACTION as i32 && data != 0 && matches!(message as u32, WM_KEYDOWN | WM_KEYUP) {
         let event = &*(data as *const KBDLLHOOKSTRUCT);
         let key = event.vkCode as u16;
         if let Some((_, mask, terminal)) = navigation_key(key) {
@@ -142,7 +151,11 @@ unsafe extern "system" fn keyboard_event(code: i32, message: WPARAM, data: LPARA
                 let Some(session) = slot.as_mut() else {
                     return false;
                 };
-                if event.flags & LLKHF_INJECTED != 0 || !session.target.foreground_matches() {
+                if !session.target.foreground_matches() {
+                    session.held_keys = 0;
+                    return false;
+                }
+                if event.flags & LLKHF_INJECTED != 0 {
                     return false;
                 }
                 if message as u32 == WM_KEYUP {
@@ -183,6 +196,7 @@ unsafe extern "system" fn keyboard_event(code: i32, message: WPARAM, data: LPARA
 
 unsafe extern "system" fn mouse_event(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
+        && data != 0
         && matches!(
             message as u32,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
@@ -219,10 +233,11 @@ unsafe extern "system" fn foreground_event(
 ) {
     INPUT_SESSION.with(|slot| {
         if let Some(session) = slot
-            .borrow()
-            .as_ref()
+            .borrow_mut()
+            .as_mut()
             .filter(|session| !session.target.foreground_matches())
         {
+            session.held_keys = 0;
             PostMessageW(session.hwnd, WM_CLOSE, 0, 0);
         }
     });

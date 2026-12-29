@@ -1,6 +1,8 @@
+// Windows 弹窗专用圆角裁剪：先关闭 DWM 自动圆角，再按窗口 DPI 计算并应用 GDI RoundRectRgn（主窗口已不再调用）。
+// Windows popup-only corner clipping: disables DWM auto corners and applies a DPI-scaled GDI RoundRectRgn (no longer used by the main window).
+
 #[cfg(target_os = "windows")]
 mod native {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{ffi::c_void, mem::size_of};
     use tauri::{Runtime, WebviewWindow};
     use windows_sys::Win32::{Foundation::HWND, Graphics::Dwm::DwmSetWindowAttribute};
@@ -37,26 +39,12 @@ mod native {
     }
 
     pub fn apply<R: Runtime>(window: &WebviewWindow<R>, radius_logical_px: f64) {
-        let Some(hwnd) = hwnd_from_tauri_window(window) else {
+        let Some(hwnd) = crate::window_control::native_window_hwnd(window) else {
             return;
         };
 
         disable_dwm_extra_corner(hwnd);
         apply_exact_window_region(hwnd, radius_logical_px);
-    }
-
-    fn hwnd_from_tauri_window<R: Runtime>(window: &WebviewWindow<R>) -> Option<HWND> {
-        let handle = window.window_handle().ok()?;
-        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-            return None;
-        };
-
-        let hwnd = win32.hwnd.get() as *mut c_void as HWND;
-        if hwnd.is_null() {
-            None
-        } else {
-            Some(hwnd)
-        }
     }
 
     fn disable_dwm_extra_corner(hwnd: HWND) {
@@ -92,6 +80,8 @@ mod native {
         let scale = dpi / 96.0;
         let radius = (radius_logical_px * scale).round().clamp(18.0, 96.0) as i32;
         let diameter = radius * 2;
+        // SAFETY: CreateRoundRectRgn 右下边界为开区间故需 +1；SetWindowRgn 成功后 GDI 区域句柄所有权移交系统，仅失败时调用 DeleteObject。
+        // SAFETY: CreateRoundRectRgn uses exclusive bottom-right bounds requiring +1; SetWindowRgn takes ownership on success, so DeleteObject runs only on failure.
         let region = unsafe {
             CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter)
         };

@@ -13,10 +13,13 @@ function iconFor(kind) {
   return <Layers size={18} />;
 }
 
-function ImageThumb({ record }) {
+// 按记录 ID 异步加载缩略图 Data URL，并通过 active 标志忽略组件卸载或记录切换后的过期响应。
+// Load thumbnail data URLs asynchronously by record ID and use an active flag to ignore stale responses after unmount or record switch.
+function ImageThumb({ record, t }) {
   const [src, setSrc] = useState('');
   useEffect(() => {
     let active = true;
+    setSrc('');
     if (!record.image_path) return undefined;
     api.readImageDataUrl(record.id).then((value) => {
       if (active) setSrc(safeImageSrc(value));
@@ -26,7 +29,7 @@ function ImageThumb({ record }) {
     return () => { active = false; };
   }, [record.id, record.image_path]);
 
-  if (src) return <img className="thumb" src={src} alt="thumbnail" />;
+  if (src) return <img className="thumb" src={src} alt={t('image')} />;
   return <div className="thumb placeholder">{iconFor(record.kind)}</div>;
 }
 
@@ -41,8 +44,8 @@ function FileThumb({ record }) {
   );
 }
 
-function PreviewThumb({ record }) {
-  if (record.kind === 'image' || record.image_path) return <ImageThumb record={record} />;
+function PreviewThumb({ record, t }) {
+  if (record.kind === 'image' || record.image_path) return <ImageThumb record={record} t={t} />;
   if (record.kind === 'file') return <FileThumb record={record} />;
   return <div className="thumb placeholder">{iconFor(record.kind)}</div>;
 }
@@ -65,14 +68,14 @@ function humanBytes(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
   let value = Number(bytes || 0);
   let index = 0;
-  while (value > 1024 && index < units.length - 1) {
+  while (value >= 1024 && index < units.length - 1) {
     value /= 1024;
     index += 1;
   }
   return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-function ConfirmDialog({ config, onClose }) {
+function ConfirmDialog({ config, onClose, onError }) {
   if (!config) return null;
   return (
     <div className="modal-backdrop native-confirm-backdrop" role="presentation" onMouseDown={onClose}>
@@ -84,7 +87,10 @@ function ConfirmDialog({ config, onClose }) {
         </div>
         <div className="native-confirm-actions">
           <button className="soft-button" onClick={onClose}>{config.cancelLabel}</button>
-          <button className={config.danger ? 'danger-button' : 'primary-button'} onClick={() => { onClose(); Promise.resolve().then(config.onConfirm).catch((error) => window.dispatchEvent(new CustomEvent('clipanchor-action-error', { detail: String(error) }))); }}>
+          <button className={config.danger ? 'danger-button' : 'primary-button'} onClick={() => {
+            onClose();
+            Promise.resolve().then(config.onConfirm).catch((error) => onError(String(error)));
+          }}>
             {config.confirmLabel}
           </button>
         </div>
@@ -131,7 +137,7 @@ function TextRecordDialog({ mode, value, error, t, onChange, onCancel, onSave })
 export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, quickEntrySupported, updateDialogOpen, hideAfterCopy, onEditingChange }) {
   const favoriteMode = mode === 'favorites';
   const paneRef = useRef(null);
-  useTransientScrollbar(paneRef);
+  const bindPane = useTransientScrollbar(paneRef);
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
   const [activeId, setActiveId] = useState(null);
@@ -165,12 +171,18 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
 
   useEffect(() => {
     if (dialogMode || confirmConfig || updateDialogOpen) return;
+    let disposed = false;
     const subscription = listen('clipanchor-main-window-activated', (event) => {
-      if (!event.payload) return;
-      searchRef.current.focus();
-      searchRef.current.select();
+      if (disposed || !event.payload) return;
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    }).catch((error) => {
+      if (!disposed) setActionError(String(error));
     });
-    return () => { subscription.then((off) => off()); };
+    return () => {
+      disposed = true;
+      subscription.then((off) => off?.()).catch(console.error);
+    };
   }, [dialogMode, confirmConfig, updateDialogOpen]);
 
   useEffect(() => {
@@ -223,6 +235,8 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
     return [{ key: kind, title, items: visibleRecords }].filter((group) => group.items.length);
   }, [favoriteMode, kind, visibleRecords, t]);
 
+  // 复制或置顶前先校验底层文件/记录是否仍然有效，失效时直接引导用户强制清理脏记录。
+  // Validate the underlying file or record before copying or pinning, prompting the user to force-delete stale records when invalid.
   async function ensureRecordValid(record) {
     const valid = await api.validateRecord(record.id);
     if (!valid.valid) {
@@ -273,19 +287,19 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
 
   async function handlePinPopup(record) {
     try {
-    if (!(await ensureRecordValid(record))) return;
-    // 历史记录置顶复用后端临时弹窗缓存，是为了避免重新写剪贴板造成监听服务重复生成普通弹窗。
-    // History-to-popup pinning reuses the backend temporary popup cache to avoid rewriting the clipboard and spawning a duplicate normal popup.
-    await api.pinHistoryItem(record.id);
+      if (!(await ensureRecordValid(record))) return;
+      // 历史记录置顶复用后端临时弹窗缓存，是为了避免重新写剪贴板造成监听服务重复生成普通弹窗。
+      // History-to-popup pinning reuses the backend temporary popup cache to avoid rewriting the clipboard and spawning a duplicate normal popup.
+      await api.pinHistoryItem(record.id);
     } catch (error) { setActionError(String(error)); }
   }
 
   async function toggleFavorite(record) {
     try {
-    // 收藏状态直接落库，是为了让导入导出、清空保护和列表置顶始终使用同一可信状态源。
-    // Favorite state is persisted directly so import/export, clear protection, and list pinning all share one reliable source of truth.
-    await api.toggleRecordPin(record.id, !record.is_pinned);
-    refresh();
+      // 收藏状态直接落库，是为了让导入导出、清空保护和列表置顶始终使用同一可信状态源。
+      // Favorite state is persisted directly so import/export, clear protection, and list pinning all share one reliable source of truth.
+      await api.toggleRecordPin(record.id, !record.is_pinned);
+      refresh();
     } catch (error) { setActionError(String(error)); }
   }
 
@@ -375,33 +389,33 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
 
   async function refreshFavoritesValidity() {
     try {
-    const invalid = await api.validateFavorites();
-    if (!invalid.length) {
+      const invalid = await api.validateFavorites();
+      if (!invalid.length) {
+        setConfirmConfig({
+          title: t('favoritesValidTitle'),
+          message: t('favoritesValid'),
+          confirmLabel: t('ok'),
+          cancelLabel: t('cancel'),
+          success: true,
+          onConfirm: () => {},
+        });
+        return;
+      }
+      const preview = invalid.slice(0, 4).map(recordTitle);
+      const message = t('favoritesInvalid')
+        .replace('{count}', String(invalid.length))
+        .replace('{preview}', String(preview.length));
       setConfirmConfig({
-        title: t('favoritesValidTitle'),
-        message: t('favoritesValid'),
-        confirmLabel: t('ok'),
+        title: t('favoritesInvalidTitle'),
+        message: `${message} ${preview.join(' / ')}`,
+        confirmLabel: t('delete'),
         cancelLabel: t('cancel'),
-        success: true,
-        onConfirm: () => {},
+        danger: true,
+        onConfirm: async () => {
+          await api.deleteRecordsForce(invalid.map((record) => record.id));
+          refresh();
+        },
       });
-      return;
-    }
-    const preview = invalid.slice(0, 4).map(recordTitle);
-    const message = t('favoritesInvalid')
-      .replace('{count}', String(invalid.length))
-      .replace('{preview}', String(preview.length));
-    setConfirmConfig({
-      title: t('favoritesInvalidTitle'),
-      message: `${message} ${preview.join(' / ')}`,
-      confirmLabel: t('delete'),
-      cancelLabel: t('cancel'),
-      danger: true,
-      onConfirm: async () => {
-        await api.deleteRecordsForce(invalid.map((record) => record.id));
-        refresh();
-      },
-    });
     } catch (error) { setActionError(String(error)); }
   }
 
@@ -412,7 +426,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
   }
 
   return (
-    <section className="clipboard-pane scroll-area" ref={paneRef}>
+    <section className="clipboard-pane scroll-area" ref={bindPane}>
       {titlebarContent && createPortal(
         <>
           <label className="history-search-field">
@@ -511,7 +525,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
                 </label>
                 {/* 收藏标记前置到标题区域，避免星号挤在标题末尾造成阅读断点。 */}
                 {/* The favorite marker is placed before the title so it reads as item state instead of trailing text noise. */}
-                <PreviewThumb record={record} />
+                <PreviewThumb record={record} t={t} />
                 <div className="record-main">
                   {(() => {
                     const title = recordTitle(record);
@@ -533,7 +547,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
                   {favoriteMode && quickEntrySupported && record.kind === 'text' && (
                     <button className="quick-entry-link" onClick={() => {
                       setSavedEntry(null);
-                      setDraftText(record.text_content);
+                      setDraftText(record.text_content || record.summary || '');
                       setDialogMode('snippet');
                     }}>{t('quickEntryFromFavorite')}</button>
                   )}
@@ -565,7 +579,7 @@ export default function ClipboardPage({ t, refreshKey, mode, titlebarContent, qu
         ))}
       </div>
 
-      <ConfirmDialog config={confirmConfig} onClose={() => setConfirmConfig(null)} />
+      <ConfirmDialog config={confirmConfig} onClose={() => setConfirmConfig(null)} onError={setActionError} />
 
       {dialogMode === 'snippet' ? (
         <QuickEntryEditor t={t} draft={{ text: draftText }} onCancel={closeDialog}

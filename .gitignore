@@ -1,19 +1,23 @@
+# 依赖项
 # Dependencies
 node_modules/
 .pnp/
 .pnp.*
 
+# 前端构建产物
 # Frontend build output
 dist/
 build/
 .cache/
 .vite/
 
+# Rust 和 Tauri 构建产物
 # Rust and Tauri build output
 target/
 src-tauri/target/
 src-tauri/target/**/data/
 
+# 发布产物在本地生成并上传为 GitHub Release 附件，不提交到仓库。
 # Release artifacts are generated locally and uploaded as GitHub Release assets, not committed.
 release/
 *.msi
@@ -43,6 +47,7 @@ ClipAnchor.md
 # 用户自行准备的扩展语言 JSON 暂存目录，仅保留在本地，不提交到 Git。
 extension-locales/
 
+# 便携版运行数据可能包含私密剪贴板内容，只能保留在本地。
 # Portable runtime data must stay local because it may contain private clipboard content.
 /portable/
 data/*
@@ -54,6 +59,7 @@ data/*
 *.log
 logs/
 
+# 环境配置与签名密钥
 # Environment and signing secrets
 .env
 .env.*
@@ -86,6 +92,7 @@ logs/
 .zed/
 .fleet/
 
+# 操作系统文件
 # OS files
 .DS_Store
 Thumbs.db
@@ -93,6 +100,7 @@ desktop.ini
 *.swp
 *.swo
 
+# 测试与覆盖率输出
 # Test and coverage output
 coverage/
 .nyc_output/

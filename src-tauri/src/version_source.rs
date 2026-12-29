@@ -1,3 +1,5 @@
+// 版本号一致性测试：确保 Cargo.toml 为唯一产品版本源，与 tauri.conf.json 和 npm 清单保持同步。
+// Version-source test ensuring Cargo.toml is the single product version source aligned with tauri.conf.json and npm manifests.
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
@@ -18,9 +20,10 @@ mod tests {
             if !in_package {
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let value = rest.trim().trim_start_matches('=').trim().trim_matches('"');
-                return value;
+            if let Some((key, value)) = trimmed.split_once('=') {
+                if key.trim() == "version" {
+                    return value.trim().trim_matches('"');
+                }
             }
         }
         panic!("src-tauri/Cargo.toml is missing [package].version");

@@ -1,3 +1,6 @@
+// Windows 快捷入口原生适配：Scintilla 与 UI Automation 目标捕获、Per-Monitor DPI 锚点换算、剪贴板标记与 SendInput 粘贴。
+// Windows Quick Entry native adapter: Scintilla and UI Automation target capture, per-monitor DPI anchor mapping, clipboard marker, and SendInput pasting.
+
 use std::{mem, ptr, sync::OnceLock};
 use windows::{
     core::w,
@@ -242,6 +245,8 @@ impl Drop for AutomationApartment {
     }
 }
 
+// SAFETY: CoInitializeEx 返回 S_OK/S_FALSE 均须配对 CoUninitialize；SafeArray 读取完成后无论成功与否均须调用 SafeArrayDestroy。
+// SAFETY: Both S_OK and S_FALSE from CoInitializeEx require a matching CoUninitialize; SafeArrayDestroy must run after reading runtime IDs regardless of outcome.
 fn with_automation<T>(
     operation: impl FnOnce(&IUIAutomation) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -414,7 +419,7 @@ pub(crate) fn write_text(window: &tauri::WebviewWindow, text: &str) -> Result<()
     let format = marker_format()?;
     // CF_UNICODETEXT 的换行使用 CRLF，保留多行输入在原生编辑器中的换行。
     // CF_UNICODETEXT uses CRLF so native editors retain the line breaks in multiline input.
-    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let text = text.replace("\r\n", "\n").replace(['\r', '\n'], "\r\n");
     let text = text
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -471,6 +476,8 @@ fn marker_format() -> Result<u32, String> {
     Ok(*FORMAT.get_or_init(|| format))
 }
 
+// SetClipboardData 成功后所有权移交操作系统，置空内部句柄以防 Drop 重复调用 GlobalFree。
+// After SetClipboardData succeeds, ownership transfers to the OS and the handle is cleared so Drop does not double-free via GlobalFree.
 struct ClipboardMemory(HGLOBAL);
 
 impl ClipboardMemory {

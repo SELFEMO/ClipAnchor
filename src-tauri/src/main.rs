@@ -1,3 +1,5 @@
+// 二进制入口：处理 CLI 版本查询、已退役 Linux 快捷键参数拦截，并委派给 clipanchor_lib::run。
+// Binary entrypoint: handles CLI version output, retired Linux shortcut guards, and delegates to clipanchor_lib::run.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
@@ -9,6 +11,8 @@ fn print_cli_line(line: &str) {
 
     // 发布版使用 Windows GUI 子系统时不会自动继承 PowerShell 控制台；仅在命令行查询版本时附加父控制台，避免普通双击启动出现黑框。
     // Release builds use the Windows GUI subsystem and do not inherit PowerShell automatically; attaching only for version queries avoids a console window on normal launches.
+    // SAFETY: 写入前排除空句柄与无效句柄，UTF-16 缓冲区及写入计数在同步调用期间保持有效。
+    // SAFETY: Null and invalid handles are excluded before writing. The UTF-16 buffer and output count remain live throughout the synchronous call.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         let handle = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -30,10 +34,14 @@ fn print_cli_line(line: &str) {
     println!("{}", line);
 }
 
+// 检查启动参数是否请求打印版本号（--version 或 -V）。
+// Checks whether startup arguments request printing the application version (--version or -V).
 fn should_print_version() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V")
 }
 
+// 识别旧版本遗留的 Linux 外部快捷键调用参数。
+// Detects retired external Linux shortcut invocation flags left by older versions.
 #[cfg(target_os = "linux")]
 fn retired_linux_shortcut_invocation() -> bool {
     std::env::args().skip(1).any(|argument| {

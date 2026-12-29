@@ -7,7 +7,11 @@ function detectPlatform() {
   return 'linux';
 }
 
-function normalizeKeyName(key) {
+const MODIFIERS = ['Ctrl', 'Meta', 'Alt', 'Shift'];
+
+// 将浏览器 KeyboardEvent.key/code 与平台别名归一化为跨平台存储键名，避免同一快捷键出现多种拼写。
+// Normalize browser KeyboardEvent.key/code values and platform aliases into cross-platform storage tokens to avoid duplicate spellings.
+function normalizeKeyName(key, platform) {
   if (key === ' ') return 'Space';
   const raw = String(key || '').trim();
   const lower = raw.toLowerCase();
@@ -16,35 +20,50 @@ function normalizeKeyName(key) {
   if (lower === 'shift') return 'Shift';
   if (lower === 'alt' || lower === 'option') return 'Alt';
   if (['meta', 'command', 'cmd', 'super', 'win', 'windows'].includes(lower)) return 'Meta';
-  if (lower === 'escape') return 'Esc';
-  if (lower === 'arrowup') return 'Up';
-  if (lower === 'arrowdown') return 'Down';
-  if (lower === 'arrowleft') return 'Left';
-  if (lower === 'arrowright') return 'Right';
+  if (['commandorcontrol', 'commandorctrl', 'cmdorctrl', 'cmdorcontrol'].includes(lower)) {
+    return platform === 'macos' ? 'Meta' : 'Ctrl';
+  }
+  if (lower === 'esc' || lower === 'escape') return 'Esc';
+  if (lower === 'up' || lower === 'arrowup') return 'Up';
+  if (lower === 'down' || lower === 'arrowdown') return 'Down';
+  if (lower === 'left' || lower === 'arrowleft') return 'Left';
+  if (lower === 'right' || lower === 'arrowright') return 'Right';
+  if (lower === 'enter' || lower === 'return') return 'Enter';
+  if (lower === 'delete' || lower === 'del') return 'Delete';
+  if (lower === 'insert' || lower === 'ins') return 'Insert';
+  if (['+', '=', 'plus', 'equal'].includes(lower)) return 'Plus';
+  if (lower === 'space') return 'Space';
   if (raw.length === 1) return raw.toUpperCase();
   return raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
-export function normalizeShortcutForStorage(value) {
-  return String(value || '')
+export function normalizeShortcutForStorage(value, platform = detectPlatform()) {
+  const tokens = String(value || '')
+    .replace(/(^|\+)\+\s*$/, '$1Plus')
     .split('+')
-    .map(normalizeKeyName)
-    .filter(Boolean)
-    .join('+');
+    .map((token) => normalizeKeyName(token, platform))
+    .filter(Boolean);
+  const modifiers = MODIFIERS.filter((modifier) => tokens.includes(modifier));
+  return [...modifiers, ...tokens.filter((token) => !MODIFIERS.includes(token))].join('+');
 }
 
 export function captureShortcutValue(event) {
   // 修饰键只是录入过程，不能把未完成的组合提交给系统；重复按键也不应重复注册。
   // Modifier presses are intermediate input, not complete system shortcuts; repeats must not register again.
   if (event.repeat || event.isComposing) return '';
-  const key = normalizeKeyName(event.key);
-  if (!key || ['Ctrl', 'Shift', 'Alt', 'Meta', 'Dead', 'Unidentified'].includes(key)) return '';
+  let raw = event.key;
+  if (event.altKey || event.shiftKey) {
+    if (/^(Key[A-Z]|Digit[0-9])$/.test(event.code)) raw = event.code.slice(-1);
+    if (event.code === 'Equal') raw = 'Plus';
+  }
+  const key = normalizeKeyName(raw);
+  if (!key || MODIFIERS.includes(key) || key === 'Dead' || key === 'Unidentified') return '';
   const parts = [];
   if (event.ctrlKey) parts.push('Ctrl');
   if (event.metaKey) parts.push('Meta');
   if (event.altKey) parts.push('Alt');
   if (event.shiftKey) parts.push('Shift');
-  parts.push(key === '+' ? 'Plus' : key);
+  parts.push(key);
   // 快捷键持久化使用跨平台规范名，是为了让同一份 settings.json 可以在 Windows、macOS 与 Linux 间迁移。
   // Shortcut persistence uses platform-neutral names so the same settings.json can move between Windows, macOS, and Linux.
   return parts.join('+');
@@ -67,7 +86,7 @@ function displayToken(token, platform = detectPlatform()) {
 }
 
 export function shortcutDisplayTokens(value, platform = detectPlatform()) {
-  return normalizeShortcutForStorage(value)
+  return normalizeShortcutForStorage(value, platform)
     .split('+')
     .filter(Boolean)
     .map((token) => displayToken(token, platform));

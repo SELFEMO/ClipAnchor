@@ -1,3 +1,5 @@
+// 封装三端开机自启同步与核验：Windows 使用 Run + StartupApproved 注册表，macOS 使用辅助 Login Item .app，Linux 使用 XDG desktop entry。
+// Encapsulates cross-platform autostart apply and reconciliation: Windows Run + StartupApproved registry, macOS Login Item helper .app, and Linux XDG desktop entry.
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -17,6 +19,8 @@ pub fn apply_with_data(enabled: bool, root: &Path, data: &Path) -> Result<(), St
     Ok(())
 }
 
+// 当前用户的 Run、StartupApproved\\Run 键路径及 ClipAnchor 注册表值名称。
+// HKCU Run and StartupApproved\\Run key paths and the ClipAnchor registry value name.
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 #[cfg(target_os = "windows")]
@@ -39,6 +43,8 @@ pub fn reconcile_with_data(enabled_from_settings: bool, root: &Path, data: &Path
     Ok(enabled_from_settings)
 }
 
+// 表示从注册表读取的 Windows 自启条目存在性、启用状态及可执行路径是否匹配。
+// Represents presence, enabled state, and executable-path match of the Windows autostart registry entry.
 #[cfg(target_os = "windows")]
 #[derive(Debug)]
 struct WindowsAutostartState {
@@ -47,6 +53,8 @@ struct WindowsAutostartState {
     command_matches_current_executable: bool,
 }
 
+// apply_windows 清理旧项并写入 Run 与 StartupApproved；reconcile_windows 仅修复漂移路径并保留用户在任务管理器的启用选择；read_* 只读采样系统状态。
+// apply_windows cleans legacy values and writes Run and StartupApproved; reconcile_windows repairs drifted paths while preserving Task Manager state; read_* inspects OS state.
 #[cfg(target_os = "windows")]
 fn apply_windows(enabled: bool, root: &Path) -> Result<(), String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
@@ -138,10 +146,12 @@ fn read_windows_autostart_state(hkcu: &winreg::RegKey, root: &Path) -> Result<Wi
     })
 }
 
+// 构造带引号的 Windows 自启命令（仅传 --clipanchor-startup）、提取可执行文件路径，并按规范化小写反斜杠比较路径。
+// Builds the quoted Windows startup command (--clipanchor-startup only), parses its executable path, and compares normalized lowercase backslash paths.
 #[cfg(target_os = "windows")]
 fn windows_startup_command(root: &Path) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| root.join("ClipAnchor.exe"));
-    format!("\"{}\" --portable --clipanchor-startup", exe.to_string_lossy())
+    format!("\"{}\" --clipanchor-startup", exe.to_string_lossy())
 }
 
 #[cfg(target_os = "windows")]
@@ -167,6 +177,8 @@ fn windows_paths_equal(left: &Path, right: &Path) -> bool {
     normalized(left) == normalized(right)
 }
 
+// 读写 StartupApproved\\Run 二进制状态字节（0x02/0x06 为启用，0x03 为禁用），更新时保留第 4.. 字节的附加元数据。
+// Reads and updates StartupApproved\\Run binary state bytes (0x02/0x06 enabled, 0x03 disabled), preserving trailing metadata bytes.
 #[cfg(target_os = "windows")]
 fn set_windows_startup_approved(approved_key: &winreg::RegKey, name: &str, enabled: bool) -> Result<(), String> {
     use std::io::ErrorKind;
@@ -206,6 +218,8 @@ fn windows_startup_approved_enabled(approved_key: &winreg::RegKey, name: &str) -
     }
 }
 
+// 解码历史品牌注册表值名并幂等清理 Run 与 StartupApproved 中的残留项。
+// Decodes legacy brand registry value names and idempotently removes stale entries from Run and StartupApproved.
 #[cfg(target_os = "windows")]
 fn legacy_autostart_value_names() -> Vec<String> {
     const LEGACY_VALUE_BYTES: &[&[u8]] = &[&[67, 108, 105, 112, 105, 110], &[67, 104, 105, 112, 105, 110]];
@@ -237,6 +251,8 @@ fn delete_registry_value(key: &winreg::RegKey, name: &str) -> Result<(), String>
     }
 }
 
+// 定义 macOS 登录项显示名、辅助 .app 包路径、可执行名、图标名，以及待清理的旧 LaunchAgent / Login Item 标识。
+// Defines macOS login item display names, helper .app paths, executable/icon names, and legacy LaunchAgent / Login Item identifiers for cleanup.
 #[cfg(target_os = "macos")]
 const MACOS_LOGIN_ITEM_NAME: &str = "ClipAnchor";
 #[cfg(target_os = "macos")]
@@ -254,6 +270,8 @@ const MACOS_LOGIN_HELPER_EXECUTABLE: &str = "clipanchor-login-item";
 #[cfg(target_os = "macos")]
 const MACOS_LOGIN_HELPER_ICON: &str = "icon.icns";
 
+// 描述辅助登录项实际要拉起的目标：优先正式 .app 包，退化为裸可执行文件。
+// Describes the target launched by the login helper: prefers a real .app bundle and falls back to a bare executable.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 enum MacosLaunchTarget {
@@ -261,6 +279,8 @@ enum MacosLaunchTarget {
     Executable(PathBuf),
 }
 
+// 核验并同步 macOS 登录项状态：开启时原子重建辅助 .app 并注册可见 Login Item，关闭时清理登录项、辅助包与旧 LaunchAgent。
+// Reconciles and applies macOS login items: enabling atomically rebuilds the helper .app and registers a visible Login Item; disabling removes the item, helper, and legacy LaunchAgent.
 #[cfg(target_os = "macos")]
 fn reconcile_macos(enabled_from_settings: bool, root: &Path) -> Result<bool, String> {
     let home = std::env::var("HOME").map_err(|error| error.to_string())?;
@@ -273,7 +293,7 @@ fn reconcile_macos(enabled_from_settings: bool, root: &Path) -> Result<bool, Str
     if !enabled_from_settings {
         // 没有任何自启动痕迹时直接返回关闭，避免首次启动为了检查一个不存在的 Login Item 而触发系统自动化权限请求。
         // When no autostart artifacts exist, return disabled immediately so a first launch does not request automation permission merely to inspect a nonexistent Login Item.
-        if !helper_app.exists() && !legacy_helper.exists() && !legacy_agent.exists() {
+        if !macos_helper_exists(&home, &helper_app)? && !macos_helper_exists(&home, &legacy_helper)? && !legacy_agent.exists() {
             return Ok(false);
         }
         apply_macos(false, root)?;
@@ -281,7 +301,7 @@ fn reconcile_macos(enabled_from_settings: bool, root: &Path) -> Result<bool, Str
     }
 
     let login_item_exists = macos_login_item_exists()?;
-    let helper_ready = macos_login_helper_matches_source(&helper_app, root);
+    let helper_ready = macos_helper_exists(&home, &helper_app)? && macos_login_helper_matches_source(&helper_app, root);
     if !login_item_exists || !helper_ready {
         // 用户开启后每次启动都修复缺失的辅助 app、图标或 Login Item，是为了防止系统清理、移动安装目录后设置仍显示已开启但实际不执行。
         // After the user enables autostart, every launch repairs a missing helper app, icon, or Login Item so system cleanup or app relocation cannot leave a stale enabled switch.
@@ -309,36 +329,43 @@ fn apply_macos(enabled: bool, root: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&agent_dir).map_err(|error| error.to_string())?;
     let plist = agent_dir.join(MACOS_LAUNCH_AGENT_FILE);
     let helper_app = macos_login_helper_app_path(&home);
-    let helper_app_text = helper_app.to_string_lossy().into_owned();
+    let legacy_helper = macos_legacy_login_helper_app_path(&home);
+    let has_legacy_helper = macos_helper_exists(&home, &legacy_helper)?;
 
     if !enabled {
         // 关闭时同时清理可见 Login Item、登录辅助 app 和旧 LaunchAgent，是为了让系统设置与真实登录启动行为完全一致。
         // Turning the switch off removes the visible Login Item, the helper app, and the legacy LaunchAgent so System Settings and actual sign-in behavior stay in sync.
-        let _ = remove_macos_login_item_for_path(Some(&helper_app_text));
-        let _ = remove_macos_login_item();
-        let _ = remove_macos_login_item_by_name(MACOS_LEGACY_LOGIN_ITEM_NAME);
+        let has_helper = macos_helper_exists(&home, &helper_app)?;
+        remove_macos_login_item_by_name(MACOS_LOGIN_ITEM_NAME)?;
+        remove_macos_login_item_by_name(MACOS_LEGACY_LOGIN_ITEM_NAME)?;
         unload_macos_launch_agent(&plist);
         let _ = std::fs::remove_file(plist);
-        let _ = std::fs::remove_dir_all(helper_app);
-        let _ = std::fs::remove_dir_all(macos_legacy_login_helper_app_path(&home));
+        if has_helper {
+            std::fs::remove_dir_all(helper_app).map_err(|error| error.to_string())?;
+        }
+        if has_legacy_helper {
+            std::fs::remove_dir_all(legacy_helper).map_err(|error| error.to_string())?;
+        }
         return Ok(());
     }
 
     let target = resolve_macos_launch_target(root);
+    let helper_app = create_macos_login_helper_app(&home, &target)?;
 
     // 新版使用可见 Login Item 辅助 app，先移除历史 LaunchAgent，避免登录时一个可见项和一个隐藏项同时拉起两个实例。
     // The new flow uses a visible Login Item helper app; legacy LaunchAgent entries are removed first to avoid launching duplicate instances at sign-in.
     unload_macos_launch_agent(&plist);
     let _ = std::fs::remove_file(&plist);
 
-    let _ = remove_macos_login_item();
-    let _ = remove_macos_login_item_by_name(MACOS_LEGACY_LOGIN_ITEM_NAME);
-    let _ = std::fs::remove_dir_all(macos_legacy_login_helper_app_path(&home));
-
-    let helper_app = create_macos_login_helper_app(&home, &target)?;
-    create_macos_login_item(&helper_app)
+    create_macos_login_item(&helper_app)?;
+    if has_legacy_helper {
+        std::fs::remove_dir_all(legacy_helper).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
+// 解析当前运行实例对应的 macOS 启动目标，并校验候选目录是否为包含 Info.plist 与 MacOS 的有效 .app 包。
+// Resolves the macOS launch target for the current instance and verifies whether a directory is a valid .app bundle with Info.plist and MacOS.
 #[cfg(target_os = "macos")]
 fn resolve_macos_launch_target(root: &Path) -> MacosLaunchTarget {
     if let Ok(exe) = std::env::current_exe() {
@@ -406,6 +433,8 @@ fn is_valid_macos_app_bundle(path: &Path) -> bool {
     path.is_dir() && path.join("Contents/Info.plist").is_file() && path.join("Contents/MacOS").is_dir()
 }
 
+// 计算当前/旧版辅助包与图标路径，并校验辅助包的可执行脚本内容及正式应用图标是否与当前目标一致。
+// Computes current/legacy helper and icon paths, and checks whether the helper launcher script and app icon match the current target.
 #[cfg(target_os = "macos")]
 fn macos_login_helper_app_path(home: &str) -> PathBuf {
     Path::new(home).join(MACOS_LOGIN_HELPER_APP_RELATIVE)
@@ -414,6 +443,22 @@ fn macos_login_helper_app_path(home: &str) -> PathBuf {
 #[cfg(target_os = "macos")]
 fn macos_legacy_login_helper_app_path(home: &str) -> PathBuf {
     Path::new(home).join(MACOS_LEGACY_LOGIN_HELPER_APP_RELATIVE)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_helper_exists(home: &str, helper: &Path) -> Result<bool, String> {
+    let mut path = PathBuf::from(home);
+    for component in helper.strip_prefix(home).unwrap().components() {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_symlink() => return Err(format!("Refusing symlink: {}", path.display())),
+            Ok(metadata) if !metadata.is_dir() => return Err(format!("Not a directory: {}", path.display())),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -438,28 +483,63 @@ fn macos_login_helper_has_icon(helper_app: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn macos_login_helper_matches_source(helper_app: &Path, root: &Path) -> bool {
-    let executable_ready = helper_app
+    let target = resolve_macos_launch_target(root);
+    let executable = helper_app
         .join("Contents/MacOS")
-        .join(MACOS_LOGIN_HELPER_EXECUTABLE)
-        .is_file();
-    if !executable_ready {
+        .join(MACOS_LOGIN_HELPER_EXECUTABLE);
+    if std::fs::read_to_string(executable).ok() != Some(macos_login_helper_script(&target)) {
         return false;
     }
-    let source_has_icon = macos_login_helper_icon_source(&resolve_macos_launch_target(root)).is_some();
+    let source_has_icon = macos_login_helper_icon_source(&target).is_some();
     // 正式应用有图标而辅助包没有时，视为登录项过期，下次启动会重建，避免系统设置继续显示空白图标。
     // A real app icon with a helper that lacks one marks the login item stale so the next launch rebuilds it instead of leaving a blank tile.
     !source_has_icon || macos_login_helper_has_icon(helper_app)
 }
 
+// 在 Application Support 下先拒收符号链接再经临时目录原子生成带图标与 Info.plist 的辅助 .app 及启动脚本。
+// Rejects symlinks and atomically builds the helper .app with icon, Info.plist, and launcher script under Application Support.
 #[cfg(target_os = "macos")]
 fn create_macos_login_helper_app(home: &str, target: &MacosLaunchTarget) -> Result<PathBuf, String> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const RENAME_SWAP: u32 = 0x00000002;
+
     let helper_app = macos_login_helper_app_path(home);
+    let existing = macos_helper_exists(home, &helper_app)?;
+    let parent = helper_app.parent().unwrap();
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = parent.join(format!(".ClipAnchor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&temporary).map_err(|error| error.to_string())?;
+    let result = write_macos_login_helper_app(&temporary, target).and_then(|_| {
+        if !existing {
+            return std::fs::rename(&temporary, &helper_app).map_err(|error| error.to_string());
+        }
+        let from = CString::new(temporary.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+        let to = CString::new(helper_app.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+        // SAFETY: 两个以 NUL 结尾的路径缓冲区在原子交换目录期间均保持有效。
+        // SAFETY: Both NUL-terminated path buffers live through the atomic directory exchange.
+        if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    });
+    if existing || result.is_err() {
+        let cleanup = std::fs::remove_dir_all(&temporary);
+        result?;
+        cleanup.map_err(|error| error.to_string())?;
+    }
+    Ok(helper_app)
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_login_helper_app(helper_app: &Path, target: &MacosLaunchTarget) -> Result<(), String> {
     let contents_dir = helper_app.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
     let resources_dir = contents_dir.join("Resources");
     let executable_path = macos_dir.join(MACOS_LOGIN_HELPER_EXECUTABLE);
 
-    let _ = std::fs::remove_dir_all(&helper_app);
     std::fs::create_dir_all(&macos_dir).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&resources_dir).map_err(|error| error.to_string())?;
 
@@ -526,9 +606,7 @@ fn create_macos_login_helper_app(home: &str, target: &MacosLaunchTarget) -> Resu
             .map_err(|error| error.to_string())?;
     }
 
-    // 创建一个用户目录下的辅助 .app 作为 Open at Login 条目，是为了让系统设置能显示 ClipAnchor，同时还能在登录时传入轻量启动参数。
-    // A helper .app in the user's Application Support directory is used as the Open at Login entry so System Settings can show ClipAnchor while the helper can still pass Lite-start arguments.
-    Ok(helper_app)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -541,17 +619,16 @@ fn macos_login_helper_script(target: &MacosLaunchTarget) -> String {
                 r#"#!/bin/sh
 APP_BUNDLE={}
 if [ -d "$APP_BUNDLE" ]; then
-  /usr/bin/open -g -j "$APP_BUNDLE" --args --portable --clipanchor-startup
+  /usr/bin/open -g -j "$APP_BUNDLE" --args --clipanchor-startup
   exit 0
 fi
 for CANDIDATE in "/Applications/ClipAnchor.app" "$HOME/Applications/ClipAnchor.app"; do
   if [ -d "$CANDIDATE" ]; then
-    /usr/bin/open -g -j "$CANDIDATE" --args --portable --clipanchor-startup
+    /usr/bin/open -g -j "$CANDIDATE" --args --clipanchor-startup
     exit 0
   fi
 done
-/usr/bin/open -g -j -a "ClipAnchor" --args --portable --clipanchor-startup >/dev/null 2>&1 || true
-exit 0
+exit 1
 "#,
                 bundle_path
             )
@@ -563,17 +640,16 @@ exit 0
                 r#"#!/bin/sh
 TARGET_EXE={}
 if [ -x "$TARGET_EXE" ]; then
-  /usr/bin/nohup "$TARGET_EXE" --portable --clipanchor-startup >/dev/null 2>&1 &
+  /usr/bin/nohup "$TARGET_EXE" --clipanchor-startup >/dev/null 2>&1 &
   exit 0
 fi
 for CANDIDATE in "/Applications/ClipAnchor.app" "$HOME/Applications/ClipAnchor.app"; do
   if [ -d "$CANDIDATE" ]; then
-    /usr/bin/open -g -j "$CANDIDATE" --args --portable --clipanchor-startup
+    /usr/bin/open -g -j "$CANDIDATE" --args --clipanchor-startup
     exit 0
   fi
 done
-/usr/bin/open -g -j -a "ClipAnchor" --args --portable --clipanchor-startup >/dev/null 2>&1 || true
-exit 0
+exit 1
 "#,
                 exe_path
             )
@@ -581,6 +657,8 @@ exit 0
     }
 }
 
+// 通过 System Events 创建或按名称幂等删除 Login Item；创建失败时附带 MACOS_LOGIN_ITEM_FAILED: 前缀供前端识别（save_settings 不再立即二次 reconcile）。
+// Creates or idempotently removes a Login Item via System Events; prefixes creation errors with MACOS_LOGIN_ITEM_FAILED: for frontend matching (save_settings no longer runs immediate reconcile).
 #[cfg(target_os = "macos")]
 fn create_macos_login_item(helper_app: &Path) -> Result<(), String> {
     let item_path = helper_app.to_string_lossy().into_owned();
@@ -599,19 +677,7 @@ end tell"#,
         escape_applescript(MACOS_LEGACY_LOGIN_ITEM_NAME)
     );
 
-    // 这里不再额外用“exists login item ClipAnchor”做验证：System Events 会按 .app 包名决定显示名称，旧版本的自定义校验会把已经创建成功但名称未立即刷新的登录项误判为失败。
-    // Do not verify with an extra “exists login item ClipAnchor” check: System Events derives the visible name from the .app bundle and the old custom check could report failure even after creation succeeded.
     run_macos_osascript(&script).map_err(|error| format!("MACOS_LOGIN_ITEM_FAILED:{}", error))
-}
-
-#[cfg(target_os = "macos")]
-fn remove_macos_login_item() -> Result<(), String> {
-    remove_macos_login_item_for_path(None)
-}
-
-#[cfg(target_os = "macos")]
-fn remove_macos_login_item_for_path(_path: Option<&str>) -> Result<(), String> {
-    remove_macos_login_item_by_name(MACOS_LOGIN_ITEM_NAME)
 }
 
 #[cfg(target_os = "macos")]
@@ -628,6 +694,8 @@ end tell"#,
     run_macos_osascript(&script)
 }
 
+// 封装 /usr/bin/osascript 与 /bin/launchctl 调用，并按当前用户 UID 卸载历史 LaunchAgent。
+// Wraps /usr/bin/osascript and /bin/launchctl invocations and boots out legacy LaunchAgents for the current UID.
 #[cfg(target_os = "macos")]
 fn run_macos_osascript(script: &str) -> Result<(), String> {
     run_macos_osascript_output(script).map(|_| ())
@@ -708,6 +776,8 @@ fn run_macos_launchctl(args: &[&str]) -> Result<(), String> {
     }
 }
 
+// 分别用于 Info.plist XML 文本、AppleScript 双引号字符串与 POSIX /bin/sh 单引号参数的转义。
+// Escapes values for Info.plist XML text, AppleScript double-quoted strings, and POSIX /bin/sh single-quoted arguments.
 #[cfg(target_os = "macos")]
 fn escape_xml(value: &str) -> String {
     value
@@ -728,6 +798,8 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+// 表示 XDG autostart 条目的启用状态与命令匹配结果，并在升级或路径变更后修复 Exec。
+// Tracks enabled state and command match for the XDG autostart entry, repairing Exec after upgrades or path changes.
 #[cfg(all(unix, not(target_os = "macos")))]
 #[derive(Debug)]
 struct LinuxAutostartState {
@@ -753,8 +825,9 @@ fn reconcile_linux(enabled_from_settings: bool, root: &Path, data: &Path) -> Res
     if state.enabled && !state.command_matches_current_executable {
         // 启动项存在但仍指向旧二进制或携带旧的 portable 参数时，仅修复命令而保持启用状态，避免升级后出现“开关已开但无法启动”。
         // If an existing entry points to an old binary or still carries the obsolete portable flag, only its command is repaired while preserving the enabled state so upgrades cannot leave an apparently enabled but broken item.
-        write_linux_autostart_file(&linux_autostart_path()?, root, data)?;
-        if desktop != linux_autostart_path()? {
+        let primary = linux_autostart_path()?;
+        write_linux_autostart_file(&primary, root, data)?;
+        if desktop != primary {
             let _ = std::fs::remove_file(desktop);
         }
     }
@@ -762,16 +835,27 @@ fn reconcile_linux(enabled_from_settings: bool, root: &Path, data: &Path) -> Res
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+fn linux_home() -> Result<String, String> {
+    let home = std::env::var("HOME").map_err(|error| error.to_string())?;
+    if home.trim().is_empty() {
+        return Err("HOME must not be empty".into());
+    }
+    Ok(home)
+}
+
+// 解析绝对路径 XDG_CONFIG_HOME 或 ~/.config 下的自启文件路径、迁移候选列表及规范化可执行路径。
+// Resolves the autostart desktop file under an absolute XDG_CONFIG_HOME or ~/.config, migration candidates, and the canonical executable path.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn linux_autostart_path() -> Result<std::path::PathBuf, String> {
     if let Ok(value) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = value.trim();
-        if !trimmed.is_empty() {
+        if Path::new(trimmed).is_absolute() {
             return Ok(Path::new(trimmed)
                 .join("autostart")
                 .join("clipanchor.desktop"));
         }
     }
-    let home = std::env::var("HOME").map_err(|error| error.to_string())?;
+    let home = linux_home()?;
     Ok(Path::new(&home)
         .join(".config")
         .join("autostart")
@@ -782,7 +866,7 @@ fn linux_autostart_path() -> Result<std::path::PathBuf, String> {
 fn linux_autostart_candidates() -> Result<Vec<std::path::PathBuf>, String> {
     let primary = linux_autostart_path()?;
     let mut candidates = vec![primary.clone()];
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = linux_home() {
         let legacy = Path::new(&home)
             .join(".config")
             .join("autostart")
@@ -812,6 +896,8 @@ fn linux_executable(root: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|_| root.join("clipanchor"))
 }
 
+// 按 XDG 双层转义规范处理 Exec 引号、将 Homebrew Cellar 路径折叠为稳定 opt 链接，并生成完整 .desktop 文件内容。
+// Applies two-layer XDG Exec quoting, maps Homebrew Cellar paths to the stable opt symlink, and builds the complete .desktop entry content.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn desktop_exec_quote(path: &Path) -> String {
     format!(
@@ -822,6 +908,8 @@ fn desktop_exec_quote(path: &Path) -> String {
             .replace('`', "\\`")
             .replace('$', "\\$")
             .replace('%', "%%")
+            .replace('\\', "\\\\")
+            .replace('\t', "\\t")
     )
 }
 
@@ -851,13 +939,15 @@ fn linux_autostart_exec(root: &Path, data: &Path) -> String {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn linux_autostart_content(root: &Path, data: &Path) -> String {
+fn linux_autostart_content(exec_line: &str) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=ClipAnchor\nComment=Start ClipAnchor quietly in Lite mode\nExec={}\nTerminal=false\nHidden=false\nNoDisplay=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n",
-        linux_autostart_exec(root, data)
+        exec_line
     )
 }
 
+// 校验最终 Exec 无换行/NUL 后原子写入 XDG autostart 文件（0644），并解析启用状态与规范化命令比对结果。
+// Validates the final Exec against newlines/NUL before atomically writing the XDG autostart file (0644) and parses enabled state and canonical Exec match.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn apply_linux(enabled: bool, root: &Path, data: &Path) -> Result<(), String> {
     let candidates = linux_autostart_candidates()?;
@@ -890,8 +980,14 @@ fn apply_linux(enabled: bool, root: &Path, data: &Path) -> Result<(), String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn write_linux_autostart_file(desktop: &Path, root: &Path, data: &Path) -> Result<(), String> {
-    if [root, data].iter().any(|path| path.to_string_lossy().contains(['\n', '\r'])) {
-        return Err("Autostart paths must not contain line breaks".into());
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let exec_line = linux_autostart_exec(root, data);
+    if exec_line.contains(['\n', '\r', '\0'])
+        || [root, data].iter().any(|path| path.to_string_lossy().contains(['\n', '\r', '\0']))
+    {
+        return Err("Autostart paths must not contain line breaks or NUL".into());
     }
     let directory = desktop
         .parent()
@@ -904,23 +1000,20 @@ fn write_linux_autostart_file(desktop: &Path, root: &Path, data: &Path) -> Resul
         )
     })?;
 
-    let temporary = directory.join(format!(
-        ".clipanchor.desktop.{}.tmp",
-        std::process::id()
-    ));
-    std::fs::write(&temporary, linux_autostart_content(root, data)).map_err(|error| {
-        format!(
-            "cannot write Linux autostart entry {}: {}",
-            temporary.display(),
-            error
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644))
-            .map_err(|error| error.to_string())?;
-    }
+    let temporary = directory.join(format!(".clipanchor.desktop.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(|error| format!("cannot create Linux autostart entry {}: {}", temporary.display(), error))?;
+    file.write_all(linux_autostart_content(&exec_line).as_bytes())
+        .and_then(|_| file.set_permissions(std::fs::Permissions::from_mode(0o644)))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("cannot write Linux autostart entry {}: {}", temporary.display(), error)
+        })?;
+    drop(file);
     // 临时文件完成后再原子替换，可避免桌面环境恰好扫描到半写入的 desktop 文件并把它判定为无效启动项。
     // Replacing the entry atomically after the temporary file is complete prevents the desktop environment from scanning a partially written desktop file and marking it invalid.
     std::fs::rename(&temporary, desktop).map_err(|error| {
@@ -960,13 +1053,15 @@ fn read_linux_autostart_state(
     })
 }
 
+// 仅在 [Desktop Entry] 节内解析 .desktop 键值与布尔值。
+// Parses .desktop key/value and boolean fields scoped strictly to the [Desktop Entry] section.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn desktop_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
-    content.lines().find_map(|line| {
-        let line = line.trim();
-        let value = line.strip_prefix(key)?.strip_prefix('=')?;
-        Some(value.trim())
-    })
+    content.lines().map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| Some(line.strip_prefix(key)?.strip_prefix('=')?.trim()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -978,40 +1073,8 @@ fn desktop_boolean(content: &str, key: &str) -> Option<bool> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn desktop_exec_executable(command: &str) -> Option<std::path::PathBuf> {
-    let command = command.trim();
-    if let Some(rest) = command.strip_prefix('\"') {
-        let mut escaped = false;
-        let mut executable = String::new();
-        for character in rest.chars() {
-            if escaped {
-                executable.push(character);
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '\"' {
-                return Some(std::path::PathBuf::from(executable));
-            } else {
-                executable.push(character);
-            }
-        }
-        return None;
-    }
-    command
-        .split_whitespace()
-        .next()
-        .map(std::path::PathBuf::from)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn linux_paths_equal(left: &Path, right: &Path) -> bool {
-    left.canonicalize().unwrap_or_else(|_| left.to_path_buf())
-        == right
-            .canonicalize()
-            .unwrap_or_else(|_| right.to_path_buf())
-}
-
+// macOS 登录项辅助包图标来源、复制与 Info.plist 声明的单元测试。
+// Unit tests for macOS login helper icon discovery, copying, and Info.plist declaration.
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::{
@@ -1096,6 +1159,8 @@ mod tests {
 }
 
 
+// 校验 Homebrew Cellar 到 opt 稳定路径映射以及 Linux 登录命令保留 CLIPANCHOR_DATA_DIR。
+// Verifies Homebrew Cellar-to-opt mapping and that Linux login commands persist CLIPANCHOR_DATA_DIR.
 #[cfg(test)]
 mod launcher_tests {
     use super::*;

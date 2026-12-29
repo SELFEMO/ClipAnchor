@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, stat, utimes, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { resolveNodeBinary } from './node-tool.mjs';
-import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain } from './toolchain.mjs';
+import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, resolveRepoRoot } from './toolchain.mjs';
 import { syncNpmPackageVersion } from './app-version.mjs';
 
 const host = '127.0.0.1';
@@ -12,8 +12,6 @@ const preferredPort = 1420;
 const scanLimit = 160;
 const startupTimeoutMs = 30_000;
 const isWindows = process.platform === 'win32';
-const viteEntry = resolveNodeBinary('vite', 'vite');
-const tauriEntry = resolveNodeBinary('@tauri-apps/cli', 'tauri');
 let viteProcess = null;
 let tauriProcess = null;
 let shuttingDown = false;
@@ -71,75 +69,85 @@ function waitForServer(port) {
 }
 
 function stopProcessTree(child) {
-  if (!child || child.exitCode !== null || child.killed) return;
+  if (!child?.pid) return;
   if (isWindows) {
+    if (child.exitCode !== null || child.killed) return;
     // Windows 子工具可能继续派生进程，按进程树结束可避免 Tauri 退出后 Vite 仍占用开发端口。
     // Windows tools may spawn descendants, so terminating the process tree prevents Vite from keeping the development port after Tauri exits.
     spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   } else {
-    child.kill('SIGTERM');
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
   }
 }
 
-function shutdown(exitCode = 0) {
+function shutdown(exitCode = 0, signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   stopProcessTree(tauriProcess);
   stopProcessTree(viteProcess);
+  if (signal) {
+    process.off(signal, handleSignal);
+    process.kill(process.pid, signal);
+    return;
+  }
   process.exit(exitCode);
 }
 
-async function collectRustSources(directory) {
+async function collectRustSources(directory, rustOnly) {
   const entries = await readdir(directory, { withFileTypes: true });
   const files = [];
   for (const entry of entries) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...await collectRustSources(path));
-    else if (entry.isFile() && entry.name.endsWith('.rs')) files.push(path);
+    if (entry.isDirectory()) files.push(...await collectRustSources(path, rustOnly));
+    else if (entry.isFile() && (!rustOnly || entry.name.endsWith('.rs'))) files.push(path);
   }
   return files.sort();
 }
 
-async function ensureRustSourcesTriggerRebuild() {
-  const sourceRoot = join(process.cwd(), 'src-tauri', 'src');
-  const markerDirectory = join(process.cwd(), 'src-tauri', 'target');
-  const markerPath = join(markerDirectory, '.clipanchor-rust-source-hash');
-  const sources = await collectRustSources(sourceRoot);
-  const digest = createHash('sha256');
-
+// 按文件计算后端源码与清单内容哈希，仅刷新变更文件 mtime，防止旧时间戳覆盖跳过重编或破坏增量编译。
+// Hash Rust sources and manifests per file and touch only changed mtimes so older archives rebuild without busting incremental builds.
+async function ensureRustSourcesTriggerRebuild(root) {
+  const sourceRoot = join(root, 'src-tauri');
+  const markerDirectory = join(sourceRoot, 'target');
+  const markerPath = join(markerDirectory, '.clipanchor-rust-source-hashes.json');
+  const sources = [
+    ...await collectRustSources(join(sourceRoot, 'src'), true),
+    ...await collectRustSources(join(sourceRoot, 'capabilities'), false),
+    ...await collectRustSources(join(sourceRoot, 'permissions'), false),
+    ...['Cargo.toml', 'Cargo.lock', 'build.rs', ...(await readdir(sourceRoot)).filter(name => /^tauri.*\.conf\.json$/.test(name))]
+      .map(name => join(sourceRoot, name))
+  ];
+  const fresh = await mkdir(markerDirectory, { recursive: true });
+  const previous = fresh ? {} : JSON.parse(await readFile(markerPath, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return '{}';
+  }));
+  const hashes = {};
+  const changed = [];
   for (const source of sources) {
-    digest.update(relative(sourceRoot, source));
-    digest.update('\0');
-    digest.update(await readFile(source));
-    digest.update('\0');
+    const key = relative(sourceRoot, source);
+    hashes[key] = createHash('sha256').update(await readFile(source)).digest('hex');
+    if (!fresh && hashes[key] !== previous[key]) changed.push(source);
   }
-
-  const currentHash = digest.digest('hex');
-  const previousHash = await readFile(markerPath, 'utf8').catch(() => '');
-  if (previousHash.trim() === currentHash) return;
-
-  const targetExists = await stat(markerDirectory).then(() => true).catch(() => false);
-  if (!targetExists && !previousHash.trim()) {
-    // 完整清理后 Cargo 本就会重新编译；只写入内容标记而不额外刷新时间或打印提示，可让首次 npm run 输出保持聚焦。
-    // Cargo already rebuilds after a full clean; writing only the content marker avoids redundant timestamp changes and keeps first-run npm output focused.
-    await mkdir(markerDirectory, { recursive: true });
-    await writeFile(markerPath, `${currentHash}\n`, 'utf8');
-    return;
-  }
+  if (!changed.length && sources.length === Object.keys(previous).length) return;
 
   // 覆盖压缩包可能保留早于现有 target 产物的文件时间；内容哈希变化时刷新 Rust 源文件时间，确保 Cargo 不会误用旧后端。
   // An overwritten archive can preserve timestamps older than the existing target artifacts; refreshing Rust source times when the content hash changes prevents Cargo from reusing a stale backend.
   const now = new Date();
-  await Promise.all(sources.map(async (source) => {
+  await Promise.all(changed.map(async (source) => {
     const metadata = await stat(source);
     await utimes(source, metadata.atime, now);
   }));
-  await mkdir(markerDirectory, { recursive: true });
-  await writeFile(markerPath, `${currentHash}\n`, 'utf8');
-  console.log('Rust source content changed; backend rebuild has been forced.');
+  await writeFile(markerPath, `${JSON.stringify(hashes)}\n`, 'utf8');
+  if (changed.length) console.log('Rust source content changed; backend rebuild has been forced.');
 }
 
 async function main() {
+  const tauriEntry = resolveNodeBinary('@tauri-apps/cli', 'tauri');
   const forwardedArgs = process.argv.slice(2);
   if (forwardedArgs.some((argument) => ['--help', '-h', '--version', '-V'].includes(argument))) {
     // 帮助和 CLI 版本查询不需要启动前端或 Rust 编译器，直接交给 Tauri 可避免无意义的 Vite 输出与端口占用。
@@ -152,17 +160,20 @@ async function main() {
     process.exit(result.status ?? 1);
   }
 
+  const root = resolveRepoRoot();
+  const viteEntry = resolveNodeBinary('vite', 'vite');
   ensureRustToolchain();
   ensureLinuxBuildDependencies();
   ensureCargoLock();
   syncNpmPackageVersion();
-  await ensureRustSourcesTriggerRebuild();
+  await ensureRustSourcesTriggerRebuild(root);
   const port = await chooseDevPort();
   const devUrl = `http://${host}:${port}`;
   if (port !== preferredPort) console.log(`Port ${preferredPort} is unavailable or reserved; using ${port} instead.`);
 
   viteProcess = spawn(process.execPath, [viteEntry, '--host', host, '--port', String(port), '--strictPort'], {
     stdio: 'inherit',
+    detached: !isWindows,
     windowsHide: true,
     env: { ...process.env, CLIPANCHOR_DEV_PORT: String(port) }
   });
@@ -183,6 +194,7 @@ async function main() {
 
   tauriProcess = spawn(process.execPath, tauriArgs, {
     stdio: 'inherit',
+    detached: !isWindows,
     windowsHide: true,
     env: { ...process.env, CLIPANCHOR_DEV_PORT: String(port) }
   });
@@ -190,14 +202,11 @@ async function main() {
     console.error(`Failed to start Tauri: ${error.message}`);
     shutdown(1);
   });
-  tauriProcess.once('exit', (code, signal) => {
-    stopProcessTree(viteProcess);
-    if (signal) process.kill(process.pid, signal);
-    else shutdown(code ?? 1);
-  });
+  tauriProcess.once('exit', (code, signal) => shutdown(code ?? 1, signal));
 }
 
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => shutdown(0));
+const handleSignal = () => shutdown(0);
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, handleSignal);
 
 main().catch((error) => {
   console.error(error instanceof Error ? error.message : String(error));

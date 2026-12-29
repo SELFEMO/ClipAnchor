@@ -1,3 +1,5 @@
+# 仅向快捷输入面板开放当前会话读取、选择回填与取消命令。
+# Limit the Quick Entry panel to reading, selecting, and canceling its active session.
 [[permission]]
 identifier = "allow-quick-entry-panel-commands"
 description = "Allow the Quick Entry panel to read and act on its current session."

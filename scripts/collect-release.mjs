@@ -4,36 +4,17 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { readCargoPackageVersion } from './app-version.mjs';
-import { linuxReleaseTarget, readLinuxElf } from './toolchain.mjs';
+import { parseBuildTarget, readLinuxElf, resolveRepoRoot } from './toolchain.mjs';
 
-const root = process.cwd();
+const root = resolveRepoRoot();
 const releaseDir = path.join(root, 'release');
-const platformMap = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' };
 const archMap = { x64: 'x64', arm64: 'arm64', ia32: 'x86' };
-const targetTriple = readTargetTriple();
-const platform = targetTriple ? platformFromTriple(targetTriple) : (platformMap[process.platform] || process.platform);
+const { targetTriple, platform, cpu } = parseBuildTarget(process.argv.slice(2), process.env);
 const macVersion = platform === 'macOS' ? readCargoPackageVersion() : null;
-const bundleRoot = targetTriple
-  ? path.join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle')
-  : path.join(root, 'src-tauri', 'target', 'release', 'bundle');
+const bundleRoot = path.join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle');
 const arch = platform === 'Windows'
   ? windowsArch()
   : targetTriple ? archFromTriple(targetTriple) : (archMap[process.arch] || process.arch);
-
-function readTargetTriple() {
-  const targetIndex = process.argv.indexOf('--target');
-  if (targetIndex >= 0 && process.argv[targetIndex + 1]) return process.argv[targetIndex + 1];
-  if (process.platform === 'linux') return '';
-  return process.env.TAURI_TARGET_TRIPLE || process.env.CARGO_BUILD_TARGET || '';
-}
-
-function platformFromTriple(triple) {
-  const value = triple.toLowerCase();
-  if (value.includes('apple-darwin')) return 'macOS';
-  if (value.includes('windows')) return 'Windows';
-  if (value.includes('linux')) return 'Linux';
-  return platformMap[process.platform] || process.platform;
-}
 
 function archFromTriple(triple) {
   const value = triple.toLowerCase();
@@ -54,10 +35,9 @@ function walk(dir) {
   return entries;
 }
 
+// 直接读取 PE 文件头 Machine 字段校验目标架构，防止交叉编译产物与包名架构错位。
+// Inspect the PE header Machine field to prevent cross-build binaries from shipping under the wrong arch name.
 function windowsArch() {
-  if (targetTriple && !/^(x86_64|i686|aarch64)-pc-windows-msvc$/.test(targetTriple)) {
-    throw new Error(`Unsupported Windows release target: ${targetTriple}`);
-  }
   return readPeArch(path.join(path.dirname(bundleRoot), 'clipanchor.exe'), targetTriple && archFromTriple(targetTriple));
 }
 
@@ -75,7 +55,10 @@ function readPeArch(exe, expected) {
   return cpu;
 }
 
+// 校验 macOS 应用具备完整 Ad-hoc 封签、正确 Bundle ID、版本与 Mach-O 架构，避免未封签包流入发布目录。
+// Verify complete ad-hoc sealing, Bundle ID, version, and Mach-O CPU arch before publishing macOS bundles.
 function verifyMacApp(app) {
+  if (!fs.lstatSync(app).isDirectory()) throw new Error(`Expected a macOS app bundle: ${app}`);
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', app], { stdio: 'inherit' });
   const details = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', app], { encoding: 'utf8' });
   if (details.error) throw details.error;
@@ -108,6 +91,8 @@ function inspect(command, args, options = {}) {
   return result.stdout;
 }
 
+// 核验 Linux ELF64 解释器、动态依赖、无 RPATH/RUNPATH 且未泄露构建机路径，确保发行包可移植。
+// Validate ELF64 loader, NEEDED libs, absence of RPATH/RUNPATH, and no leaked host build paths.
 function linuxElf(file, cpu) {
   const image = readLinuxElf(file, cpu);
   const info = inspect('readelf', ['-W', '-l', '-d', '-V', file]);
@@ -136,6 +121,8 @@ const icons = new Map([
 ].map(([size, source]) => [`usr/share/icons/hicolor/${size}/apps/clipanchor.png`, source]));
 const payload = [executable, desktop, ...icons.keys()];
 
+// 强制 DEB/RPM 包内所有成员归属 root 且权限符合白名单（禁组写），拦截多余文件与异常权限位。
+// Enforce root ownership and an exact member/mode whitelist (no group-write) across DEB and RPM archives.
 function verifyManifest(listing, files) {
   const missing = new Set(files);
   for (const line of listing.trimEnd().split('\n')) {
@@ -144,9 +131,9 @@ function verifyManifest(listing, files) {
     const name = fields.at(-1).replace(/^\.\//, '').replace(/\/$/, '');
     const ownedByRoot = ['root/root', '0/0'].includes(fields[1]) || (fields[2] === '0' && fields[3] === '0');
     if (!ownedByRoot) throw new Error(`Unexpected package ownership: ${line}`);
-    if (mode.startsWith('d') && (name === '' || files.some((file) => file.startsWith(name + '/')))) continue;
-    if (!missing.delete(name) || !/^-rw[x-]r[w-][x-]r-[x-]$/.test(mode) ||
-        (name === executable && !/^-rwxr[w-]xr-x$/.test(mode))) {
+    if (mode === 'drwxr-xr-x' && (name === '' || files.some((file) => file.startsWith(name + '/')))) continue;
+    if (!missing.delete(name) || !/^-rw[x-]r-[x-]r-[x-]$/.test(mode) ||
+        (name === executable && mode !== '-rwxr-xr-x')) {
       throw new Error(`Unexpected package member or mode: ${line}`);
     }
   }
@@ -218,11 +205,9 @@ function unpackRpm(file, dir, version, cpu) {
   inspect('cpio', ['-id', '--quiet', '--no-absolute-filenames', '--no-preserve-owner', '-F', archive], { cwd: dir });
 }
 
-function collectLinux() {
-  if (process.argv.length !== 2 && (process.argv.length !== 4 || !targetTriple)) {
-    throw new Error('Expected no arguments or --target <triple>');
-  }
-  const cpu = linuxReleaseTarget(targetTriple);
+// 逐包解包校验桌面项、图标及 Tauri 补丁后的二进制一致性，并通过临时目录 SHA-256 校验后原子发布。
+// Unpack and verify desktop entry, icons, and Tauri-patched ELF, then publish atomically after SHA-256 checks.
+function collectLinux(cpu) {
   const { arch } = cpu;
   const version = readCargoPackageVersion();
   const files = [
@@ -295,6 +280,8 @@ function collectLinux() {
   }
 }
 
+// 校验 MSI 元数据并解包 CAB/NSIS 核对内嵌可执行文件架构，校验 SHA-256 后原子落盘到 release/。
+// Verify MSI metadata and embedded PE architectures inside CAB/NSIS installers before atomic SHA-256 staging.
 function collectWindows() {
   const version = readCargoPackageVersion();
   const versionPrefix = `ClipAnchor_${version}_`;
@@ -352,52 +339,122 @@ function collectWindows() {
   }
 }
 
-let linuxStage = 'Linux target and installers';
-if (platform !== 'Linux') fs.mkdirSync(releaseDir, { recursive: true });
-let artifacts = [];
-if (platform === 'Windows') {
-  collectWindows();
-} else if (platform === 'macOS') {
+function hashMacApp(app) {
+  const hash = createHash('sha256');
+  for (const file of walk(app).sort()) {
+    const link = fs.lstatSync(file).isSymbolicLink();
+    hash.update(JSON.stringify([path.relative(app, file), link, link ? fs.readlinkSync(file) : hashFile(file)]));
+  }
+  return hash.digest('hex');
+}
+
+function verifyMacDmg(dmg) {
+  const diskutil = '/usr/sbin/diskutil';
+  const probe = spawnSync(diskutil, ['image', 'attach', '--help'], { encoding: 'utf8' });
+  if (probe.error && probe.error.code !== 'ENOENT') throw probe.error;
+  const help = [probe.stdout, probe.stderr].join('\n').trim();
+  const unsupported = probe.error?.code === 'ENOENT'
+    || /(?:did not recognize|unknown|unrecognized|unsupported) (?:verb|command|subcommand) ['"]?(?:image|attach)\b/i.test(help);
+  if (!unsupported && (probe.status !== 0 || !help)) {
+    throw new Error(`diskutil image attach --help failed (${probe.signal || probe.status}): ${help}`);
+  }
+  const options = new Set(help.match(/--[\w-]+/g));
+  const useDiskutil = !unsupported && ['--readOnly', '--mountOptions', '--mountPoint'].every(option => options.has(option));
+  const mount = fs.mkdtempSync(path.join(tmpdir(), 'clipanchor-dmg-'));
+  let mounted = false;
+  let failure;
+  try {
+    if (useDiskutil) {
+      execFileSync('/usr/bin/hdiutil', ['verify', dmg], { stdio: 'inherit' });
+      execFileSync(diskutil, ['image', 'attach', '--readOnly', '--mountOptions', 'nobrowse', '--mountPoint', mount, dmg], { stdio: 'inherit' });
+    } else {
+      execFileSync('/usr/bin/hdiutil', ['attach', dmg, '-verify', '-readonly', '-nobrowse', '-mountpoint', mount], { stdio: 'inherit' });
+    }
+    mounted = true;
+    verifyMacApp(path.join(mount, 'ClipAnchor.app'));
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    if (mounted) {
+      if (useDiskutil) execFileSync(diskutil, ['eject', mount], { stdio: 'inherit' });
+      else execFileSync('/usr/bin/hdiutil', ['detach', mount], { stdio: 'inherit' });
+    }
+    if (fs.existsSync(mount)) fs.rmdirSync(mount);
+  } catch (error) {
+    if (!failure) throw error;
+    console.error(`DMG cleanup failed: ${error.message}`);
+  }
+  if (failure) throw failure;
+}
+
+function collectMac() {
   const dmgArch = arch === 'arm64' ? 'aarch64' : arch;
   const app = path.join(bundleRoot, 'macos', 'ClipAnchor.app');
   const dmg = path.join(bundleRoot, 'dmg', `ClipAnchor_${macVersion}_${dmgArch}.dmg`);
-  if (!fs.statSync(app).isDirectory() || !fs.statSync(dmg).isFile()) {
-    throw new Error(`Expected both a macOS app bundle and a DMG under ${bundleRoot}`);
-  }
+  const stat = fs.lstatSync(dmg);
+  if (!stat.isFile() || !stat.size) throw new Error(`Invalid macOS installer: ${dmg}`);
   verifyMacApp(app);
-  const mount = fs.mkdtempSync(path.join(tmpdir(), 'clipanchor-dmg-'));
-  let mounted = false;
+  const appHash = hashMacApp(app);
+  const dmgHash = hashFile(dmg);
+  const work = fs.mkdtempSync(path.join(releaseDir, `.macos-${arch}-`));
+  const name = `ClipAnchor_macOS_${arch}`;
+  const stagedApp = path.join(work, name + '.app');
+  const stagedDmg = path.join(work, name + '.dmg');
+  const targetApp = path.join(releaseDir, name + '.app');
+  const backup = path.join(work, 'previous.app');
+  let keepBackup = false;
   try {
-    execFileSync('/usr/bin/hdiutil', ['attach', dmg, '-verify', '-readonly', '-nobrowse', '-mountpoint', mount], { stdio: 'inherit' });
-    mounted = true;
-    verifyMacApp(path.join(mount, 'ClipAnchor.app'));
+    fs.cpSync(app, stagedApp, { recursive: true, verbatimSymlinks: true });
+    fs.copyFileSync(dmg, stagedDmg);
+    if (hashMacApp(stagedApp) !== appHash || hashFile(stagedDmg) !== dmgHash) {
+      throw new Error(`SHA-256 mismatch staging ${name}`);
+    }
+    verifyMacApp(stagedApp);
+    verifyMacDmg(stagedDmg);
+
+    const previous = fs.lstatSync(targetApp, { throwIfNoEntry: false });
+    if (previous) fs.renameSync(targetApp, backup);
+    let published = false;
+    try {
+      fs.renameSync(stagedApp, targetApp);
+      published = true;
+      fs.renameSync(stagedDmg, path.join(releaseDir, name + '.dmg'));
+    } catch (error) {
+      try {
+        if (published) fs.renameSync(targetApp, stagedApp);
+        if (previous) fs.renameSync(backup, targetApp);
+      } catch (rollback) {
+        keepBackup = true;
+        console.error(`Rollback failed, preserved ${work}: ${rollback.message}`);
+      }
+      throw error;
+    }
+    console.log(`release/${name}.app SHA-256 ${appHash}`);
+    console.log(`release/${name}.dmg SHA-256 ${dmgHash}`);
   } finally {
-    if (mounted) execFileSync('/usr/bin/hdiutil', ['detach', mount], { stdio: 'inherit' });
-    if (fs.existsSync(mount)) fs.rmdirSync(mount);
+    if (!keepBackup) {
+      try {
+        fs.rmSync(work, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`Failed to clean ${work}: ${error.message}`);
+        process.exitCode = 1;
+      }
+    }
   }
-  artifacts = [app, dmg];
-} else if (platform === 'Linux') {
+}
+
+let linuxStage = 'Linux target and installers';
+if (platform !== 'Linux') fs.mkdirSync(releaseDir, { recursive: true });
+if (platform === 'Windows') {
+  collectWindows();
+} else if (platform === 'macOS') {
+  collectMac();
+} else {
   try {
-    collectLinux();
+    collectLinux(cpu);
   } catch (error) {
     console.error(`[${targetTriple || process.arch}] ${linuxStage} failed: ${error.message}`);
     process.exitCode = 1;
   }
-} else {
-  throw new Error(`Unsupported release platform: ${platform}`);
-}
-
-for (const artifact of artifacts) {
-  const ext = path.extname(artifact);
-  // 中文：交叉构建会把产物写入 target/<triple>/release/bundle，因此命名必须优先使用目标 triple 而不是当前机器架构。
-  // English: Cross builds write artifacts under target/<triple>/release/bundle, so naming must prefer the target triple rather than the host architecture.
-  const target = path.join(releaseDir, `ClipAnchor_${platform}_${arch}${ext}`);
-  if (ext === '.app') {
-    fs.rmSync(target, { recursive: true, force: true });
-    fs.cpSync(artifact, target, { recursive: true, verbatimSymlinks: true });
-    verifyMacApp(target);
-  } else {
-    fs.copyFileSync(artifact, target);
-  }
-  console.log(`Copied ${path.relative(root, artifact)} -> ${path.relative(root, target)}`);
 }

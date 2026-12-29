@@ -4,7 +4,7 @@ import { Check, CheckCircle2, ChevronDown, HelpCircle, Info, Minus, Plus, Rotate
 import { captureShortcutValue } from '../../shortcutDisplay.js';
 
 export function Switch({ checked, onChange }) {
-  return <button className={`switch ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)}><span /></button>;
+  return <button type="button" role="switch" aria-checked={Boolean(checked)} className={`switch ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)}><span /></button>;
 }
 
 export function captureShortcut(event, setter) {
@@ -19,7 +19,8 @@ export function captureShortcut(event, setter) {
 }
 
 export function selectPortablePath(event) {
-  // Read-only path fields keep native text selection so Cmd/Ctrl+C works on macOS, Windows, and Linux.
+  // 只读路径框获焦/双击时自动全选，保留各平台原生 Cmd/Ctrl+C 复制体验。
+  // Selects the read-only path on focus or double-click so native Cmd/Ctrl+C copying works across macOS, Windows, and Linux.
   event.currentTarget.select();
 }
 
@@ -49,10 +50,12 @@ export function DropdownSelect({ value, options, onChange, disabled = false, ari
   const open = highlight !== null && !disabled;
   const selected = Math.max(0, options.findIndex((option) => option.value === value));
 
+  // 根据滚动容器上下剩余空间动态决定下拉菜单展开方向与最大可见项数，并在滚动或缩放时关闭菜单。
+  // Computes dropdown flip direction and visible row count from scroll-pane bounds, closing the menu on scroll or resize.
   useLayoutEffect(() => {
     if (!open) return;
     const button = trigger.current;
-    const pane = button.closest('.settings-scroll');
+    const pane = button.closest('.settings-scroll') ?? document.documentElement;
     const bounds = pane.getBoundingClientRect();
     const rect = button.getBoundingClientRect();
     const above = rect.top - Math.max(0, bounds.top) - 8 - 6;
@@ -169,6 +172,8 @@ function estimateHelpBubbleWidth(text) {
   return Math.min(Math.max(168, preferred), Math.min(360, viewportMax));
 }
 
+// 按触发点在视口中的水平位置计算气泡左偏移与箭头锚点，避免气泡贴边溢出。
+// Computes bubble left offset and arrow anchor from trigger position within the viewport to prevent horizontal clipping.
 function calculateHelpBubblePlacement(rect, width) {
   const margin = 18;
   const center = rect.left + rect.width / 2;
@@ -200,11 +205,18 @@ export function HelpTip({ text }) {
     const useTop = height <= above || (height > below && above >= below);
     const top = useTop ? Math.max(rect.top - gap, margin + height)
       : Math.min(rect.bottom + gap, window.innerHeight - margin - height);
-    setBubble(current => ({ ...current, top, placement: useTop ? 'top' : 'bottom' }));
+    setBubble(current => current && ({ ...current, top, placement: useTop ? 'top' : 'bottom' }));
 
-    const pane = tip.closest('.settings-scroll');
+    const pane = tip.closest('.settings-scroll') ?? document.documentElement;
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') hideBubble();
+    };
     pane.addEventListener('scroll', hideBubble);
-    return () => pane.removeEventListener('scroll', hideBubble);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      pane.removeEventListener('scroll', hideBubble);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
   }, [open, text]);
 
   if (!text) return null;

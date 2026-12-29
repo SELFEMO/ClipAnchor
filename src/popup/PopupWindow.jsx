@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { Check, Copy, FileIcon, ImageIcon, Pencil, Pin, Star, Type, X } from 'lucide-react';
@@ -30,8 +30,9 @@ function previewsFromPaths(paths = []) {
 }
 
 export default function PopupWindow({ id }) {
-  const fileListRef = useTransientScrollbar();
+  const bindFileList = useTransientScrollbar();
   const [item, setItem] = useState(null);
+  const mounted = useRef(false);
   const itemRef = useRef(null);
   const itemRequestRef = useRef(0);
   const actionBusyRef = useRef(false);
@@ -51,26 +52,37 @@ export default function PopupWindow({ id }) {
   const copyTimerRef = useRef(null);
   const [favorited, setFavorited] = useState(false);
   const [compactActions, setCompactActions] = useState(false);
-  const [popupSize, setPopupSize] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
   const [languagePacks, setLanguagePacks] = useState([]);
-  const cardRef = useRef(null);
   const metricsFrameRef = useRef(null);
   const lastMetricsRef = useRef({ width: 0, height: 0 });
-  const shapeRefreshRef = useRef({ inFlight: false, queued: false, timer: null, lastRun: 0 });
   const timerRef = useRef(null);
   const leaveTimerRef = useRef(null);
   const systemPrefersDark = useSystemThemePreference();
   const themeClass = resolveThemeClass(settings || { theme: 'system' }, systemPrefersDark);
   useDocumentThemeSync(themeClass);
 
-  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
+  function reportActionError(error) {
+    if (mounted.current) setActionError({ message: String(error), isError: true });
+  }
+
+  function closePopup() {
+    return api.closePopup(id).catch(reportActionError);
+  }
+
+  function unsubscribe(subscription) {
+    subscription.then((off) => off?.()).catch(reportActionError);
+  }
 
   useEffect(() => {
+    mounted.current = true;
     document.body.classList.add('clipanchor-popup-body');
     document.documentElement.classList.add('clipanchor-popup-root');
     // 给弹窗窗口添加专用根类，是为了让全局样式只保留卡片圆角并去掉窗口外层的重复圆角。
     // Popup windows get dedicated root classes so global styles keep only the card radius and remove the duplicate outer corner.
     return () => {
+      mounted.current = false;
+      window.clearTimeout(copyTimerRef.current);
+      window.clearTimeout(leaveTimerRef.current);
       document.body.classList.remove('clipanchor-popup-body');
       document.documentElement.classList.remove('clipanchor-popup-root');
     };
@@ -78,25 +90,23 @@ export default function PopupWindow({ id }) {
 
   useEffect(() => {
     const subscription = listen('clipanchor-settings-changed', (event) => {
-      setSettings((current) => acceptSettings(current, event.payload));
-    });
-    return () => { subscription.then((off) => off()).catch(() => {}); };
+      if (mounted.current) setSettings((current) => acceptSettings(current, event.payload));
+    }).catch(reportActionError);
+    return () => unsubscribe(subscription);
   }, []);
 
   useEffect(() => {
     let disposed = false;
-    let sequence = 0;
-    const reload = async () => {
-      const request = ++sequence;
-      try {
-        const packs = await api.listLanguagePacks(getReferenceMessages('en'));
-        if (!disposed && request === sequence) setLanguagePacks(packs);
-      } catch (error) { if (!disposed) setActionError({ message: String(error), isError: true }); }
+    const reload = () => {
+      if (disposed) return;
+      api.listLanguagePacks(getReferenceMessages('en')).then((packs) => {
+        if (!disposed) setLanguagePacks(packs);
+      }).catch((error) => { if (!disposed) reportActionError(error); });
     };
-    reload();
-    const subscription = listen('language-packs-changed', reload);
-    return () => { disposed = true; subscription.then((off) => off()).catch(() => {}); };
-  }, [settings?.locale]);
+    const subscription = listen('language-packs-changed', reload).catch(reportActionError);
+    subscription.then(reload);
+    return () => { disposed = true; unsubscribe(subscription); };
+  }, []);
 
   function applyItem(payload) {
     itemRef.current = payload;
@@ -107,21 +117,26 @@ export default function PopupWindow({ id }) {
   }
 
   async function reloadItem() {
+    if (!mounted.current) return;
     const sequence = ++itemRequestRef.current;
     const payload = await api.getPopupItem(id);
     if (sequence === itemRequestRef.current) applyItem(payload);
     return payload;
   }
 
+  // 后端合并、修改或删除记录时可能引用弹窗 ID 或源记录 ID，任一命中都重新拉取权威条目状态。
+  // Backend merges, edits, or deletions may reference either the popup ID or source_record_id; reload the authoritative item whenever any matches.
   useEffect(() => {
+    let disposed = false;
     const subscription = listen('record-updated', (event) => {
+      if (disposed) return;
       const changed = event.payload || {};
       const own = itemRef.current;
       if ([id, own?.source_record_id].some((value) => value && (value === changed.source_record_id || [...(changed.merged_ids || []), ...(changed.deleted_ids || [])].includes(value)))) {
-        reloadItem().catch((error) => setActionError({ message: String(error), isError: true }));
+        reloadItem().catch((error) => { if (!disposed) reportActionError(error); });
       }
-    });
-    return () => { itemRequestRef.current += 1; subscription.then((off) => off()).catch(() => {}); };
+    }).catch(reportActionError);
+    return () => { disposed = true; itemRequestRef.current += 1; unsubscribe(subscription); };
   }, [id]);
 
   useEffect(() => {
@@ -137,7 +152,6 @@ export default function PopupWindow({ id }) {
         // 直接读取视口尺寸，是为了让系统原生 resize 过程中内容布局跟着窗口实时变化，而不是等待卡片测量回流。
         // Reading the viewport directly lets content relayout during native resizing instead of waiting for a card measurement reflow.
         setCompactActions(width < 330);
-        setPopupSize({ width, height });
       });
     };
     updatePopupMetrics();
@@ -145,12 +159,13 @@ export default function PopupWindow({ id }) {
     return () => {
       window.removeEventListener('resize', updatePopupMetrics);
       if (metricsFrameRef.current) window.cancelAnimationFrame(metricsFrameRef.current);
+      metricsFrameRef.current = null;
     };
   }, []);
 
   useEffect(() => {
+    const state = { inFlight: false, queued: false, timer: null, lastRun: 0 };
     const flushNativeShape = () => {
-      const state = shapeRefreshRef.current;
       const now = performance.now();
       const wait = Math.max(0, 28 - (now - state.lastRun));
       window.clearTimeout(state.timer);
@@ -176,19 +191,23 @@ export default function PopupWindow({ id }) {
     window.addEventListener('resize', flushNativeShape, { passive: true });
     return () => {
       window.removeEventListener('resize', flushNativeShape);
-      window.clearTimeout(shapeRefreshRef.current.timer);
+      window.clearTimeout(state.timer);
+      state.queued = false;
     };
   }, [id]);
 
   useEffect(() => {
-    const requiredLanguageMessages = getReferenceMessages('en');
-    Promise.all([api.bootstrap(), api.listLanguagePacks(requiredLanguageMessages).catch(() => [])]).then(([boot, packs]) => {
-      setSettings((current) => acceptSettings(current, boot.settings));
-      setLanguagePacks(Array.isArray(packs) ? packs : []);
-    }).catch((error) => setLoadError(String(error)));
+    let disposed = false;
+    let errorTimer;
+    api.bootstrap().then((boot) => {
+      if (!disposed) setSettings((current) => acceptSettings(current, boot.settings));
+    }).catch((error) => { if (!disposed) setLoadError(String(error)); });
     reloadItem().then((payload) => {
+      if (disposed) return;
       if (payload.kind === 'image') {
-        api.readImageDataUrl(id).then((src) => setImageSrc(src || '')).catch(() => setImageSrc(''));
+        api.readImageDataUrl(id).then((src) => {
+          if (!disposed) setImageSrc(src || '');
+        }).catch(() => { if (!disposed) setImageSrc(''); });
       }
       if (payload.kind === 'file') {
         const fallbackPreviews = previewsFromPaths(payload.file_paths || []);
@@ -196,19 +215,25 @@ export default function PopupWindow({ id }) {
         // The popup renders from the full path list first so a slow or failed preview command cannot make 25 files look like only a few items.
         setFilePreviews(fallbackPreviews);
         api.readFilePreviews(id).then((items) => {
+          if (disposed) return;
           const previews = Array.isArray(items) ? items : [];
           // 后端预览只允许增强图标/缩略图，不能缩短完整文件列表；否则用户会误以为复制内容丢失。
           // Backend previews may enhance icons or thumbnails, but must never shorten the complete file list because that looks like lost clipboard data.
           setFilePreviews(previews.length >= fallbackPreviews.length ? previews : fallbackPreviews);
-        }).catch(() => setFilePreviews(fallbackPreviews));
+        }).catch(() => { if (!disposed) setFilePreviews(fallbackPreviews); });
       }
     }).catch((error) => {
+      if (disposed) return;
       setLoadError(String(error));
-      window.setTimeout(() => api.closePopup(id), 2200);
+      errorTimer = window.setTimeout(closePopup, 2200);
     });
+    return () => {
+      disposed = true;
+      window.clearTimeout(errorTimer);
+    };
   }, [id]);
 
-  const t = createTranslator(settings?.locale ?? 'auto', languagePacks);
+  const t = useMemo(() => createTranslator(settings?.locale ?? 'auto', languagePacks), [settings?.locale, languagePacks]);
   const timeoutMessage = t('popupLoadTimeout');
   useEffect(() => {
     const hardClose = window.setTimeout(() => {
@@ -230,7 +255,7 @@ export default function PopupWindow({ id }) {
       size = beforeErrorSizeRef.current;
       beforeErrorSizeRef.current = null;
     }
-    if (size) api.resizePopup(id, size.width, size.height).catch((error) => setActionError({ message: String(error), isError: true }));
+    if (size) api.resizePopup(id, size.width, size.height).catch(reportActionError);
   }, [id, showingError, contentReady]);
 
   useEffect(() => {
@@ -254,20 +279,23 @@ export default function PopupWindow({ id }) {
       }
       // 弹窗不会主动抢焦点；只有用户让弹窗获得焦点后，Esc 才关闭它，避免打断当前工作的应用。
       // Popups never steal focus; Esc closes the popup only after the user has focused it, so the active app is not interrupted.
-      api.closePopup(id);
+      closePopup();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [id, editOpen, confirmUnpinOpen, pinned]);
 
   useEffect(() => {
-    const subscription = getCurrentWindow().listen('clipanchor-popup-close-requested', requestHeaderClose);
-    return () => { subscription.then((off) => off()); };
+    let disposed = false;
+    const subscription = getCurrentWindow().listen('clipanchor-popup-close-requested', () => {
+      if (!disposed) requestHeaderClose();
+    }).catch(reportActionError);
+    return () => { disposed = true; unsubscribe(subscription); };
   }, [id, pinned]);
 
   useEffect(() => {
-    if (!item || !settings || pinned || hover || editOpen) return;
-    timerRef.current = window.setTimeout(() => api.closePopup(id), settings.auto_destroy_seconds * 1000);
+    if (!item || !(settings?.auto_destroy_seconds > 0) || pinned || hover || editOpen) return;
+    timerRef.current = window.setTimeout(closePopup, settings.auto_destroy_seconds * 1000);
     return () => window.clearTimeout(timerRef.current);
   }, [settings, pinned, hover, id, item, editOpen]);
 
@@ -286,7 +314,7 @@ export default function PopupWindow({ id }) {
           <div className="popup-content">
             <div className="popup-meta">
               <span>ClipAnchor</span>
-              <button className="popup-close" onClick={() => api.closePopup(id)} title={t('close')} aria-label={t('close')}><X size={13} /></button>
+              <button className="popup-close" onClick={closePopup} title={t('close')} aria-label={t('close')}><X size={13} /></button>
             </div>
             <div className="popup-error-details" ref={errorDetailsRef}>
               <strong>{t('popupLoadFailed')}</strong>
@@ -308,7 +336,7 @@ export default function PopupWindow({ id }) {
         <div className="popup-content">
           <div className="popup-meta">
             <span>ClipAnchor</span>
-            <button className="popup-close" onClick={() => api.closePopup(id)} title={t('close')} aria-label={t('close')}><X size={13} /></button>
+            <button className="popup-close" onClick={closePopup} title={t('close')} aria-label={t('close')}><X size={13} /></button>
           </div>
           {actionAlert}
           <strong>{t('popupLoading')}</strong>
@@ -334,7 +362,7 @@ export default function PopupWindow({ id }) {
       setActionError(null);
       await action();
     } catch (error) {
-      setActionError({ message: String(error), isError: true });
+      reportActionError(error);
     } finally {
       actionBusyRef.current = false;
     }
@@ -352,6 +380,7 @@ export default function PopupWindow({ id }) {
 
   const copyItem = () => runItemAction(async () => {
     await api.copyItem(id);
+    if (!mounted.current) return;
     setCopied(true);
     window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
@@ -365,6 +394,7 @@ export default function PopupWindow({ id }) {
     // 后端返回已同步缓存和持久记录的权威条目，界面与复制操作才能使用同一内容。
     // The backend returns the authoritative synchronized item so display and copying use the same content.
     const payload = await api.updatePopupText(id, draftText);
+    if (!mounted.current) return;
     applyItem(payload);
     setEditOpen(false);
   });
@@ -409,7 +439,7 @@ export default function PopupWindow({ id }) {
       openUnpinConfirmation();
       return;
     }
-    api.closePopup(id);
+    closePopup();
   }
 
   return (
@@ -431,7 +461,7 @@ export default function PopupWindow({ id }) {
       }}
       onPointerDown={drag}
     >
-      <section className={`popup-card ${confirmUnpinOpen ? 'confirm-unpin-open' : ''}`} ref={cardRef}>
+      <section className={`popup-card ${confirmUnpinOpen ? 'confirm-unpin-open' : ''}`}>
         <div className="popup-content">
           <div className="popup-meta">
             <span>{kindIcon(item.kind)} {isTextItem ? t('text') : 'ClipAnchor'}</span>
@@ -440,14 +470,14 @@ export default function PopupWindow({ id }) {
             </div>
           </div>
           {!editOpen && actionAlert}
-          {item.kind === 'image' && imageUrl ? <img src={imageUrl} alt="clipboard" /> : null}
+          {item.kind === 'image' && imageUrl ? <img src={imageUrl} alt={t('image')} /> : null}
           {hasFilePreview ? (
             <>
               <div className="popup-file-count">
                 {item.summary || `${fileCount} ${t('file')}`}
                 {fileCount === 1 && ` · ${fileCount} ${t('itemCount')}`}
               </div>
-              <div ref={fileListRef} className={`popup-file-list scroll-area ${filePreviews.length > 1 ? 'multi' : ''}`}>
+              <div ref={bindFileList} className={`popup-file-list scroll-area ${filePreviews.length > 1 ? 'multi' : ''}`}>
                 {visibleFilePreviews.map((file, index) => (
                   <div className="popup-file-row" key={`${file.path}-${index}`} title={file.path || file.name}>
                     {safeImageSrc(file.thumbnail_data_url) ? <img src={safeImageSrc(file.thumbnail_data_url)} alt={file.name} /> : <span>{file.is_image ? <ImageIcon size={17} /> : <FileIcon size={17} />}</span>}
@@ -469,12 +499,12 @@ export default function PopupWindow({ id }) {
           {!pinned ? (
             <div className="split-actions unpinned-actions">
               <button className="pin-button" onClick={pin} aria-label={t('pin')}><Pin size={15} /><span className="popup-action-text">{t('pin')}</span></button>
-              <button onClick={() => api.closePopup(id)} aria-label={t('close')}><X size={15} /><span className="popup-action-text">{t('close')}</span></button>
+              <button onClick={closePopup} aria-label={t('close')}><X size={15} /><span className="popup-action-text">{t('close')}</span></button>
             </div>
           ) : (
             <div className={`split-actions popup-pinned-actions ${isTextItem ? 'text-actions' : 'media-actions'}`}>
               {isTextItem ? (
-                <button className="icon-only" onClick={() => { setActionError(null); setDraftText(item.text_content); setEditOpen(true); }} title={t('edit')} aria-label={t('edit')}>
+                <button className="icon-only" onClick={() => { setActionError(null); setDraftText(item.text_content || item.summary || ''); setEditOpen(true); }} title={t('edit')} aria-label={t('edit')}>
                   <Pencil size={15} />
                 </button>
               ) : null}
@@ -486,18 +516,22 @@ export default function PopupWindow({ id }) {
                   <span style={{ visibility: copied ? 'visible' : 'hidden' }}>{t('copied')}</span>
                 </span>
               </button>
-              <button className="unpin-action-button" onClick={() => api.closePopup(id)} aria-label={t('unpin')}><X size={15} /><span className="popup-action-text">{t('unpin')}</span></button>
+              {
+                // 点击底部按钮明确表示取消置顶，直接关闭卡片。通过顶部 X 或 Esc 关闭已置顶卡片时先确认。
+                // Choosing Unpin explicitly closes the card immediately. The top X and Esc ask for confirmation before closing a pinned card.
+              }
+              <button className="unpin-action-button" onClick={closePopup} aria-label={t('unpin')}><X size={15} /><span className="popup-action-text">{t('unpin')}</span></button>
             </div>
           )}
         </footer>
-        {pinned && !editOpen ? <button className="popup-resize-handle" onPointerDown={beginResize} title="Resize" aria-label="Resize popup" /> : null}
+        {pinned && !editOpen ? <button className="popup-resize-handle" onPointerDown={beginResize} title={t('resizePopup')} aria-label={t('resizePopup')} /> : null}
         {pinned ? (
           <aside className={`popup-unpin-confirm ${confirmUnpinOpen ? 'open' : ''}`} role="dialog" aria-hidden={!confirmUnpinOpen} aria-label={t('confirmUnpinTitle')}>
             <strong>{t('confirmUnpinTitle')}</strong>
             <p>{t('confirmUnpinMessage')}</p>
             <div>
               <button onClick={() => setConfirmUnpinOpen(false)} tabIndex={confirmUnpinOpen ? 0 : -1}>{t('cancel')}</button>
-              <button className="danger" onClick={() => api.closePopup(id)} tabIndex={confirmUnpinOpen ? 0 : -1}>{t('confirm')}</button>
+              <button className="danger" onClick={closePopup} tabIndex={confirmUnpinOpen ? 0 : -1}>{t('confirm')}</button>
             </div>
           </aside>
         ) : null}

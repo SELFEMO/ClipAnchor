@@ -1,3 +1,6 @@
+// 更新源域名白名单、SHA-256 计算、发布 URL 与本地安装包信任边界校验。
+// Update host allowlist, SHA-256 hashing, release URL checks, and local package trust validation.
+
 use crate::fs_guard;
 use crate::paths::DataPaths;
 use sha2::{Digest, Sha256};
@@ -7,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// 仅允许 GitHub 官方发布与资产 CDN 域名参与自动更新请求及重定向。
+// Restricts auto-update requests and redirects to official GitHub release and asset CDN hosts.
 const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "www.github.com",
@@ -16,6 +21,8 @@ const ALLOWED_HOSTS: &[&str] = &[
     "github-releases.githubusercontent.com",
 ];
 
+// 计算字节切片或文件的 64 位小写十六进制 SHA-256 摘要（文件按 64 KiB 分块读取）。
+// Computes a 64-char lowercase hex SHA-256 digest for bytes or a file streamed in 64 KiB chunks.
 pub fn hex_sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -44,6 +51,8 @@ pub fn hex_sha256_file(path: &Path) -> Result<String, String> {
         .collect())
 }
 
+// 仅放行无 userinfo、默认 443 端口且域名在白名单内的 HTTPS URL。
+// Accepts only HTTPS URLs without userinfo, on default port 443, and matching ALLOWED_HOSTS.
 pub fn is_allowed_download_url(value: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(value) else {
         return false;
@@ -75,8 +84,11 @@ pub fn assert_allowed_download_url(value: &str) -> Result<(), String> {
 
 pub const RELEASES_URL: &str = "https://github.com/SELFEMO/ClipAnchor/releases";
 
+// 强制资产下载地址严格匹配本仓库指定 tag 与资产名，防止跨仓库或跨资产替换。
+// Enforces exact equality with this repository's release URL for the given tag and asset name.
 pub fn assert_release_asset_url(value: &str, tag: &str, name: &str) -> Result<(), String> {
-    if value != format!("{RELEASES_URL}/download/{tag}/{name}") {
+    if [tag, name].iter().any(|part| part.contains(['/', '\\', '?', '#']) || part.contains(".."))
+        || value != format!("{RELEASES_URL}/download/{tag}/{name}") {
         return Err(format!("Unexpected release URL for {name} in {tag}"));
     }
     Ok(())
@@ -94,11 +106,15 @@ pub fn assert_manual_release_url(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+// 从 GitHub API 的 sha256:<64 hex> 字段提取摘要；缺失或非 SHA-256 一律拒绝。
+// Extracts the digest from GitHub's sha256:<64 hex> field, rejecting missing or non-SHA-256 values.
 pub fn release_sha256(digest: Option<&str>) -> Option<&str> {
     let sha = digest?.strip_prefix("sha256:")?;
     (sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(sha)
 }
 
+// 校验本地更新包位于 updates 目录内且实际 SHA-256 与记录一致，返回规范化路径。
+// Ensures a local package resides under updates and matches the recorded SHA-256, returning its canonical path.
 pub fn trusted_update_package_path(
     paths: &DataPaths,
     downloaded_path: &str,
@@ -108,11 +124,7 @@ pub fn trusted_update_package_path(
     if expected.len() != 64 || !expected.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err("Update package hash is missing or invalid".into());
     }
-    let candidate = Path::new(downloaded_path);
-    if !candidate.is_file() {
-        return Err("Downloaded update package is missing".into());
-    }
-    let canonical = fs_guard::assert_update_file(paths, candidate)?;
+    let canonical = fs_guard::assert_update_file(paths, Path::new(downloaded_path))?;
     let actual = hex_sha256_file(&canonical)?;
     if actual != expected {
         return Err("Update package hash does not match the download record".into());

@@ -1,3 +1,5 @@
+// 应用设置加载、补丁合并、规范化、原子落盘与凭据隔离协作。
+// Application settings loading, patch merging, normalization, atomic persistence, and credential isolation.
 use crate::{atomic_file, models::{AppSettings, AppState}, paths::DataPaths, secrets};
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
@@ -7,6 +9,8 @@ const DEFAULT_TRANSLATION_PROVIDER: &str = "uapis";
 const UAPI_TRANSLATION_ENDPOINT: &str = "https://uapis.cn/api/v1/translate/text";
 const MYMEMORY_TRANSLATION_ENDPOINT: &str = "https://api.mymemory.translated.net/get";
 
+// 优先识别明确指定的服务商，旧配置可由接口地址识别 MyMemory。
+// Prefers a recognized provider name and identifies MyMemory by endpoint in older settings.
 fn normalized_provider(value: &str, legacy_url: &str) -> String {
     let candidate = value.trim().to_ascii_lowercase();
     if matches!(candidate.as_str(), "uapis" | "mymemory") {
@@ -18,6 +22,8 @@ fn normalized_provider(value: &str, legacy_url: &str) -> String {
     DEFAULT_TRANSLATION_PROVIDER.into()
 }
 
+// 使用服务商对应的内置地址，限定翻译请求的目标。
+// Restricts translation requests to the built-in endpoint for the selected provider.
 fn provider_endpoint(provider: &str) -> &'static str {
     if provider == "mymemory" {
         MYMEMORY_TRANSLATION_ENDPOINT
@@ -26,6 +32,8 @@ fn provider_endpoint(provider: &str) -> &'static str {
     }
 }
 
+// 切换服务商时同步接口与当前密钥，返回配置是否发生变化。
+// Synchronizes the endpoint and active key when switching providers and reports whether settings changed.
 pub fn normalize_translation_settings(settings: &mut AppSettings, accept_active_key_edit: bool) -> bool {
     let before = (settings.translation_api_provider.clone(), settings.translation_api_url.clone(), settings.translation_api_key.clone(), settings.translation_api_keys.clone());
     let provider = normalized_provider(&settings.translation_api_provider, &settings.translation_api_url);
@@ -60,6 +68,8 @@ pub fn normalize_translation_settings(settings: &mut AppSettings, accept_active_
     before != (settings.translation_api_provider.clone(), settings.translation_api_url.clone(), settings.translation_api_key.clone(), settings.translation_api_keys.clone())
 }
 
+// 统一隐私模式与开关，并将界面尺寸和保留时长限制在支持范围内。
+// Aligns the privacy mode and switch and bounds UI dimensions and retention periods.
 pub fn normalize_runtime_settings(settings: &mut AppSettings) {
     match settings.privacy_filter_mode.trim() {
         "off" | "light" => {}
@@ -81,6 +91,11 @@ pub fn normalize_runtime_settings(settings: &mut AppSettings) {
     if settings.ui_scale_percent == 0 {
         settings.ui_scale_percent = 100;
     }
+    settings.popup_scale_percent = settings.popup_scale_percent.clamp(50, 200);
+    settings.popup_width = settings.popup_width.clamp(280.0, 520.0);
+    settings.popup_height = settings.popup_height.clamp(160.0, 360.0);
+    settings.log_retention_days = settings.log_retention_days.clamp(1, 90);
+    settings.light_mode_minutes = settings.light_mode_minutes.clamp(1, 180);
 }
 
 // 补丁只描述本次意图，合并时使用锁内最新设置，避免长任务携带旧快照覆盖隐私开关。
@@ -107,6 +122,10 @@ pub fn merge_patch(current: &AppSettings, patch: SettingsPatch) -> Result<AppSet
         } else { object.insert(key.clone(), value.clone()); }
     }
     let mut next: AppSettings = serde_json::from_value(value).map_err(|_| "Invalid setting value".to_string())?;
+    if changes.contains_key("privacy_mode") && !changes.contains_key("privacy_filter_mode") {
+        next.privacy_filter_mode.clear();
+    }
+    next.history_storage_unavailable = current.history_storage_unavailable;
     next.translation_api_key = current.translation_api_key.clone();
     next.translation_api_keys = current.translation_api_keys.clone();
     next.credential_providers = current.credential_providers.clone();
@@ -164,11 +183,38 @@ pub fn refresh_credential_metadata(settings: &mut AppSettings) {
     settings.credential_providers.sort();
 }
 
-pub fn save(paths: &DataPaths, settings: &AppSettings) -> Result<(), String> {
+pub(crate) fn save(paths: &DataPaths, settings: &AppSettings) -> Result<(), String> {
     // 普通设置不触碰独立凭据存储；损坏配置首次修复前保留原始字节以供恢复。
     // Ordinary settings never touch the credential store; preserve corrupt original bytes before the first recovery save.
-    if let Ok(original) = fs::read(&paths.settings) {
-        if !settings.credential_warning.is_empty() {
+    if let Ok(mut original) = fs::read(&paths.settings) {
+        if serde_json::from_slice::<AppSettings>(&original).is_err() {
+            match serde_json::from_slice::<serde_json::Value>(&original) {
+                Ok(serde_json::Value::Object(mut fields)) => {
+                    let mut credentials = serde_json::Map::new();
+                    for key in ["translation_api_key", "translation_api_keys"] {
+                        if let Some(value) = fields.remove(key) {
+                            credentials.insert(key.into(), value);
+                        }
+                    }
+                    if !credentials.is_empty() {
+                        for key in ["translation_api_provider", "translation_api_url"] {
+                            if let Some(value) = fields.get(key).filter(|value| value.is_string()) {
+                                credentials.insert(key.into(), value.clone());
+                            }
+                        }
+                        let legacy = paths.data.join(format!("settings-legacy-credentials-{}.json", uuid::Uuid::new_v4()));
+                        atomic_file::write(&legacy, &serde_json::to_vec(&credentials).map_err(|error| error.to_string())?)?;
+                        original = serde_json::to_vec_pretty(&fields).map_err(|error| error.to_string())?;
+                    }
+                }
+                _ if String::from_utf8_lossy(&original).contains("translation_api_key") => {
+                    return Err("Cannot safely separate credentials from corrupt settings. The original file is preserved.".into());
+                }
+                _ => {}
+            }
+            let backup = paths.data.join(format!("settings-recovery-{}.json", uuid::Uuid::new_v4()));
+            atomic_file::write(&backup, &original)?;
+        } else if !settings.credential_warning.is_empty() {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&original) {
                 let legacy_key = value.get("translation_api_key").and_then(|value| value.as_str()).map(|value| !value.is_empty()).unwrap_or(false);
                 let legacy_map = value.get("translation_api_keys").and_then(|value| value.as_object()).map(|value| !value.is_empty()).unwrap_or(false);
@@ -179,10 +225,6 @@ pub fn save(paths: &DataPaths, settings: &AppSettings) -> Result<(), String> {
                     atomic_file::write(&backup, &original)?;
                 }
             }
-        }
-        if serde_json::from_slice::<AppSettings>(&original).is_err() {
-            let backup = paths.data.join(format!("settings-recovery-{}.json", uuid::Uuid::new_v4()));
-            atomic_file::write(&backup, &original)?;
         }
     }
     let mut disk = settings.clone();
@@ -201,6 +243,8 @@ pub fn capture_settings_changed(previous: &AppSettings, next: &AppSettings) -> b
         || previous.filter_text != next.filter_text || previous.filter_image != next.filter_image || previous.filter_file != next.filter_file
 }
 
+// 常规运行期设置变更经 commit 按 storage_lock -> settings 顺序原子落盘，失败时回滚内存态且不推进 epoch；带外部系统回滚或凭据清理降级语义的命令在相同锁序下直接调用 save。
+// Routine settings changes go through commit, which writes atomically under storage_lock -> settings and leaves memory and the epoch unchanged on failure. Commands that roll back external changes or retain session credentials on cleanup failure call save directly under the same lock order.
 pub fn commit(state: &AppState, change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
     let mut guard = state.settings.lock().map_err(|error| error.to_string())?;

@@ -1,3 +1,5 @@
+// 原子文件写入工具：先写同目录临时文件并刷盘，再以原子替换覆盖目标路径。
+// Atomic file writer: writes and fsyncs a sibling temp file before atomically replacing the target path.
 use std::{fs::{self, OpenOptions}, io::Write, path::Path};
 
 // 同目录临时文件先完整同步再替换，避免断电或写入失败把仍可恢复的配置截断。
@@ -35,11 +37,17 @@ fn replace(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(windows)]
 fn replace(from: &Path, to: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    // 使用 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH 确保 Windows 原子替换并落盘。
+    // Uses MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH for durable atomic replacement on Windows.
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     #[link(name = "kernel32")]
     extern "system" { fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32; }
     let from = from.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let to = to.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+    // SAFETY: 源路径和目标路径均为以零结尾的 UTF-16 数组，调用返回前由本函数持有。
+    // SAFETY: Both paths are NUL-terminated UTF-16 buffers owned by this function until the call returns.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
         Err(std::io::Error::last_os_error().to_string())
     } else { Ok(()) }
 }

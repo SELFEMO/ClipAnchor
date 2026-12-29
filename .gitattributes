@@ -1,11 +1,14 @@
+# 统一文本文件的换行符，避免跨系统协作产生无关的换行差异。
 # Normalize text files so contributors on different systems do not create noisy line-ending changes.
 * text=auto eol=lf
 
+# Windows 脚本使用 CRLF 换行，以兼容 Windows 上的 PowerShell。
 # Keep Windows scripts friendly to PowerShell on Windows.
 *.ps1 text eol=crlf
 *.cmd text eol=crlf
 *.bat text eol=crlf
 
+# 源文件
 # Source files
 *.js text eol=lf
 *.jsx text eol=lf
@@ -20,6 +23,7 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 
+# 二进制资源
 # Binary assets
 *.png binary
 *.jpg binary
@@ -31,6 +35,7 @@
 *.svg text eol=lf
 *.pdf binary
 
+# 构建产物和安装包作为源码树外的附件分发时，必须按二进制文件处理。
 # Build artifacts and installers must not be treated as text when attached outside the source tree.
 *.msi binary
 *.exe binary
@@ -44,6 +49,7 @@
 *.tar binary
 *.gz binary
 
+# 从 Git 生成源码归档时排除自动生成的目录和私有目录。
 # Keep generated and private folders out of source archives created from git.
 /release export-ignore
 /data export-ignore

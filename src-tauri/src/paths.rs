@@ -1,5 +1,9 @@
+// 跨平台运行数据目录解析、旧数据迁移、WebView2 缓存重定向与语言包来源同步。
+// Cross-platform data directory resolution, legacy migration, WebView2 storage routing, and language pack source sync.
 use std::{collections::HashSet, env, fs, path::{Path, PathBuf}};
 
+// 将程序所在目录与可写数据目录分开，供各服务共用解析结果。
+// Separates the executable directory from writable data paths shared across services.
 #[derive(Clone, Debug)]
 pub struct DataPaths {
     pub root: PathBuf,
@@ -12,6 +16,8 @@ pub struct DataPaths {
     pub logs: PathBuf,
 }
 
+// 以可执行文件位置为起点，按平台选定数据根目录并派生各存储路径。
+// Resolves the platform data root from the executable location and derives storage paths from it.
 pub fn resolve() -> Result<DataPaths, String> {
     let exe = env::current_exe().map_err(|error| error.to_string())?;
     let root = exe.parent().ok_or_else(|| "Cannot resolve executable directory".to_string())?.to_path_buf();
@@ -29,19 +35,27 @@ pub fn resolve() -> Result<DataPaths, String> {
     })
 }
 
+// macOS 将数据保存在用户的 Application Support 中，使其独立于应用包。
+// macOS keeps data in the user’s Application Support directory outside the app bundle.
 #[cfg(target_os = "macos")]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
-    let home = env::var("HOME").map_err(|error| error.to_string())?;
-    let data = Path::new(&home).join("Library/Application Support/ClipAnchor");
+    let home = env::var_os("HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "HOME must be an absolute path".to_string())?;
+    let data = home.join("Library/Application Support/ClipAnchor");
     migrate_macos_bundle_data(root, &data)?;
     Ok(data)
 }
 
+// Windows 通过程序同级标记文件识别便携包。
+// Windows recognizes a portable package by a marker beside the executable.
 #[cfg(target_os = "windows")]
 pub(crate) fn is_windows_portable(root: &Path) -> bool {
     root.join("ClipAnchor.portable").is_file()
 }
 
+// Windows 便携包使用同级 data，安装版使用当前用户的本地应用数据目录。
+// Portable Windows builds use sibling data storage while installed builds use the user’s local app data directory.
 #[cfg(target_os = "windows")]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     if is_windows_portable(root) {
@@ -53,11 +67,15 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(local.join("ClipAnchor").join("data"))
 }
 
+// 其余平台将数据保存在程序同级的 data 目录。
+// Other platforms keep data in a sibling data directory.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(root.join("data"))
 }
 
+// Linux 先处理用户明确指定的存储位置，再根据写入权限选择默认目录。
+// Linux honors explicit storage choices before probing for a writable default.
 #[cfg(target_os = "linux")]
 fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     let sibling = root.join("data");
@@ -66,7 +84,11 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     if portable || explicit_linux_data_dir(custom.as_deref()).is_some() {
         // 便携模式和显式数据目录都不探测同级目录是否可写，避免 Homebrew Cellar 里被提前创建出会被升级删除的 data。
         // Portable mode and an explicit data directory skip the sibling writability probe so Homebrew does not create a Cellar data folder that upgrades delete.
-        return Ok(select_linux_data_dir(portable, custom.as_deref(), &sibling, false, PathBuf::new()));
+        let data = select_linux_data_dir(portable, custom.as_deref(), &sibling, false, PathBuf::new());
+        if !data.is_absolute() {
+            return Err("CLIPANCHOR_DATA_DIR must be an absolute path".to_string());
+        }
+        return Ok(data);
     }
 
     if directory_is_writable(&sibling) {
@@ -80,6 +102,8 @@ fn resolve_data_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(select_linux_data_dir(false, None, &sibling, false, linux_user_data_dir()?))
 }
 
+// 空白环境变量不构成显式目录选择。
+// A blank environment value leaves the data directory unspecified.
 #[cfg(any(target_os = "linux", test))]
 fn explicit_linux_data_dir(value: Option<&str>) -> Option<PathBuf> {
     let trimmed = value?.trim();
@@ -90,6 +114,8 @@ fn explicit_linux_data_dir(value: Option<&str>) -> Option<PathBuf> {
     }
 }
 
+// 目录优先级依次为便携模式、自定义目录、可写同级目录和用户目录。
+// Priority runs from portable mode to a custom path, a writable sibling, then user storage.
 #[cfg(any(target_os = "linux", test))]
 fn select_linux_data_dir(portable: bool, custom_dir: Option<&str>, sibling: &Path, sibling_writable: bool, user_data: PathBuf) -> PathBuf {
     if portable {
@@ -108,19 +134,23 @@ fn select_linux_data_dir(portable: bool, custom_dir: Option<&str>, sibling: &Pat
     user_data
 }
 
+// 命令行和环境变量均可显式请求便携模式。
+// Either a command-line flag or an environment variable can request portable mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn portable_mode_requested() -> bool {
     env::args().any(|arg| arg == "--portable")
         || env::var("CLIPANCHOR_PORTABLE").map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES")).unwrap_or(false)
 }
 
+// 实际创建临时文件来判断当前用户能否写入候选目录。
+// Probes the current user’s write access by creating a temporary file in the candidate directory.
 #[cfg(target_os = "linux")]
 fn directory_is_writable(path: &Path) -> bool {
     if fs::create_dir_all(path).is_err() {
         return false;
     }
-    let probe = path.join(".clipanchor-write-test");
-    match fs::write(&probe, b"ok") {
+    let probe = path.join(format!(".clipanchor-write-test-{}", uuid::Uuid::new_v4()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(probe);
             true
@@ -129,11 +159,13 @@ fn directory_is_writable(path: &Path) -> bool {
     }
 }
 
+// 优先采用绝对路径形式的 XDG_DATA_HOME，否则使用用户目录下的 .local/share。
+// Uses an absolute XDG_DATA_HOME when available and otherwise selects .local/share under the user’s home.
 #[cfg(target_os = "linux")]
 fn linux_user_data_dir() -> Result<PathBuf, String> {
     if let Ok(value) = env::var("XDG_DATA_HOME") {
         let trimmed = value.trim();
-        if !trimmed.is_empty() {
+        if Path::new(trimmed).is_absolute() {
             return Ok(Path::new(trimmed).join("ClipAnchor").join("data"));
         }
     }
@@ -141,36 +173,51 @@ fn linux_user_data_dir() -> Result<PathBuf, String> {
     Ok(Path::new(&home).join(".local/share/ClipAnchor/data"))
 }
 
+// 仅在旧数据复制完成后写入迁移标记，允许下次启动继续未完成的迁移。
+// Marks migration complete only after copying legacy data so an interrupted migration can resume on launch.
 #[cfg(target_os = "macos")]
 fn migrate_macos_bundle_data(root: &Path, persistent_data: &Path) -> Result<(), String> {
     let legacy_data = root.join("data");
-    if !legacy_data.exists() || legacy_data == persistent_data {
+    let marker = persistent_data.join(".bundle-data-migrated");
+    if !legacy_data.exists() || legacy_data == persistent_data || marker.is_file() {
         return Ok(());
     }
 
-    fs::create_dir_all(persistent_data).map_err(|error| error.to_string())?;
-    let persistent_has_settings = persistent_data.join("settings.json").exists();
-    let persistent_has_database = persistent_data.join("clipanchor.db").exists();
-    if !persistent_has_settings && !persistent_has_database {
-        // macOS 更新会整体替换 .app；首次启动新版时把旧包内 data 迁移到 Application Support，才能从根源上避免设置随应用覆盖而丢失。
-        // macOS updates replace the whole .app bundle; migrating legacy in-bundle data to Application Support on first launch prevents settings from being lost during replacement.
-        copy_dir_contents(&legacy_data, persistent_data)?;
-    }
-    Ok(())
+    // macOS 更新会整体替换 .app；首次启动新版时把旧包内 data 迁移到 Application Support，才能从根源上避免设置随应用覆盖而丢失。
+    // macOS updates replace the whole .app bundle; migrating legacy in-bundle data to Application Support on first launch prevents settings from being lost during replacement.
+    copy_dir_contents(&legacy_data, persistent_data).map_err(|error| error.to_string())?;
+    crate::atomic_file::write(&marker, b"")
 }
 
+// 迁移时保留已有目标文件，先复制数据库和资源，最后复制设置。
+// Preserves existing files during migration and copies the database and resources before settings.
 #[cfg(target_os = "macos")]
-fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|error| error.to_string())?;
-    for entry in fs::read_dir(from).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
+fn copy_dir_contents(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(to)?;
+    let mut entries = fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| match entry.file_name().to_str() {
+        Some("clipanchor.db" | "resources") => 0,
+        Some("settings.json") => 2,
+        _ => 1,
+    });
+    for entry in entries {
+        if entry.file_name() == ".bundle-data-migrated" { continue; }
         let source = entry.path();
         let target = to.join(entry.file_name());
-        let metadata = entry.metadata().map_err(|error| error.to_string())?;
+        let metadata = entry.metadata()?;
         if metadata.is_dir() {
             copy_dir_contents(&source, &target)?;
-        } else if metadata.is_file() && !target.exists() {
-            fs::copy(&source, &target).map_err(|error| error.to_string())?;
+        } else if metadata.is_file() && !target.try_exists()? {
+            let temporary = to.join(format!(".clipanchor-{}.tmp", uuid::Uuid::new_v4()));
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+            let result = (|| {
+                std::io::copy(&mut fs::File::open(source)?, &mut file)?;
+                file.sync_all()?;
+                fs::hard_link(&temporary, &target)
+            })();
+            fs::remove_file(&temporary)?;
+            result?;
         }
     }
     Ok(())
@@ -178,6 +225,8 @@ fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 
 
 
+// 管理语言包删除/迁移标记文件、将随包语言模板同步至可写目录，并确保运行目录与安全权限就绪。
+// Manages language-pack deletion/migration markers, syncs bundled templates to writable storage, and ensures runtime directories and permissions.
 static LANGUAGE_MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn read_language_markers(path: &Path) -> Result<HashSet<String>, String> {
@@ -197,7 +246,7 @@ pub fn mark_language_pack_deleted(paths: &DataPaths, file_name: &str, code: &str
     let path = paths.data.join("language-pack-deletions.json");
     let mut deleted = read_language_markers(&path)?;
     deleted.insert(format!("file:{}", file_name.to_lowercase()));
-    deleted.insert(format!("code:{}", code.to_ascii_lowercase()));
+    deleted.insert(format!("code:{}", code.replace('_', "-").to_ascii_lowercase()));
     save_language_markers(&path, &deleted)
 }
 
@@ -206,11 +255,14 @@ pub fn clear_language_pack_deleted(paths: &DataPaths, file_name: &str, code: &st
     let path = paths.data.join("language-pack-deletions.json");
     let mut deleted = read_language_markers(&path)?;
     deleted.remove(&format!("file:{}", file_name.to_lowercase()));
-    deleted.remove(&format!("code:{}", code.to_ascii_lowercase()));
+    deleted.remove(&format!("code:{}", code.replace('_', "-").to_ascii_lowercase()));
     save_language_markers(&path, &deleted)
 }
 
 pub fn sync_language_pack_sources(paths: &DataPaths, resource_dir: Option<&Path>) -> Result<usize, String> {
+    use std::io::Read;
+    const MAX_PACK_BYTES: usize = 2 * 1024 * 1024;
+
     let _guard = LANGUAGE_MARKER_LOCK.lock().map_err(|_| "Language metadata is unavailable".to_string())?;
     fs::create_dir_all(&paths.locales).map_err(|error| error.to_string())?;
     let manifest = paths.data.join("language-source-migrations.json");
@@ -224,6 +276,7 @@ pub fn sync_language_pack_sources(paths: &DataPaths, resource_dir: Option<&Path>
     candidates.push((paths.root.join("extension-locales"), false));
     #[cfg(not(target_os = "windows"))]
     candidates.push((paths.root.join("data/locales"), true));
+    #[cfg(debug_assertions)]
     if let Ok(current) = env::current_dir() {
         candidates.push((current.join("extension-locales"), false));
         #[cfg(not(target_os = "windows"))]
@@ -248,7 +301,11 @@ pub fn sync_language_pack_sources(paths: &DataPaths, resource_dir: Option<&Path>
             let Some(name) = file.file_name().and_then(|name| name.to_str()) else { continue; };
             let target = paths.locales.join(name);
             if target.exists() || deleted.contains(&format!("file:{}", name.to_lowercase())) { continue; }
-            let bytes = fs::read(&file).map_err(|error| error.to_string())?;
+            let mut bytes = Vec::new();
+            fs::File::open(&file).map_err(|error| error.to_string())?
+                .take(MAX_PACK_BYTES as u64 + 1)
+                .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            if bytes.len() > MAX_PACK_BYTES { continue; }
             let declared = serde_json::from_slice::<serde_json::Value>(&bytes).ok()
                 .and_then(|value| value.get("code").and_then(|code| code.as_str()).map(str::to_owned))
                 .unwrap_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().to_string());
@@ -330,6 +387,11 @@ pub fn webview_storage_path(paths: &DataPaths) -> PathBuf {
 pub fn ensure(paths: &DataPaths) -> Result<(), String> {
     for path in [&paths.data, &paths.resources, &paths.exports, &paths.locales, &paths.logs] {
         fs::create_dir_all(path).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }

@@ -1,7 +1,5 @@
-#![allow(unexpected_cfgs)]
-// objc 运行时桥接宏会展开旧的 cargo-clippy cfg；在 crate 根部收敛该依赖噪声，是为了让 macOS release 构建输出只保留真正需要处理的问题。
-// The Objective-C runtime bridge macros expand an old cargo-clippy cfg; containing that dependency noise at the crate root keeps macOS release output focused on actionable issues.
-
+// 后端核心模块装配，按平台条件编译原生集成与快捷输入实现。
+// Backend module wiring with platform-conditional native integrations and Quick Entry implementations.
 #[cfg(target_os = "macos")]
 mod accessibility_drag;
 #[cfg(target_os = "macos")]
@@ -50,8 +48,11 @@ fn log_startup_issue(state: &AppState, message: &str) {
     app_log::info(&state.paths, "startup", message);
 }
 
-fn reconcile_autostart_setting(state: &AppState) {
+// 启动时将持久化开机自启设置与操作系统真实启动项状态对齐。
+// Reconciles persisted autostart configuration against the actual operating system startup entry at launch.
+fn reconcile_autostart_setting(app: &tauri::AppHandle, state: &AppState) {
     let configured = match state.settings.lock() {
+        Ok(settings) if settings.settings_recovered => return,
         Ok(settings) => settings.auto_start,
         Err(error) => {
             log_startup_issue(
@@ -64,31 +65,20 @@ fn reconcile_autostart_setting(state: &AppState) {
 
     match autostart::reconcile_with_data(configured, &state.paths.root, &state.paths.data) {
         Ok(actual) if actual != configured => {
-            let mut settings_guard = match state.settings.lock() {
-                Ok(settings) => settings,
-                Err(error) => {
-                    log_startup_issue(
-                        state,
-                        &format!("Autostart state changed externally but settings could not be updated: {}", error),
-                    );
-                    return;
-                }
-            };
             // 系统启动项可能在应用外被修改；把核验后的实际状态写回设置，是为了避免界面显示过期值并在下次操作时覆盖用户选择。
             // OS startup entries can change outside the app; writing the verified state back prevents stale UI and avoids overwriting the user's choice later.
-            let mut candidate = settings_guard.clone();
-            candidate.auto_start = actual;
-            if let Err(error) = settings::save(&state.paths, &candidate) {
-                log_startup_issue(
+            match settings::commit(state, |settings| settings.auto_start = actual) {
+                Ok(settings) => {
+                    emit_settings(app, &settings);
+                    log_startup_issue(
+                        state,
+                        &format!("Autostart setting synchronized with operating system state: {}", actual),
+                    );
+                }
+                Err(error) => log_startup_issue(
                     state,
                     &format!("Autostart state was detected but could not be persisted: {}", error),
-                );
-            } else {
-                *settings_guard = candidate;
-                log_startup_issue(
-                    state,
-                    &format!("Autostart setting synchronized with operating system state: {}", actual),
-                );
+                ),
             }
         }
         Ok(_) => log_startup_issue(state, "Autostart setting verified"),
@@ -129,25 +119,7 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            match shortcut::handle_external_shortcut_args(app, &args) {
-                Ok(true) => {
-                    // 旧 Linux 快捷键项或非 GNOME 后备仍可能通过二次启动传递动作；动作已消费时不能显示主窗口，以免打断轻量模式或服务切换。
-                    // Legacy Linux shortcut entries or non-GNOME fallbacks may still relay an action through a second launch; once consumed, the main window must stay hidden so Lite mode and service toggles are not interrupted.
-                    app_log::info(
-                        &app.state::<AppState>().paths,
-                        "single_instance",
-                        "second launch delivered a global shortcut action",
-                    );
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => app_log::warn(
-                    &app.state::<AppState>().paths,
-                    "single_instance",
-                    format!("global shortcut action from second launch failed: {}", error),
-                ),
-            }
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // 普通重复启动只唤醒已有主窗口，是为了避免两个进程同时监听剪贴板和写入同一个便携数据库。
             // A normal second launch only wakes the existing main window so two processes cannot monitor the clipboard and write the same portable database.
             app_log::info(
@@ -158,13 +130,17 @@ pub fn run() {
             let _ = crate::window_control::activate_main_window(app, false);
         }))
         .plugin(shortcut::plugin())
+        // 处理原生应用菜单动作：隐藏当前聚焦主窗口、关闭弹窗/引导窗，或退出整个应用。
+        // Handles native menu actions: hide focused main window, close popup/guide windows, or quit the application.
         .on_menu_event(|app, event| match event.id.as_ref() {
             "hide-main-window" => {
-                if let Some((label, _)) = app.webview_windows().into_iter().find(|(_, window)| matches!(window.is_focused(), Ok(true))) {
+                if let Some((label, window)) = app.webview_windows().into_iter().find(|(_, window)| matches!(window.is_focused(), Ok(true))) {
                     if label == "main" {
                         let _ = window_control::hide_main_window(app, HideReason::Regular);
                     } else if label.starts_with("clipanchor-popup-") {
                         let _ = app.emit_to(label.as_str(), "clipanchor-popup-close-requested", ());
+                    } else if label == "clipanchor-accessibility-guide" {
+                        let _ = window.close();
                     }
                 }
             }
@@ -192,11 +168,6 @@ pub fn run() {
             save_settings,
             set_translation_credential,
             check_shortcut_conflicts,
-            set_pin_service,
-            set_history_service,
-            set_privacy_mode,
-            set_privacy_filter_mode,
-            set_clipboard_paused,
             set_autostart,
             list_history,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -265,7 +236,6 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let state = app.state::<AppState>().inner().clone();
-            let startup_shortcut_action = shortcut::action_from_args(std::env::args());
             let _ = app_log::init(&state.paths);
             // 安装资源必须在首次扫描前同步到可写数据目录，否则 Linux 包内的只读资源不会成为可选择的扩展语言。
             // Bundled resources must be synchronized into the writable data directory before the first scan, or Linux package resources cannot become selectable extension languages.
@@ -290,7 +260,7 @@ pub fn run() {
                     paths::webview_storage_path(&state.paths).display()
                 ),
             );
-            reconcile_autostart_setting(&state);
+            reconcile_autostart_setting(&handle, &state);
             // 启动期的托盘、受支持平台快捷键和剪贴板监听都降级为可恢复错误，避免某个系统能力失败就让整个程序退出。
             // Tray, supported-platform shortcuts, and clipboard startup failures are treated as recoverable so one OS capability cannot close the whole app.
             if let Err(error) = app_menu::install(app.handle()) {
@@ -302,7 +272,7 @@ pub fn run() {
             if let Err(error) = database::init(&state.paths) {
                 log_startup_issue(&state, &format!("Database initialization failed: {}", error));
                 if let Ok(mut issues) = state.startup_issues.lock() { issues.push("History storage could not be initialized. History capture is unavailable.".into()); }
-                if let Ok(mut settings) = state.settings.lock() { settings.history_service_enabled = false; }
+                state.settings.lock().map_err(|error| error.to_string())?.history_storage_unavailable = true;
             } else {
                 log_startup_issue(&state, "Database initialized");
                 if let Err(error) = resource_store::cleanup_unreferenced(&state) {
@@ -319,9 +289,9 @@ pub fn run() {
             // 后台看门狗独立于主窗口运行，是为了在 Windows 长时间隐藏到托盘后自动恢复剪贴板监听线程。
             // The background watchdog runs independently from the main window so Windows tray-idle sessions can recover the clipboard monitor automatically.
             clipboard_service::start_monitor_watchdog(handle.clone(), state.clone());
-            match state.settings.lock() {
-                Ok(settings) => {
-                    if let Err(error) = shortcut::sync_shortcuts(&handle, &settings.shortcuts) {
+            match state.settings.lock().map(|settings| settings.shortcuts.clone()) {
+                Ok(shortcuts) => {
+                    if let Err(error) = shortcut::sync_shortcuts(&handle, &shortcuts) {
                         log_startup_issue(&state, &format!("Global shortcut registration skipped: {}", error));
                     } else if shortcut::global_shortcuts_supported() {
                         log_startup_issue(&state, "Global shortcuts initialized");
@@ -331,26 +301,13 @@ pub fn run() {
                 }
                 Err(error) => log_startup_issue(&state, &format!("Settings lock unavailable during startup: {}", error)),
             }
-            if let Some(action) = startup_shortcut_action {
-                if let Err(error) = shortcut::handle_startup_shortcut(&handle, action) {
-                    log_startup_issue(
-                        &state,
-                        &format!("Startup global shortcut action failed: {}", error),
-                    );
-                } else {
-                    log_startup_issue(&state, "Startup global shortcut action handled");
-                }
-            }
             #[cfg(not(target_os = "macos"))]
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = window.set_shadow(false);
                 // 主窗口使用透明 WebView 加单层 CSS 圆角，是为了避开 Windows 无边框窗口的隐藏缩放边框被 Region 裁剪后露出的直线边缘。
                 // The main window uses a transparent WebView plus one CSS radius to avoid exposing straight hidden resize borders after Windows Region clipping.
             }
-            let lite_startup = window_control::should_start_in_lite_mode()
-                || startup_shortcut_action
-                    .map(shortcut::ShortcutAction::keeps_main_window_hidden)
-                    .unwrap_or(false);
+            let lite_startup = window_control::should_start_in_lite_mode();
             let auto_update_enabled = state.settings.lock().map(|settings| settings.auto_update_enabled).unwrap_or(true);
             // 启动检查是否运行由设置控制，是为了让“自动更新”开关真正阻止后台网络请求。
             // Startup checking is controlled by Settings so the Auto Update switch truly prevents background network requests.
@@ -369,8 +326,8 @@ pub fn run() {
         .build(tauri::generate_context!()) {
             Ok(app) => app,
             Err(error) => {
-                // 构建 Tauri 应用失败发生在运行期日志初始化之后但应用尚不可用，因此保留终端错误帮助开发者直接定位。
-                // Tauri build failure happens after log setup but before the app is usable, so stderr is kept to help developers diagnose immediately.
+                // Tauri 应用构建失败时应用尚未可用，输出到标准错误便于开发者直接定位。
+                // Tauri build failure occurs before the app is runnable, so stderr is retained for immediate developer diagnosis.
                 eprintln!("ClipAnchor failed to build Tauri application: {}", error);
                 return;
             }
@@ -378,6 +335,8 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         match event {
+            // macOS 点击 Dock 图标重新打开应用时，若主窗口隐藏、最小化或失焦则重新激活。
+            // Reactivates the main window on macOS Dock reopen when hidden, minimized, or unfocused.
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {
                 if let Some(window) = app_handle.get_webview_window("main") {

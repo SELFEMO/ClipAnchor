@@ -4,6 +4,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
+// 以 src-tauri/Cargo.toml 作为应用版本唯一真源，并将其同步至 npm 清单与锁文件。
+// Treat src-tauri/Cargo.toml as the single version source of truth and sync it to npm manifests.
 export function readCargoPackageVersion(root = repoRoot) {
   const text = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
   let inPackage = false;
@@ -26,19 +28,25 @@ export function syncNpmPackageVersion(root = repoRoot) {
   const lockPath = join(root, 'package-lock.json');
   let changed = false;
 
-  changed = writeNamedPackageVersion(packagePath, version) || changed;
-  changed = writeNamedPackageVersion(lockPath, version) || changed;
+  changed = writeNamedPackageVersion(packagePath, version, 1) || changed;
+  changed = writeNamedPackageVersion(lockPath, version, 2) || changed;
 
   return { version, changed };
 }
 
-function writeNamedPackageVersion(path, version) {
+// 仅替换 clipanchor 包自身的 version 字段并校验匹配次数，避免误改锁文件中其他依赖的版本号。
+// Replace only clipanchor's own version field with match-count validation so dependency versions stay intact.
+function writeNamedPackageVersion(path, version, expected) {
   const original = readFileSync(path, 'utf8');
-  const next = original.replace(/("name": "clipanchor",\s*"version": ")([^"]+)(")/g, `$1${version}$3`);
-  if (next === original) return false;
-  if (!next.includes(`"version": "${version}"`)) {
-    throw new Error(`Could not update version in ${path}.`);
+  let count = 0;
+  const next = original.replace(/("name": "clipanchor",\s*"version": ")[^"]+"/g, (_, prefix) => {
+    count++;
+    return prefix + version + '"';
+  });
+  if (count !== expected) {
+    throw new Error('Expected ' + expected + ' ClipAnchor version entries in ' + path + ', found ' + count + '.');
   }
+  if (next === original) return false;
   writeFileSync(path, next);
   return true;
 }

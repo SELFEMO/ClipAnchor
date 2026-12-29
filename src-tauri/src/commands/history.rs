@@ -2,11 +2,13 @@ use crate::{app_log, clipboard_service, database, fs_guard, models::{AppState, C
 use base64::{engine::general_purpose, Engine as _};
 use chrono::Utc;
 use std::{collections::HashMap, fs, io::{Read, Write}, path::{Path, PathBuf}, thread, time::Duration};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 #[tauri::command]
+// 注意字段 is_pinned 在 DB 记录中表示“收藏”，在 temp_items 弹窗缓存中表示“窗口置顶”；合并刷新时不得互相覆盖。
+// Note that is_pinned means "favorited" on DB records but "window pinned on top" in temp_items; merge refreshes must preserve both separately.
 pub fn list_history(query: String, kind: String, state: State<'_, AppState>) -> Result<Vec<HistoryRecord>, String> {
     let limit = state.settings.lock().map_err(|error| error.to_string())?.history_limit;
     database::list(&state.paths, &query, &kind, limit)
@@ -79,8 +81,9 @@ fn cleanup_record_resources(state: &State<'_, AppState>, records: &[HistoryRecor
 }
 
 fn notify_deleted_records(app: &AppHandle, records: &[HistoryRecord]) {
-    for record in records {
-        let _ = app.emit("record-updated", resource_store::RecordUpdated { source_record_id: record.id.clone(), merged_ids: Vec::new(), deleted_ids: vec![record.id.clone()] });
+    if let Some(first) = records.first() {
+        let deleted_ids = records.iter().map(|record| record.id.clone()).collect();
+        let _ = app.emit("record-updated", resource_store::RecordUpdated { source_record_id: first.id.clone(), merged_ids: Vec::new(), deleted_ids });
     }
 }
 
@@ -99,12 +102,18 @@ pub fn toggle_record_pin(id: String, pinned: bool, app: AppHandle, state: State<
     Ok(record)
 }
 
-#[tauri::command]
-pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
-    app_log::info(&state.paths, "history", format!("manual text record requested; favorite: {}", pinned));
+fn normalize_record_text(text: String) -> Result<String, String> {
+    if text.len() as u64 > fs_guard::MAX_HISTORY_IMPORT_BYTES { return Err("Text exceeds the supported limit".into()); }
     if text.trim().is_empty() {
         return Err("Text cannot be empty".into());
     }
+    Ok(if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text })
+}
+
+#[tauri::command]
+pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
+    app_log::info(&state.paths, "history", format!("manual text record requested; favorite: {}", pinned));
+    let text = normalize_record_text(text)?;
     let item = ClipItem {
         id: Uuid::new_v4().to_string(),
         kind: ClipKind::Text,
@@ -130,9 +139,7 @@ pub fn create_text_record(text: String, pinned: bool, app: AppHandle, state: Sta
 #[tauri::command]
 pub fn update_text_record(id: String, text: String, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
     app_log::info(&state.paths, "history", format!("text record update requested: {}", id));
-    if text.trim().is_empty() {
-        return Err("Text cannot be empty".into());
-    }
+    let text = normalize_record_text(text)?;
     // 只允许编辑文本型记录，是为了避免破坏图片资源路径或文件列表的有效性校验。
     // Only text records are editable so image resource paths and file lists remain valid for integrity checks.
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
@@ -149,7 +156,7 @@ pub fn pin_history_item(id: String, app: AppHandle, state: State<'_, AppState>) 
     let storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
     let record = database::get(&state.paths, &id)?.ok_or_else(|| "Record not found".to_string())?;
     let item = ClipItem {
-        id: format!("{}-pinned-{}", record.id, chrono::Utc::now().timestamp_millis()),
+        id: Uuid::new_v4().to_string(),
         kind: record.kind.clone(),
         summary: record.summary.clone(),
         text_content: record.text_content.clone(),
@@ -162,14 +169,20 @@ pub fn pin_history_item(id: String, app: AppHandle, state: State<'_, AppState>) 
     };
     // 历史记录置顶先返回前端，再延迟创建新 WebView，是为了避免 invoke 过程和弹窗 WebView 初始化抢同一事件循环导致白屏。
     // History pinning returns to the frontend before creating the WebView so invoke handling and popup initialization do not contend for the same event loop and produce a white window.
-    state.temp_items.lock().map_err(|error| error.to_string())?.insert(item.id.clone(), item.clone());
-    state.popup_sources.lock().map_err(|error| error.to_string())?.insert(item.id.clone(), record.id.clone());
     let settings_snapshot = state.settings.lock().map_err(|error| error.to_string())?.clone();
+    {
+        let mut items = state.temp_items.lock().map_err(|error| error.to_string())?;
+        let mut sources = state.popup_sources.lock().map_err(|error| error.to_string())?;
+        items.insert(item.id.clone(), item.clone());
+        sources.insert(item.id.clone(), record.id);
+    }
     let state_snapshot = state.inner().clone();
     drop(storage);
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(180));
-        let _ = popup::create_pinned_popup(&app, &state_snapshot, &item, &settings_snapshot);
+        if let Err(error) = popup::create_pinned_popup(&app, &state_snapshot, &item, &settings_snapshot) {
+            app_log::error(&state_snapshot.paths, "popup", format!("pin scheduling failed id={}: {}", item.id, error));
+        }
     });
     Ok(())
 }
@@ -185,7 +198,7 @@ pub fn validate_record(id: String, state: State<'_, AppState>) -> Result<Validat
     let Some(record) = database::get(&state.paths, &id)? else {
         return Ok(ValidationPayload { valid: false, reason: "missing".into() });
     };
-    if let Some(reason) = invalid_record_reason(&record) { return Ok(ValidationPayload { valid: false, reason }); }
+    if let Some(reason) = invalid_stored_record_reason(&state, &record) { return Ok(ValidationPayload { valid: false, reason }); }
     Ok(ValidationPayload { valid: true, reason: "ok".into() })
 }
 
@@ -195,19 +208,27 @@ pub fn validate_favorites(state: State<'_, AppState>) -> Result<Vec<HistoryRecor
     let records = database::list(&state.paths, "", "favorite", 0)?;
     let mut invalid = Vec::new();
     for record in records {
-        if invalid_record_reason(&record).is_some() {
+        if invalid_stored_record_reason(&state, &record).is_some() {
             invalid.push(record);
         }
     }
     Ok(invalid)
 }
 
+fn invalid_stored_record_reason(state: &AppState, record: &HistoryRecord) -> Option<String> {
+    if record.kind == ClipKind::Image {
+        if let Some(path) = &record.image_path {
+            let result = fs_guard::assert_resource_file(&state.paths, Path::new(path))
+                .and_then(|allowed| clipboard_service::image_content_hash(&allowed.to_string_lossy()));
+            if result.is_err() { return Some("image".into()); }
+        }
+    }
+    invalid_record_reason(record)
+}
+
 fn invalid_record_reason(record: &HistoryRecord) -> Option<String> {
     match record.kind {
-        ClipKind::Image => {
-            let Some(path) = record.image_path.as_deref() else { return Some("image".into()); };
-            if clipboard_service::image_content_hash(path).is_err() { return Some("image".into()); }
-        }
+        ClipKind::Image if record.image_path.is_none() => return Some("image".into()),
         ClipKind::File | ClipKind::Mixed if record.file_paths.is_empty() => return Some("file".into()),
         ClipKind::Text if record.text_content.as_ref().is_none_or(|text| text.is_empty()) => return Some("text".into()),
         _ => {}
@@ -216,12 +237,28 @@ fn invalid_record_reason(record: &HistoryRecord) -> Option<String> {
     None
 }
 
+fn assert_popup_owner(window: &WebviewWindow, id: &str) -> Result<(), String> {
+    if window.label() != "main" && window.label() != format!("clipanchor-popup-{id}") {
+        return Err("Popup access denied".into());
+    }
+    Ok(())
+}
+
+fn item_for_window(window: &WebviewWindow, state: &AppState, id: &str) -> Result<Option<ClipItem>, String> {
+    let item = state.temp_items.lock().map_err(|error| error.to_string())?.get(id).cloned();
+    match item {
+        Some(item) => Ok(Some(item)),
+        None if window.label() == "main" => database::get(&state.paths, id),
+        None => Err("Popup item not found".into()),
+    }
+}
+
 fn popup_source(state: &AppState, id: &str) -> Result<Option<String>, String> {
     let mapped = state.popup_sources.lock().map_err(|error| error.to_string())?.get(id).cloned();
     if let Some(source) = mapped {
         return Ok(database::get(&state.paths, &source)?.map(|_| source));
     }
-    Ok(database::get(&state.paths, id)?.map(|record| record.id))
+    Ok(None)
 }
 
 fn favorite_popup_locked(state: &AppState, id: &str, pinned: bool) -> Result<HistoryRecord, String> {
@@ -245,19 +282,26 @@ fn favorite_popup_locked(state: &AppState, id: &str, pinned: bool) -> Result<His
 }
 
 #[tauri::command]
-pub fn toggle_popup_favorite(id: String, pinned: bool, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
+pub fn toggle_popup_favorite(id: String, pinned: bool, window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) -> Result<HistoryRecord, String> {
+    assert_popup_owner(&window, &id)?;
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
     let record = favorite_popup_locked(&state, &id, pinned)?;
-    notify_record(&app, &record, Vec::new());
+    if pinned || state.popup_sources.lock().map_err(|error| error.to_string())?.contains_key(&id) {
+        notify_record(&app, &record, Vec::new());
+    }
     Ok(record)
 }
 
 #[tauri::command]
-pub fn copy_item(id: String, state: State<'_, AppState>) -> Result<(), String> {
+// 注意字段 is_pinned 在 DB 记录中表示“收藏”，在 temp_items 弹窗缓存中表示“窗口置顶”；合并刷新时不得互相覆盖。
+// Note that is_pinned means "favorited" on DB records but "window pinned on top" in temp_items; merge refreshes must preserve both separately.
+pub fn copy_item(id: String, window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    assert_popup_owner(&window, &id)?;
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
-    let item = state.temp_items.lock().map_err(|error| error.to_string())?.get(&id).cloned();
-    let record = match item { Some(item) => item, None => database::get(&state.paths, &id)?.ok_or_else(|| "Record not found".to_string())? };
-    if let Some(path) = record.image_path.as_ref() { fs_guard::assert_resource_file(&state.paths, Path::new(path))?; }
+    let mut record = item_for_window(&window, &state, &id)?.ok_or_else(|| "Record not found".to_string())?;
+    if let Some(path) = &mut record.image_path {
+        *path = fs_guard::assert_resource_file(&state.paths, Path::new(path))?.to_string_lossy().into_owned();
+    }
     clipboard_service::copy_to_clipboard(&record)
 }
 
@@ -278,13 +322,13 @@ fn popup_payload(state: &AppState, id: &str) -> Result<PopupItemPayload, String>
 }
 
 #[tauri::command]
-pub fn get_popup_item(id: String, state: State<'_, AppState>) -> Result<PopupItemPayload, String> {
+pub fn get_popup_item(id: String, window: WebviewWindow, state: State<'_, AppState>) -> Result<PopupItemPayload, String> {
+    assert_popup_owner(&window, &id)?;
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
     popup_payload(&state, &id)
 }
 
 fn edit_popup_text_locked(state: &AppState, id: &str, text: &str) -> Result<(PopupItemPayload, resource_store::RecordUpdated), String> {
-    if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
     let event = if let Some(source) = popup_source(state, id)? {
         let outcome = database::update_text_with_merge(&state.paths, &source, text)?;
         resource_store::refresh_cached_record_locked(state, &outcome.record, &outcome.merged_ids)?;
@@ -307,7 +351,9 @@ fn edit_popup_text_locked(state: &AppState, id: &str, text: &str) -> Result<(Pop
 }
 
 #[tauri::command]
-pub fn update_popup_text(id: String, text: String, app: AppHandle, state: State<'_, AppState>) -> Result<PopupItemPayload, String> {
+pub fn update_popup_text(id: String, text: String, window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) -> Result<PopupItemPayload, String> {
+    assert_popup_owner(&window, &id)?;
+    let text = normalize_record_text(text)?;
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
     let (payload, event) = edit_popup_text_locked(&state, &id, &text)?;
     let _ = app.emit("record-updated", event);
@@ -316,20 +362,19 @@ pub fn update_popup_text(id: String, text: String, app: AppHandle, state: State<
 }
 
 #[tauri::command]
-pub fn read_image_data_url(id: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
+// 注意字段 is_pinned 在 DB 记录中表示“收藏”，在 temp_items 弹窗缓存中表示“窗口置顶”；合并刷新时不得互相覆盖。
+// Note that is_pinned means "favorited" on DB records but "window pinned on top" in temp_items; merge refreshes must preserve both separately.
+pub fn read_image_data_url(id: String, window: WebviewWindow, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    assert_popup_owner(&window, &id)?;
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
-    let image_path = if let Some(item) = state.temp_items.lock().map_err(|error| error.to_string())?.get(&id).cloned() {
-        item.image_path
-    } else {
-        database::get(&state.paths, &id)?.and_then(|record| record.image_path)
-    };
+    let image_path = item_for_window(&window, &state, &id)?.and_then(|item| item.image_path);
 
     let Some(path) = image_path else {
         return Ok(None);
     };
     let source = Path::new(&path);
     let allowed = fs_guard::assert_resource_file(&state.paths, source)?;
-    let preview_path = cached_preview_path(&allowed.to_string_lossy());
+    let preview_path = resource_store::preview_path(&allowed);
     let bytes = if preview_path.exists() {
         let preview = fs_guard::assert_resource_file(&state.paths, &preview_path)?;
         fs::read(&preview).map_err(|error| error.to_string())?
@@ -341,13 +386,6 @@ pub fn read_image_data_url(id: String, state: State<'_, AppState>) -> Result<Opt
     Ok(Some(format!("data:image/png;base64,{}", general_purpose::STANDARD.encode(bytes))))
 }
 
-fn cached_preview_path(path: &str) -> std::path::PathBuf {
-    let source = Path::new(path);
-    let parent = source.parent().unwrap_or_else(|| Path::new(""));
-    let stem = source.file_stem().and_then(|value| value.to_str()).unwrap_or("preview");
-    parent.join(format!("{}-thumb.png", stem))
-}
-
 #[derive(serde::Serialize)]
 pub struct FilePreviewPayload {
     pub name: String,
@@ -357,12 +395,9 @@ pub struct FilePreviewPayload {
 }
 
 #[tauri::command]
-pub fn read_file_previews(id: String, state: State<'_, AppState>) -> Result<Vec<FilePreviewPayload>, String> {
-    let file_paths = if let Some(item) = state.temp_items.lock().map_err(|error| error.to_string())?.get(&id).cloned() {
-        item.file_paths
-    } else {
-        database::get(&state.paths, &id)?.map(|record| record.file_paths).unwrap_or_default()
-    };
+pub fn read_file_previews(id: String, window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<FilePreviewPayload>, String> {
+    assert_popup_owner(&window, &id)?;
+    let file_paths = item_for_window(&window, &state, &id)?.map(|item| item.file_paths).unwrap_or_default();
     let mut previews = Vec::new();
     for path in file_paths.iter() {
         // 文件复制不应有人为展示上限；前端用滚动区域承载完整列表，避免用户复制大量文件时误以为内容丢失。
@@ -380,14 +415,15 @@ pub fn read_file_previews(id: String, state: State<'_, AppState>) -> Result<Vec<
 
 
 #[tauri::command]
-pub fn close_popup(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub fn close_popup(id: String, window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    assert_popup_owner(&window, &id)?;
     app_log::info(&state.paths, "popup", format!("close popup requested: {}", id));
-    resource_store::release_popup(&state, &id)?;
     popup::close_popup(&app, &id)
 }
 
 #[tauri::command]
-pub fn pin_popup(id: String, app: AppHandle) -> Result<(), String> {
+pub fn pin_popup(id: String, window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    assert_popup_owner(&window, &id)?;
     if let Some(state) = app.try_state::<AppState>() {
         app_log::info(&state.paths, "popup", format!("pin popup requested: {}", id));
         if let Ok(mut items) = state.temp_items.lock() {
@@ -402,18 +438,23 @@ pub fn pin_popup(id: String, app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn resize_popup(id: String, width: f64, height: f64, app: AppHandle) -> Result<(), String> {
+pub fn resize_popup(id: String, width: f64, height: f64, window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    assert_popup_owner(&window, &id)?;
+    if width <= 0.0 || height <= 0.0 { return Err("Popup dimensions must be positive".into()); }
     if let Some(state) = app.try_state::<AppState>() { app_log::info(&state.paths, "popup", format!("resize popup requested: {} -> {:.0}x{:.0}", id, width, height)); }
     popup::resize_popup(&app, &id, width, height)
 }
 
 #[tauri::command]
-pub fn refresh_popup_shape(id: String, app: AppHandle) -> Result<(), String> {
+pub fn refresh_popup_shape(id: String, window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    assert_popup_owner(&window, &id)?;
     popup::refresh_popup_shape(&app, &id)
 }
 
 #[tauri::command]
 pub fn save_popup_position(x: f64, y: f64, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    super::validate_popup_coordinate(x)?;
+    super::validate_popup_coordinate(y)?;
     app_log::info(&state.paths, "settings", format!("popup default position saved: {:.0},{:.0}", x, y));
     // 保存的是默认弹出锚点，不写入每个已钉住窗口的位置，避免用户拖动历史弹窗时污染默认位置。
     // Only the default popup anchor is saved, so dragging pinned popups will not pollute the preferred spawn point.
@@ -440,11 +481,11 @@ const HISTORY_CSV_HEADERS: [&str; 10] = [
     "is_pinned",
 ];
 
-fn history_format_kind(format: &str) -> &'static str {
-    if format.trim().eq_ignore_ascii_case("csv") {
-        "csv"
-    } else {
-        "json"
+fn history_format_kind(format: &str) -> Result<&'static str, String> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok("csv"),
+        "json" => Ok("json"),
+        _ => Err("Unsupported history format".into()),
     }
 }
 
@@ -456,55 +497,54 @@ fn picked_dialog_path(picked: Option<tauri_plugin_dialog::FilePath>) -> Result<O
 }
 
 #[tauri::command]
+// 系统对话框与大文件/图片校验属阻塞操作，应始终在 blocking worker 线程执行，避免占住异步运行时。
+// Native dialogs and large file/image validation block the thread and belong on a blocking worker rather than the async runtime.
 pub async fn export_history(format: String, app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let kind = history_format_kind(&format);
-    let filter_name = if kind == "csv" {
-        "ClipAnchor CSV history"
-    } else {
-        "ClipAnchor JSON history"
-    };
-    // 导出路径只来自系统保存对话框，是为了禁止前端传入任意磁盘路径并覆盖用户文件。
-    // Export paths come only from the native save dialog so the frontend cannot pass an arbitrary disk path and overwrite user files.
-    let picked = app
-        .dialog()
-        .file()
-        .set_title(filter_name)
-        .set_file_name(&format!("clipanchor-history.{}", kind))
-        .add_filter(filter_name, &[kind])
-        .blocking_save_file();
-    let Some(path) = picked_dialog_path(picked)? else {
-        return Ok(None);
-    };
-    Ok(Some(write_history_export(kind, &path, &state)?))
+    let kind = history_format_kind(&format)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter_name = if kind == "csv" { "ClipAnchor CSV history" } else { "ClipAnchor JSON history" };
+        // 导出路径只来自系统保存对话框，是为了禁止前端传入任意磁盘路径并覆盖用户文件。
+        // Export paths come only from the native save dialog so the frontend cannot pass an arbitrary disk path and overwrite user files.
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(filter_name)
+            .set_file_name(&format!("clipanchor-history.{}", kind))
+            .add_filter(filter_name, &[kind])
+            .blocking_save_file();
+        let Some(path) = picked_dialog_path(picked)? else { return Ok(None); };
+        write_history_export(kind, &path, &state).map(Some)
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
+// 系统对话框与大文件/图片校验属阻塞操作，应始终在 blocking worker 线程执行，避免占住异步运行时。
+// Native dialogs and large file/image validation block the thread and belong on a blocking worker rather than the async runtime.
 pub async fn import_history(format: String, app: AppHandle, state: State<'_, AppState>) -> Result<Option<ImportSummary>, String> {
-    let kind = history_format_kind(&format);
-    let filter_name = if kind == "csv" {
-        "ClipAnchor CSV history"
-    } else {
-        "ClipAnchor JSON history"
-    };
-    // 导入同样只接受对话框选中的文件，避免任意路径被当成历史备份读取。
-    // Import likewise accepts only a dialog-chosen file so arbitrary paths cannot be read as history backups.
-    let picked = app
-        .dialog()
-        .file()
-        .set_title(filter_name)
-        .add_filter(filter_name, &[kind])
-        .blocking_pick_file();
-    let Some(path) = picked_dialog_path(picked)? else {
-        return Ok(None);
-    };
-    Ok(Some({
-        let imported = import_history_from_file(kind, &path, &state)?;
+    let kind = history_format_kind(&format)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter_name = if kind == "csv" { "ClipAnchor CSV history" } else { "ClipAnchor JSON history" };
+        // 导入同样只接受对话框选中的文件，避免任意路径被当成历史备份读取。
+        // Import likewise accepts only a dialog-chosen file so arbitrary paths cannot be read as history backups.
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(filter_name)
+            .add_filter(filter_name, &[kind])
+            .blocking_pick_file();
+        let Some(path) = picked_dialog_path(picked)? else { return Ok(None); };
+        let mut imported = import_history_from_file(kind, &path, &state)?;
+        for (id, event) in imported.popup_updates.drain(..) {
+            let _ = app.emit_to(format!("clipanchor-popup-{id}"), "record-updated", event);
+        }
         emit_history_updated(&app);
-        imported
-    }))
+        Ok(Some(imported))
+    }).await.map_err(|error| error.to_string())?
 }
 
-fn write_history_export(format: &str, path: &Path, state: &State<'_, AppState>) -> Result<String, String> {
+fn write_history_export(format: &str, path: &Path, state: &AppState) -> Result<String, String> {
     app_log::info(&state.paths, "data", format!("history export requested: {} -> {}", format, path.display()));
     fs_guard::assert_history_export_path(path, format)?;
     let records = database::list(&state.paths, "", "all", 0)?;
@@ -552,8 +592,14 @@ fn write_csv_row(file: &mut impl Write, values: &[String]) -> Result<(), String>
     file.write_all(b"\n").map_err(|error| error.to_string())
 }
 
-#[derive(Clone, serde::Serialize, Debug)]
-pub struct ImportSummary { pub total: usize, pub added: usize, pub merged: usize }
+#[derive(Clone, serde::Serialize)]
+pub struct ImportSummary {
+    pub total: usize,
+    pub added: usize,
+    pub merged: usize,
+    #[serde(skip)]
+    popup_updates: Vec<(String, resource_store::RecordUpdated)>,
+}
 
 const MAX_IMPORT_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -566,11 +612,11 @@ fn read_history_text(path: &Path) -> Result<String, String> {
 
 fn parse_import_records(format: &str, raw: &str) -> Result<Vec<HistoryRecord>, String> {
     if format != "csv" {
-        let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|error| error.to_string())?;
+        let mut value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|error| error.to_string())?;
         if let Some(schema) = value.get("schema") {
             if schema.as_str() != Some("clipanchor.history") { return Err("Unsupported history schema".into()); }
         }
-        let records = value.get("records").cloned().unwrap_or(value);
+        let records = value.get_mut("records").map(serde_json::Value::take).unwrap_or(value);
         return serde_json::from_value(records).map_err(|error| error.to_string());
     }
     let rows = parse_csv_rows(raw.trim_start_matches('\u{feff}'))?;
@@ -620,11 +666,7 @@ fn normalize_import_record(record: &mut HistoryRecord) -> Result<(), String> {
         }
         ClipKind::Image => {
             if record.text_content.is_some() || !record.file_paths.is_empty() { return Err("Image history contains incompatible payload fields".into()); }
-            let source = record.image_path.as_deref().ok_or_else(|| "Image history payload is missing".to_string())?;
-            if !Path::new(source).is_file() { return Err("An imported image resource is missing".into()); }
-            let size = fs::metadata(source).map_err(|error| error.to_string())?.len();
-            let limit = if clipboard_service::is_raw_clipanchor_image(source) { clipboard_service::MAX_IMAGE_DECODED_BYTES as u64 + 16 } else { clipboard_service::MAX_IMAGE_FILE_BYTES };
-            if size > limit { return Err("Imported image resource exceeds the supported limit".into()); }
+            if record.image_path.is_none() { return Err("Image history payload is missing".into()); }
         }
         ClipKind::File | ClipKind::Mixed => {
             if record.file_paths.is_empty() || record.file_paths.iter().any(|path| path.trim().is_empty() || path.contains('\0')) { return Err("File history paths are missing or invalid".into()); }
@@ -652,15 +694,28 @@ fn import_history_from_file(format: &str, path: &Path, state: &AppState) -> Resu
     let mut records = parse_import_records(format, &read_history_text(path)?)?;
     fs_guard::assert_import_record_count(records.len())?;
     let _storage = state.storage_lock.lock().map_err(|error| error.to_string())?;
+    let backup_dir = fs_guard::canonicalize_existing(&state.paths, &path.with_file_name("."))?;
+    let resources = fs_guard::canonicalize_existing(&state.paths, &state.paths.resources)?;
     let mut declared_bytes = 0u64;
     let mut sources = std::collections::HashSet::new();
+    let mut image_sources = Vec::new();
     for (index, record) in records.iter_mut().enumerate() {
         // 整批预检必须指出失败记录，用户才能修复清单而不必猜测哪一条触发回滚。
         // Full-batch preflight identifies the failing record so users can repair the manifest without guessing which entry caused rollback.
         normalize_import_record(record).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
         if let Some(source) = &record.image_path {
-            let source = fs::canonicalize(source).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
-            if sources.insert(source.clone()) { declared_bytes = declared_bytes.checked_add(fs::metadata(source).map_err(|error| format!("Import record {}: {}", index + 1, error))?.len()).ok_or_else(|| format!("Import record {}: imported resource budget exceeded", index + 1))?; }
+            let source = fs::canonicalize(backup_dir.join(source)).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
+            if !fs_guard::path_is_within(&source, &backup_dir) && !fs_guard::path_is_within(&source, &resources) {
+                return Err(format!("Import record {}: image path is outside the backup and resource directories", index + 1));
+            }
+            if sources.insert(source.clone()) {
+                let metadata = fs::metadata(&source).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
+                if !metadata.is_file() { return Err(format!("Import record {}: An imported image resource is missing", index + 1)); }
+                let limit = if clipboard_service::is_raw_clipanchor_image(&source.to_string_lossy()) { clipboard_service::MAX_IMAGE_DECODED_BYTES as u64 + 16 } else { clipboard_service::MAX_IMAGE_FILE_BYTES };
+                if metadata.len() > limit { return Err(format!("Import record {}: Imported image resource exceeds the supported limit", index + 1)); }
+                declared_bytes = declared_bytes.checked_add(metadata.len()).ok_or_else(|| format!("Import record {}: imported resource budget exceeded", index + 1))?;
+            }
+            image_sources.push((index, source));
         }
     }
     if declared_bytes > MAX_IMPORT_RESOURCE_BYTES { return Err("Imported resources exceed the total byte limit".into()); }
@@ -670,18 +725,23 @@ fn import_history_from_file(format: &str, path: &Path, state: &AppState) -> Resu
     let mut prepared = HashMap::<PathBuf, (String, String, i64, String)>::new();
     let mut by_content = HashMap::<String, String>::new();
     let mut copied_bytes = 0u64;
-    for (index, record) in records.iter_mut().enumerate() {
-        let Some(source) = record.image_path.clone() else { continue; };
-        let source = fs::canonicalize(source).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
+    for (index, source) in image_sources {
+        let record = &mut records[index];
         if let Some((target, hash, bytes, summary)) = prepared.get(&source) {
             record.image_path = Some(target.clone()); record.content_hash = hash.clone(); record.bytes = *bytes; record.summary = summary.clone(); continue;
         }
-        let extension = if clipboard_service::is_raw_clipanchor_image(&source.to_string_lossy()) { "clipanchorrgba".to_string() } else { source.extension().and_then(|value| value.to_str()).unwrap_or("image").to_ascii_lowercase() };
-        let name = format!("{}.{}", Uuid::new_v4(), extension);
-        let staged = files.directory.join(&name);
+        let raw = clipboard_service::is_raw_clipanchor_image(&source.to_string_lossy());
+        let name = Uuid::new_v4().to_string();
+        let staged = files.directory.join(&name).with_extension(if raw { "clipanchorrgba" } else { "" });
         let remaining = MAX_IMPORT_RESOURCE_BYTES.saturating_sub(copied_bytes);
         let mut input = fs::File::open(&source).map_err(|error| format!("Import record {}: {}", index + 1, error))?.take(remaining + 1);
-        let mut output = fs::OpenOptions::new().create_new(true).write(true).open(&staged).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.create_new(true).write(true).open(&staged).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
         let copied = std::io::copy(&mut input, &mut output).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
         output.sync_all().map_err(|error| format!("Import record {}: {}", index + 1, error))?;
         drop(output);
@@ -692,7 +752,20 @@ fn import_history_from_file(format: &str, path: &Path, state: &AppState) -> Resu
         let byte_count = bytes.len() as i64;
         let summary = format!("Image · {} × {}", width, height);
         let target = if let Some(existing) = by_content.get(&hash) { existing.clone() } else {
-            let destination = state.paths.resources.join(&name);
+            let extension = if raw {
+                "clipanchorrgba"
+            } else {
+                let reader = image::ImageReader::open(&staged).and_then(|reader| reader.with_guessed_format())
+                    .map_err(|error| format!("Import record {}: {}", index + 1, error))?;
+                match reader.format() {
+                    Some(image::ImageFormat::Png) => "png",
+                    Some(image::ImageFormat::Jpeg) => "jpg",
+                    Some(image::ImageFormat::Bmp) => "bmp",
+                    Some(image::ImageFormat::Tiff) => "tiff",
+                    _ => return Err(format!("Import record {}: unsupported image format", index + 1)),
+                }
+            };
+            let destination = state.paths.resources.join(&name).with_extension(extension);
             fs::rename(&staged, &destination).map_err(|error| format!("Import record {}: {}", index + 1, error))?;
             files.published.push(destination.clone());
             let target = destination.to_string_lossy().to_string();
@@ -706,12 +779,22 @@ fn import_history_from_file(format: &str, path: &Path, state: &AppState) -> Resu
     let outcomes = database::import_batch(&state.paths, &records)?;
     files.committed = true;
     let mut inserted = 0usize;
+    let mut changed = HashMap::<String, Vec<String>>::new();
     for outcome in outcomes {
         if !outcome.was_duplicate { inserted += 1; }
         resource_store::refresh_cached_record_locked(state, &outcome.record, &outcome.merged_ids)?;
+        if outcome.was_duplicate {
+            changed.entry(outcome.record.id).or_default().extend(outcome.merged_ids);
+        }
     }
+    let popup_updates = state.popup_sources.lock().map_err(|error| error.to_string())?.iter().filter_map(|(id, source)| {
+        let merged_ids = changed.get(source)?;
+        Some((id.clone(), resource_store::RecordUpdated {
+            source_record_id: source.clone(), merged_ids: merged_ids.clone(), deleted_ids: Vec::new(),
+        }))
+    }).collect();
     if let Err(error) = resource_store::cleanup_unreferenced_locked(state) { app_log::warn(&state.paths, "resources", error); }
-    Ok(ImportSummary { total: records.len(), added: inserted, merged: records.len() - inserted })
+    Ok(ImportSummary { total: records.len(), added: inserted, merged: records.len() - inserted, popup_updates })
 }
 
 fn kind_to_export_value(kind: &ClipKind) -> &'static str {
@@ -758,6 +841,8 @@ fn csv_bool(value: &str) -> bool {
     matches!(value.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "y")
 }
 
+// 为保证 CSV 导出和重导入逐字保真，不添加公式防护前缀。电子表格可能将不可信内容解释为公式，请按纯文本导入。
+// CSV export omits formula protection prefixes to preserve text verbatim on reimport. Spreadsheets may treat untrusted content as formulas, so import it as plain text.
 fn csv_escape(value: &str) -> String {
     if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
         format!("\"{}\"", value.replace('"', "\"\""))

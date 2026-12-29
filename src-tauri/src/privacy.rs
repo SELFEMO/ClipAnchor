@@ -1,5 +1,7 @@
 use crate::models::{AppSettings, ClipItem, ClipKind};
 
+// 仅依据 privacy_filter_mode（off/light）决定过滤级别，忽略遗留布尔字段 privacy_mode；未知值默认按 light 拦截以防漏放。
+// Only privacy_filter_mode (off/light) controls filtering (legacy boolean privacy_mode is ignored); unknown values fail closed to light.
 pub(crate) fn should_filter_sensitive(settings: &AppSettings, item: &ClipItem) -> bool {
     match settings.privacy_filter_mode.as_str() {
         "off" => false,
@@ -8,11 +10,16 @@ pub(crate) fn should_filter_sensitive(settings: &AppSettings, item: &ClipItem) -
     }
 }
 
+// 轻量模式不对图片做 OCR；File/Mixed 基于路径关键词并同步检查 Mixed 的附加文本。
+// Light mode does not OCR images; File/Mixed inspect path markers and also scan accompanying text on Mixed items.
 fn item_looks_sensitive_light(item: &ClipItem) -> bool {
     match item.kind {
         ClipKind::Text => item.text_content.as_deref().map(text_looks_sensitive).unwrap_or(false),
         ClipKind::Image => false,
-        ClipKind::File | ClipKind::Mixed => item.file_paths.iter().any(|path| file_path_looks_sensitive(path)),
+        ClipKind::File | ClipKind::Mixed => {
+            item.file_paths.iter().any(|path| file_path_looks_sensitive(path))
+                || (matches!(item.kind, ClipKind::Mixed) && item.text_content.as_deref().is_some_and(text_looks_sensitive))
+        }
     }
 }
 
@@ -21,21 +28,17 @@ pub(crate) fn text_looks_sensitive(text: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if contains_private_key_block(trimmed) {
-        return true;
-    }
-
-    let char_len = trimmed.chars().count();
-    let line_count = trimmed.lines().count();
-    if char_len > 280 || line_count > 6 {
-        // 长文本最容易被隐私启发式误伤；这里只保留明确密钥赋值，避免普通文章、代码片段或日志被静默丢弃。
-        // Long text is where privacy heuristics most often false-positive, so only explicit secret assignments are blocked instead of silently dropping prose, code, or logs.
-        return trimmed.lines().any(line_has_explicit_secret_assignment);
-    }
-
     let lower = trimmed.to_lowercase();
-    if has_high_confidence_sensitive_marker(trimmed, &lower) || looks_like_long_secret(trimmed) {
+    if lower.contains("-----begin") && lower.contains("private key") {
         return true;
+    }
+
+    let short = trimmed.chars().nth(280).is_none() && trimmed.lines().nth(6).is_none();
+    if has_high_confidence_sensitive_marker(trimmed, &lower, short) || looks_like_long_secret(trimmed, short) {
+        return true;
+    }
+    if !short {
+        return false;
     }
 
     if looks_like_credit_card(trimmed)
@@ -48,18 +51,17 @@ pub(crate) fn text_looks_sensitive(text: &str) -> bool {
     false
 }
 
-fn contains_private_key_block(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.contains("-----begin") && lower.contains("private key")
-}
-
-fn has_high_confidence_sensitive_marker(text: &str, lower: &str) -> bool {
+fn has_high_confidence_sensitive_marker(text: &str, lower: &str, short: bool) -> bool {
+    let headers = ["ssh-rsa", "bearer ", "authorization:", "set-cookie", "cookie:"];
+    if headers.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
     let direct_markers = [
-        "private key", "-----begin", "ssh-rsa", "bearer ", "authorization:", "set-cookie",
+        "private key", "-----begin",
         "client_secret", "refresh_token", "api_key", "apikey", "access_key",
         "验证码", "校验码", "动态码",
     ];
-    if direct_markers.iter().any(|marker| lower.contains(marker)) {
+    if short && direct_markers.iter().any(|marker| lower.contains(marker)) {
         return true;
     }
 
@@ -68,12 +70,13 @@ fn has_high_confidence_sensitive_marker(text: &str, lower: &str) -> bool {
 
 fn line_has_explicit_secret_assignment(line: &str) -> bool {
     let line = line.trim();
-    if line.is_empty() || line.chars().count() > 260 {
+    if line.is_empty() {
         return false;
     }
     let lower = line.to_lowercase();
     let assignment_markers = [
         "password", "passwd", "pwd", "secret", "token", "密钥", "密码", "令牌", "私钥", "身份证", "银行卡",
+        "api_key", "apikey", "access_key", "authorization", "bearer", "cookie",
     ];
     if !assignment_markers.iter().any(|marker| lower.contains(marker)) {
         return false;
@@ -84,12 +87,9 @@ fn line_has_explicit_secret_assignment(line: &str) -> bool {
         return false;
     };
     let value = value.trim().trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | ',' | ';'));
-    if value.is_empty() || value.contains(' ') || value.chars().count() < 4 {
-        return false;
-    }
     // 赋值语境下短密码也可能敏感；但仍要求是紧凑值，避免“Password: enter your password”这类说明文本被过滤。
     // Short passwords can be sensitive in assignment context, but the value must be compact so explanatory text is not filtered.
-    value.chars().count() >= 8 || token_looks_like_secret(value)
+    !value.contains(' ') && value.chars().nth(7).is_some()
 }
 
 fn looks_like_phone_number(text: &str) -> bool {
@@ -146,7 +146,14 @@ fn looks_like_china_identity_number(text: &str) -> bool {
 
 fn file_path_looks_sensitive(path: &str) -> bool {
     let lower = path.to_lowercase();
-    ["password", "secret", "token", "key", "credential", "private", "密码", "密钥", "凭证", "私密"]
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or_default();
+    if matches!(name, ".env" | "id_rsa" | "authorized_keys" | ".npmrc" | ".netrc")
+        || [".pem", ".p12", ".pfx", ".kdbx"].iter().any(|ext| name.ends_with(ext))
+        || name.split(|ch: char| !ch.is_alphanumeric()).any(|part| part == "key")
+    {
+        return true;
+    }
+    ["password", "secret", "token", "credential", "private", "密码", "密钥", "凭证", "私密"]
         .iter()
         .any(|marker| lower.contains(marker))
 }
@@ -173,23 +180,26 @@ fn looks_like_credit_card(text: &str) -> bool {
         sum += value;
         double_digit = !double_digit;
     }
-    sum % 10 == 0
+    sum != 0 && sum % 10 == 0
 }
 
-fn looks_like_long_secret(text: &str) -> bool {
-    text.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ',' | ';'))
-        .any(token_looks_like_secret)
+fn looks_like_long_secret(text: &str, allow_generic: bool) -> bool {
+    text.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ',' | ';' | '=' | ':' | '：'))
+        .any(|token| token_looks_like_secret(token, allow_generic))
 }
 
-fn token_looks_like_secret(raw: &str) -> bool {
+fn token_looks_like_secret(raw: &str, allow_generic: bool) -> bool {
     let token = raw.trim_matches(|ch: char| matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'));
     let len = token.len();
-    if !(32..=240).contains(&len) || token.contains('\\') || token.contains('/') || token.contains(':') {
+    if len < 20 || token.contains('\\') || token.contains('/') {
         return false;
     }
     let lower = token.to_ascii_lowercase();
-    let known_prefixes = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "akia"];
-    if known_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
+    if len == 20 && lower.starts_with("akia") && token.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
+        return true;
+    }
+    let known_prefixes = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-"];
+    if len >= 32 && known_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
         return true;
     }
     if token.matches('.').count() == 2 {
@@ -198,7 +208,9 @@ fn token_looks_like_secret(raw: &str) -> bool {
             return true;
         }
     }
-    if !token.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')) {
+    if !allow_generic || !(32..=240).contains(&len)
+        || !token.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
         return false;
     }
     let has_upper = token.chars().any(|ch| ch.is_ascii_uppercase());

@@ -1,3 +1,5 @@
+/* 默认深色主题设计变量：定义颜色、边框、阴影、等宽字体栈与窗口外圆角。
+   Default dark theme design tokens: colors, borders, shadows, monospace stack, and outer window radius. */
 :root {
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color-scheme: dark;
@@ -18,6 +20,7 @@
   --panel: rgba(18, 21, 27, .86);
   --panel-solid: #12151b;
   --panel-soft: rgba(255, 255, 255, .035);
+  --surface-soft: var(--panel-soft);
   --surface: rgba(255, 255, 255, .055);
   --surface-hover: rgba(255, 255, 255, .082);
   --line: rgba(255, 255, 255, .10);
@@ -29,9 +32,12 @@
   --shadow: rgba(0, 0, 0, .36);
   --scroll-thumb: rgba(49, 159, 255, .58);
   --mono: "SFMono-Regular", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-  --window-radius: 30px;
+  --window-radius: var(--popup-window-radius, 30px);
+  --popup-window-radius: 30px;
 }
 
+/* 全局基础重置：保持根画布透明以支持原生圆角透明窗口，并统一表单与快捷键标签样式。
+   Global base reset: keep root surfaces transparent for rounded native windows and normalize form/kbd elements. */
 * { box-sizing: border-box; }
 html, body, #root { width: 100%; height: 100%; min-height: 100%; overflow: hidden; background: transparent; }
 body {
@@ -61,8 +67,11 @@ kbd {
   line-height: 1;
 }
 
+/* 浅色主题变量覆写：调整语义前景色、分层底色、描边与滚动条滑块对比度。
+   Light theme token overrides: adjust semantic foregrounds, layered surfaces, borders, and scrollbar contrast. */
 .theme-light {
-  --danger-fg: #B3263C;
+  --coral: #B3263C;
+  --danger-fg: var(--coral);
   --info-fg: #155AA8;
   --success-fg: #176A50;
   --warning-bg: #FFF8ED;
@@ -76,6 +85,7 @@ kbd {
   --panel: rgba(255, 255, 255, .88);
   --panel-solid: #ffffff;
   --panel-soft: rgba(8, 14, 24, .035);
+  --surface-soft: var(--panel-soft);
   --surface: rgba(8, 14, 24, .045);
   --surface-hover: rgba(8, 14, 24, .075);
   --line: rgba(8, 14, 24, .10);
@@ -93,9 +103,9 @@ kbd {
 /* Transparent native windows need the app shell itself to own the outer radius; otherwise the WebView still paints a square surface. */
 .app-shell {
   --modal-backdrop: color-mix(in srgb, var(--bg) 72%, transparent);
-  --ui-body: max(12px, calc(14px * var(--ui-scale)));
-  --ui-small: max(11px, calc(12px * var(--ui-scale)));
-  --ui-heading: max(14px, calc(16px * var(--ui-scale)));
+  --ui-body: max(12px, calc(14px * var(--ui-scale, 1)));
+  --ui-small: max(11px, calc(12px * var(--ui-scale, 1)));
+  --ui-heading: max(14px, calc(16px * var(--ui-scale, 1)));
   min-height: 100vh;
   height: 100vh;
   display: grid;
@@ -117,6 +127,8 @@ kbd {
     radial-gradient(circle at 82% 78%, rgba(244,169,170,.075), transparent 24%) center / 140% 140% no-repeat,
     var(--window-base);
 }
+/* 主应用双栏骨架、左侧导航栏、服务状态卡与通用按钮/悬停滚动条样式。
+   Main two-column shell, sidebar navigation, service status card, shared buttons, and hover scrollbars. */
 .codex-frame {
   font-size: var(--ui-body);
   min-height: 0;
@@ -348,6 +360,8 @@ h1 {
   overflow: auto;
   padding: 14px;
 }
+/* 剪贴板历史列表主视图：顶部统计、搜索与类型筛选栏、分组记录卡片及空态占位。
+   Clipboard history view: hero metrics, search/filter toolbar, grouped clip items, and empty state. */
 .clipboard-pane { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
 .clipboard-hero {
   display: grid;
@@ -452,7 +466,6 @@ h1 {
 .history-item.favorite:hover { border-color: rgba(49, 159, 255, .50); }
 .compact-history-item.keyboard-active { outline: 2px solid var(--blue); outline-offset: 1px; }
 .select-dot { display: grid; place-items: center; }
-.select-dot input { display: none; }
 .select-dot span {
   width: 15px;
   height: 15px;
@@ -494,10 +507,12 @@ h1 {
 }
 .empty-state strong { color: var(--text-strong); }
 
+/* 应用内模态遮罩与文本记录编辑器弹窗布局。
+   In-app modal backdrop and text record editor dialog layout. */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 100;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -562,6 +577,8 @@ h1 {
 }
 .modal-actions button { min-height: 42px; }
 
+/* 设置页双栏卡片、自定义开关、表单控件与冷启动加载/错误兜底页。
+   Settings two-column cards, custom toggle switches, form controls, and cold-boot loading/error screen. */
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -682,6 +699,8 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
 .boot-orbit { position: relative; width: 78px; height: 78px; display: grid; place-items: center; }
 .boot-orbit span { position: absolute; inset: 0; border-radius: 18px; background: linear-gradient(135deg, var(--blue), var(--coral)); filter: blur(12px); opacity: .55; animation: float 3s ease-in-out infinite; }
 
+/* 独立弹窗窗口基础样式：透明宿主、置顶态描边与悬停显现的操作条。
+   Standalone popup window base styles: transparent host, pinned outline, and hover-revealed action bar. */
 .clipanchor-popup-root,
 .clipanchor-popup-body,
 .clipanchor-popup-body #root,
@@ -1084,7 +1103,8 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
 }
 
 
-/* Safe in-window position map: no extra WebView, no fullscreen overlay, no desktop capture. */
+/* 窗口内安全弹窗位置映射画布：无需额外 WebView、全屏遮罩或桌面截屏即可直观拖拽定位。
+   Safe in-window popup position map: drag to position without extra WebViews, fullscreen overlays, or desktop capture. */
 .position-card {
   min-height: 420px;
 }
@@ -1482,7 +1502,7 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
 }
 
 .danger.strong {
-  color: var(--coral);
+  color: var(--danger-fg);
   border-color: rgba(244, 169, 170, .34);
   background: rgba(244, 169, 170, .07);
   box-shadow: none;
@@ -1607,7 +1627,7 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
 .delay-card input::-webkit-slider-runnable-track {
   height: 5px;
   border-radius: 5px;
-  background: linear-gradient(to right, var(--blue) var(--progress), var(--line-strong) var(--progress));
+  background: linear-gradient(to right, var(--blue) var(--progress, 0%), var(--line-strong) var(--progress, 0%));
 }
 .delay-card input::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -1735,7 +1755,7 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
   padding: 12px;
 }
 .market-history-item .record-main { gap: 3px; }
-.market-history-item .record-main span { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: 12px; font-family: var(--font); }
+.market-history-item .record-main span { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
 .market-history-item .record-main small { color: var(--muted); opacity: .72; font-family: var(--mono); font-size: 10px; }
 .file-thumb-stack { width: 58px; height: 48px; border-radius: 14px; }
 .file-thumb-stack {
@@ -1781,13 +1801,12 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--muted);
-  font-family: var(--font);
   font-size: var(--ui-small);
 }
 .compact-history-item .record-main small {
   color: var(--muted);
   font-family: var(--mono);
-  font-size: max(11px, calc(11px * var(--ui-scale)));
+  font-size: max(11px, calc(11px * var(--ui-scale, 1)));
   overflow-wrap: anywhere;
 }
 .file-kind-thumb {
@@ -1871,7 +1890,8 @@ input[type="range"] { min-height: auto; padding: 0; accent-color: var(--blue); }
   .compact-history-toolbar { grid-template-columns: 1fr; }
 }
 
-/* Native shell refinements */
+/* 自绘标题栏与窗口控制按钮：macOS 左侧预留交通灯拖拽区，控制按钮禁用 -webkit-app-region 拖拽继承。
+   Custom titlebar and window controls: reserves macOS traffic-light drag space and blocks drag inheritance on buttons. */
 .native-titlebar {
   display: flex;
   align-items: center;
@@ -2013,7 +2033,7 @@ h1 { font-size: clamp(26px, 3vw, 38px); }
   border-radius: 18px;
   border: 1px solid var(--line-strong);
   background: var(--panel-solid);
-  z-index: 5;
+  z-index: 50;
 }
 .popup-editor-overlay textarea {
   width: 100%;
@@ -2082,6 +2102,8 @@ h1 { font-size: clamp(26px, 3vw, 38px); }
   margin-left: auto;
 }
 
+/* 设置页局部冷色调色板：通过父容器 :has() 与局部变量将设置面板与历史列表做视觉分区。
+   Settings-scoped cool palette: visually separates Settings from History via parent :has() and local token overrides. */
 .content-surface:has(> .settings-scroll) {
   --bg: #091629;
   background: var(--bg);
@@ -2804,7 +2826,6 @@ h1 {
   border: 1px solid color-mix(in srgb, var(--line-strong) 84%, transparent) !important;
   background: color-mix(in srgb, var(--panel-solid) 96%, transparent) !important;
   box-shadow: -18px 0 46px color-mix(in srgb, #000 24%, transparent), inset 0 1px 0 color-mix(in srgb, #fff 10%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(145%);
 }
 .theme-light .popup-unpin-confirm {
   background: rgba(255, 255, 255, .96) !important;
@@ -2899,7 +2920,6 @@ h1 {
   color: var(--text) !important;
   background: color-mix(in srgb, var(--panel-solid) 97%, transparent) !important;
   box-shadow: -18px 18px 46px color-mix(in srgb, #000 22%, transparent), inset 0 1px 0 color-mix(in srgb, #fff 10%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(145%);
   opacity: 0 !important;
   transform: translate3d(18px, 0, 0) scale(.985) !important;
   pointer-events: none !important;
@@ -3041,7 +3061,6 @@ h1 {
   color: var(--text) !important;
   background: color-mix(in srgb, var(--panel-solid) 98%, transparent) !important;
   box-shadow: -14px 14px 36px color-mix(in srgb, #000 20%, transparent), inset 0 1px 0 color-mix(in srgb, #fff 10%, transparent) !important;
-  backdrop-filter: blur(14px) saturate(130%);
   opacity: 0 !important;
   transform: translate3d(14px, 0, 0) scale(.99) !important;
   pointer-events: none !important;
@@ -3349,7 +3368,6 @@ h1 {
   background: color-mix(in srgb, var(--panel-solid) 88%, var(--surface) 12%) !important;
   border-color: color-mix(in srgb, var(--line-strong) 78%, transparent) !important;
   box-shadow: 0 4px 12px rgba(0, 0, 0, .14), inset 0 1px 0 rgba(255, 255, 255, .1) !important;
-  backdrop-filter: blur(12px) saturate(125%);
 }
 .theme-light.clipanchor-popup-body .popup-actions button,
 .clipanchor-popup-body .theme-light .popup-actions button {
@@ -4582,6 +4600,8 @@ h1 {
   }
 }
 
+/* 应用内更新进度与版本元数据弹窗卡片及次级按钮样式。
+   In-app update progress, release metadata dialog card, and secondary button styles. */
 .update-status-card {
   width: min(560px, calc(100vw - 42px));
   max-height: min(680px, calc(100vh - 48px));
@@ -4831,8 +4851,16 @@ h1 {
 .motion-elegant .pill-action::after,
 .motion-elegant .pin-button::after,
 .boot-orbit span,
-.update-placeholder-icon.is-spinning {
+.update-placeholder-icon.is-spinning svg {
   animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #root *, #root *::before, #root *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* GPU 负载优化：主面板使用不透明分层背景代替 backdrop-filter，避免 Linux/透明窗口组合下出现异常高 GPU 占用。 */
@@ -4847,10 +4875,6 @@ h1 {
 /* Final Windows main-window radius sync. */
 /* 主窗口改为透明 WebView + 单层 CSS 圆角，是为了保留弹窗现有圆角，同时避免 Windows Region 裁剪主窗口时产生直线残边。 */
 /* The main window uses a transparent WebView plus one CSS radius so existing popup corners are preserved while Windows Region artifacts on the main UI are avoided. */
-:root {
-  --window-radius: var(--popup-window-radius, 30px);
-  --popup-window-radius: 30px;
-}
 body:not(.clipanchor-popup-body) #root {
   width: 100vw;
   height: 100vh;
@@ -6108,8 +6132,11 @@ body:not(.clipanchor-popup-body) .codex-shell.app-shell.window-maximized {
   text-align: left !important;
 }
 
-.language-pack-select:focus-visible {
-  outline: none !important;
+:focus-visible,
+.language-pack-select:focus-visible,
+.select-dot input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .language-pack-check {
@@ -6864,8 +6891,8 @@ body:not(.clipanchor-popup-body) .codex-shell.app-shell.window-maximized {
   }
 }
 
-/* Language-service layout hard reset.
-   These unique selectors intentionally bypass all legacy provider/API-key grid rules. */
+/* 翻译服务配置面板：使用独立 BEM 类名彻底隔离历史布局规则，并通过容器查询适配长译文标签。
+   Translation service panel: uses isolated BEM classes to bypass legacy grids and container queries for verbose locales. */
 .translation-service-panel {
   container: translation-service / inline-size;
   display: block;
@@ -7147,6 +7174,7 @@ body:not(.clipanchor-popup-body) .soft-modal-card {
   transform: translateY(0);
 }
 
+.select-dot input,
 .visually-hidden {
   position: absolute !important;
   width: 1px !important;
@@ -7194,6 +7222,8 @@ body:not(.clipanchor-popup-body) .soft-modal-card {
 }
 .clipboard-pane > .runtime-warning { margin-inline: 0; }
 
+/* 快捷键入（Quick Entry）片段管理页（含拖拽排序指示线）与独立候选浮窗样式。
+   Quick Entry snippet management page (with drag-reorder drop indicators) and standalone picker popup styles. */
 .quick-entry-preference {
   margin-top: 12px;
   padding-block: 12px;
@@ -7377,6 +7407,8 @@ body:not(.clipanchor-popup-body) .soft-modal-card {
   text-align: center;
 }
 
+/* macOS 权限授权引导置顶窗口：包含授权状态徽章、图标拖拽授权区与底部操作栏。
+   macOS permission onboarding window: includes grant status badge, drag-to-authorize drop zone, and footer actions. */
 .access-guide {
   height: 100vh;
   display: flex;

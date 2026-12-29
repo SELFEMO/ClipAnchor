@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { CornerDownLeft, TextCursorInput } from 'lucide-react';
 import { api } from '../api.js';
@@ -21,6 +21,8 @@ export default function QuickEntryWindow() {
   const theme = resolveThemeClass(panel || {}, prefersDark);
   useDocumentThemeSync(theme);
 
+  // 先订阅后端键盘导航事件再拉取面板快照；默认选中项按配置偏移到快捷短语区或回退首条最近剪贴板。
+  // Subscribe to backend keyboard navigation events before fetching the panel snapshot; default selection offsets into snippets per setting or falls back to the first recent clip.
   useEffect(() => {
     let active = true;
     let unlisten;
@@ -41,7 +43,7 @@ export default function QuickEntryWindow() {
       setFeedback(snapshot.feedback);
       setPanel(snapshot);
     }).catch(() => {
-      if (active) void api.cancelQuickEntry();
+      if (active) void finish();
     });
     return () => {
       active = false;
@@ -50,22 +52,30 @@ export default function QuickEntryWindow() {
   }, []);
 
   const items = panel ? [...panel.recent, ...panel.entries] : [];
+  const t = useMemo(() => {
+    if (!panel) return null;
+    const code = panel.locale === 'auto' ? detectSystemLanguageCode() : panel.locale;
+    return createTranslator(code, panel.messages ? [{ code, messages: panel.messages }] : []);
+  }, [panel]);
 
   async function finish(item) {
-    if (committing.current) return;
+    if (committing.current && !feedback) return;
     committing.current = true;
-    if (!item) {
-      await api.cancelQuickEntry();
-      return;
+    try {
+      if (!item) {
+        await api.cancelQuickEntry();
+        return;
+      }
+      const result = await api.selectQuickEntry(item.id);
+      if (!result.pasted && navigate.current) setFeedback(result.message);
+    } catch {
+      committing.current = false;
     }
-    const result = await api.selectQuickEntry(item.id);
-    if (!result.pasted) setFeedback(result.message);
   }
 
   function handleKey(key) {
-    if (committing.current || feedback) return;
     if (key === 'Escape') return void finish();
-    if (!items.length) return;
+    if (committing.current || feedback || !items.length) return;
     if (key === 'Enter') return void finish(items[selectedIndex.current]);
     const step = key === 'ArrowDown' ? 1 : -1;
     selectedIndex.current = Math.max(0, Math.min(items.length - 1, selectedIndex.current + step));
@@ -74,10 +84,11 @@ export default function QuickEntryWindow() {
 
   useLayoutEffect(() => {
     navigate.current = handleKey;
+    return () => { navigate.current = null; };
   });
 
   useLayoutEffect(() => {
-    if (panel && !panel.non_activating && !feedback) (list.current || shell.current).focus({ preventScroll: true });
+    if (panel && !panel.non_activating) (list.current || shell.current).focus({ preventScroll: true });
   }, [panel, feedback]);
 
   useLayoutEffect(() => {
@@ -87,7 +98,6 @@ export default function QuickEntryWindow() {
   }, [panel, selected]);
 
   if (!panel) return null;
-  const t = createTranslator(panel.locale, panel.messages ? [{ code: panel.locale, messages: panel.messages }] : []);
 
   return (
     <main ref={shell} className={`quick-entry-window ${theme}`} tabIndex={-1}
@@ -112,7 +122,7 @@ export default function QuickEntryWindow() {
                   const lines = item.text.split(/\r\n?|\n/);
                   const first = lines.find((line) => line.trim());
                   return (
-                    <button key={item.id} id={`choice-${index}`} role="option" aria-selected={selected === index}
+                    <button key={index < panel.recent.length ? `recent-${item.id}` : `entry-${item.id}`} id={`choice-${index}`} role="option" aria-selected={selected === index}
                       tabIndex={-1} onMouseDown={(event) => event.preventDefault()} onClick={() => finish(item)}>
                       <span className="quick-entry-source">
                         {index < panel.recent.length ? t('quickEntryRecent') : String(item.position).padStart(2, '0')}

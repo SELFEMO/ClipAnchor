@@ -1,3 +1,5 @@
+// SQLite 持久化层：负责剪贴板历史记录、收藏去重合并与快捷输入条目的事务读写。
+// SQLite persistence layer for clipboard history records, deduplication merges, and Quick Entry items.
 use crate::{clipboard_service, models::{ClipItem, ClipKind, ClipRecord, HistoryRecord}, paths::DataPaths};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -20,14 +22,23 @@ pub struct CaptureSaveOutcome {
     pub merged_ids: Vec<String>,
 }
 
+// 打开剪贴板数据库并配置 5 秒忙等待超时，减少短时并发锁冲突。
+// Opens the SQLite database with a 5-second busy timeout to tolerate brief lock contention.
 fn conn(paths: &DataPaths) -> Result<Connection, String> {
     let db = Connection::open(&paths.database).map_err(|error| error.to_string())?;
     db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|error| error.to_string())?;
     Ok(db)
 }
 
+// 初始化表结构与列迁移、回填内容哈希，并在事务内完成剪贴板捕获去重合并与批量导入。
+// Initializes tables and column migrations, backfills content hashes, and executes transactional dedup merges and batch imports.
 pub fn init(paths: &DataPaths) -> Result<(), String> {
     let mut connection = conn(paths)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.database, std::fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())?;
+    }
     let db = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
     // 先迁移列再建索引，并一次提交，避免旧库在缺列处中断而无法升级。
     // Columns must migrate before indexes in one transaction so older databases cannot get stuck on missing columns.
@@ -60,6 +71,8 @@ pub fn init(paths: &DataPaths) -> Result<(), String> {
     db.commit().map_err(|error| error.to_string())
 }
 
+// 按旧库实际缺失的列补齐收藏与哈希字段，保留已有历史。
+// Adds only missing favorite and hash columns to preserve existing history.
 fn ensure_columns(db: &Connection) -> Result<(), String> {
     let mut stmt = db.prepare("PRAGMA table_info(records)").map_err(|error| error.to_string())?;
     let columns = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|error| error.to_string())?;
@@ -86,6 +99,8 @@ fn ensure_columns(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+// 写入和查重共用相同的数据库类型标识。
+// Writes and duplicate lookups use the same database kind identifiers.
 fn kind_to_string(kind: &ClipKind) -> &'static str {
     match kind {
         ClipKind::Text => "text",
@@ -104,6 +119,10 @@ fn string_to_kind(value: String) -> ClipKind {
     }
 }
 
+// 让缺少哈希或仍使用旧图片指纹的记录参与后续查重。
+// Makes records with missing hashes or legacy image fingerprints eligible for later deduplication.
+// 回填沿用存量记录的 FNV-1a 指纹规则，仅用于本地去重，不能用于安全或完整性验证。
+// Backfill preserves the existing FNV-1a format for local deduplication only. Never use it for security or integrity checks.
 fn backfill_content_hash(db: &Connection) -> Result<(), String> {
     // 仅重算旧式图片指纹，避免每次启动都解码已经迁移过的大量图片。
     // Recompute only legacy image fingerprints so startup does not repeatedly decode all migrated images.
@@ -146,6 +165,8 @@ fn hash_existing_record(kind: &str, text_content: Option<String>, image_path: Op
     }
 }
 
+// 在查重前取得写事务，避免并发捕获分别插入相同内容。
+// Acquires a write transaction before matching so concurrent captures cannot both insert the same content.
 pub fn insert_or_refresh(paths: &DataPaths, item: &ClipItem) -> Result<CaptureSaveOutcome, String> {
     let mut connection = conn(paths)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
@@ -161,6 +182,8 @@ fn matching_records(db: &Connection, item: &ClipItem) -> Result<Vec<HistoryRecor
     rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
+// 在调用方事务内合并重复记录，并返回提交后可核查回收的旧资源。
+// Merges duplicates in the caller’s transaction and returns retired resources for cleanup checks after commit.
 fn save_in_transaction(db: &Connection, item: &ClipItem, preserve_id: bool) -> Result<CaptureSaveOutcome, String> {
     let duplicates = matching_records(db, item)?;
     let mut saved = item.clone();
@@ -172,11 +195,19 @@ fn save_in_transaction(db: &Connection, item: &ClipItem, preserve_id: bool) -> R
         if let Some(existing) = duplicates.first() { saved.id = existing.id.clone(); }
     }
     if let Some(existing) = get_on(db, &saved.id)? { retired.push(existing); }
+    if saved.kind == ClipKind::Image {
+        if let Some(existing) = duplicates.iter().find(|record| {
+            record.image_path.as_ref().is_some_and(|path| std::path::Path::new(path).is_file())
+        }) {
+            if item.image_path.is_some() && item.image_path != existing.image_path {
+                retired.push(item.clone());
+            }
+            saved.image_path = existing.image_path.clone();
+            saved.bytes = existing.bytes;
+        }
+    }
     for duplicate in &duplicates {
         saved.is_pinned |= duplicate.is_pinned;
-        if saved.kind == ClipKind::Image && duplicate.image_path.as_ref().is_some_and(|path| std::path::Path::new(path).is_file()) {
-            saved.image_path = duplicate.image_path.clone();
-        }
         if duplicate.id != saved.id {
             db.execute("DELETE FROM records WHERE id = ?1", params![duplicate.id]).map_err(|error| error.to_string())?;
             merged_ids.push(duplicate.id.clone());
@@ -189,6 +220,8 @@ fn save_in_transaction(db: &Connection, item: &ClipItem, preserve_id: bool) -> R
     Ok(CaptureSaveOutcome { record: saved, was_duplicate: !duplicates.is_empty(), retired, merged_ids })
 }
 
+// 保留被编辑记录的 ID，将改文与去重合并作为一次事务提交。
+// Preserves the edited record ID and commits the text change and duplicate merge together.
 pub fn update_text_with_merge(paths: &DataPaths, id: &str, text: &str) -> Result<CaptureSaveOutcome, String> {
     let mut connection = conn(paths)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
@@ -204,6 +237,8 @@ pub fn update_text_with_merge(paths: &DataPaths, id: &str, text: &str) -> Result
     Ok(outcome)
 }
 
+// 整批记录共用一个事务，避免导入失败时只写入部分历史。
+// Uses one transaction for the batch so a failed import cannot leave partial history.
 pub fn import_batch(paths: &DataPaths, items: &[ClipItem]) -> Result<Vec<CaptureSaveOutcome>, String> {
     let mut connection = conn(paths)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
@@ -212,8 +247,10 @@ pub fn import_batch(paths: &DataPaths, items: &[ClipItem]) -> Result<Vec<Capture
         let mut incoming = item.clone();
         // 导入的外部 ID 不是覆盖本机记录的授权；同内容合并，不同内容碰撞时分配新身份。
         // An imported ID does not authorize overwriting local content; equal content merges and differing collisions receive a new identity.
-        if let Some(existing) = get_on(&tx, &incoming.id)? {
-            if existing.kind != incoming.kind || existing.content_hash != incoming.content_hash { incoming.id = uuid::Uuid::new_v4().to_string(); }
+        if incoming.content_hash.is_empty() || get_on(&tx, &incoming.id)?.is_some_and(|existing| {
+            existing.kind != incoming.kind || existing.content_hash != incoming.content_hash
+        }) {
+            incoming.id = uuid::Uuid::new_v4().to_string();
         }
         outcomes.push(save_in_transaction(&tx, &incoming, false)?);
     }
@@ -228,6 +265,8 @@ pub fn image_paths(paths: &DataPaths) -> Result<Vec<String>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
 }
 
+// 按收藏、类型与关键字检索历史，并通过递归 CTE 提取文件基名进行匹配。
+// Queries history by favorite/kind/keyword, extracting file basenames via a recursive CTE.
 pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Vec<HistoryRecord>, String> {
     let db = conn(paths)?;
     let (favorites, record_kind) = match kind {
@@ -246,7 +285,8 @@ pub fn list(paths: &DataPaths, query: &str, kind: &str, limit: u32) -> Result<Ve
            AND (?3 = '' OR instr(lower(summary), ?3) > 0 OR instr(lower(text_content), ?3) > 0
                 OR (file_paths <> '[]' AND EXISTS (
                     WITH RECURSIVE names(name) AS (
-                        SELECT replace(value, char(92), '/') FROM json_each(records.file_paths)
+                        SELECT rtrim(replace(value, char(92), '/'), '/')
+                        FROM json_each(CASE WHEN json_valid(records.file_paths) THEN records.file_paths ELSE '[]' END)
                         UNION ALL
                         SELECT substr(name, instr(name, '/') + 1) FROM names WHERE instr(name, '/') > 0
                     )
@@ -272,6 +312,8 @@ fn row_to_quick_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuickEntry> {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
+// 前 10 位固定保留给快捷入口面板槽位；已满 10 条时将新条目插入第 11 位（溢出区首位）并顺延后续项，便于前端提示一键移入面板。
+// Slots 1..=10 are reserved for the Quick Entry panel; once full, new items insert at position 11 (top of overflow) and shift later entries so the UI can offer one-click promotion.
 pub fn create_quick_entry(paths: &DataPaths, text: &str) -> Result<QuickEntry, String> {
     if text.trim().is_empty() { return Err("Text cannot be empty".into()); }
     let mut connection = conn(paths)?;
@@ -303,6 +345,8 @@ pub fn delete_quick_entry(paths: &DataPaths, id: &str) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
+// 按目标锚点 before_id 平移区间 position，before_id 为 None 时移至列表末尾。
+// Shifts position intervals to place the entry before before_id, or appends to the end when None.
 pub fn move_quick_entry(paths: &DataPaths, id: &str, before_id: Option<&str>) -> Result<(), String> {
     let mut connection = conn(paths)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
@@ -313,6 +357,7 @@ pub fn move_quick_entry(paths: &DataPaths, id: &str, before_id: Option<&str>) ->
     } else {
         tx.query_row("SELECT max(position) FROM quick_entries", [], |row| row.get(0)).map_err(|error| error.to_string())?
     };
+    if from == to { return Ok(()); }
     let shift = if from < to { -1 } else { 1 };
     tx.execute(
         "UPDATE quick_entries SET position = CASE WHEN id = ?1 THEN ?2 ELSE position + ?3 END
@@ -328,6 +373,8 @@ fn quick_entry_position(db: &Connection, id: &str) -> Result<i64, String> {
         .optional().map_err(|error| error.to_string())?.ok_or_else(|| "Quick entry not found".to_string())
 }
 
+// 提供单条查询、收藏切换、按时间/选中集清理及全量清空，默认保留收藏记录除非显式强制删除。
+// Provides single-row lookup, favorite toggling, age/selection pruning, and clear operations while preserving favorites unless forced.
 pub fn get(paths: &DataPaths, id: &str) -> Result<Option<HistoryRecord>, String> {
     get_on(&conn(paths)?, id)
 }
@@ -386,18 +433,18 @@ fn delete_selected(paths: &DataPaths, ids: Option<&[String]>, cutoff: Option<&st
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| error.to_string())?;
     // 选择和删除处于同一写事务，确保资源清理集合确实对应已删除记录而不是已被收藏的旧快照。
     // Selection and deletion share a write transaction so resource cleanup receives deleted rows rather than stale snapshots of newly favorited records.
-    let records = {
-        let mut stmt = tx.prepare("SELECT id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned FROM records").map_err(|error| error.to_string())?;
-        let rows = stmt.query_map([], row_to_record).map_err(|error| error.to_string())?;
+    let (filter, value) = match ids {
+        Some(ids) => ("id IN (SELECT value FROM json_each(?2))", Some(serde_json::to_string(ids).map_err(|error| error.to_string())?)),
+        None => ("?2 IS NULL OR julianday(created_at) < julianday(?2)", cutoff.map(str::to_owned)),
+    };
+    let deleted = {
+        let mut stmt = tx.prepare(&format!(
+            "DELETE FROM records WHERE (?1 = 0 OR is_pinned = 0) AND ({filter})
+             RETURNING id, kind, summary, text_content, image_path, file_paths, bytes, created_at, content_hash, is_pinned"
+        )).map_err(|error| error.to_string())?;
+        let rows = stmt.query_map(params![preserve_pinned, value], row_to_record).map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?
     };
-    let mut deleted = Vec::new();
-    for record in records {
-        if preserve_pinned && record.is_pinned { continue; }
-        if ids.is_some_and(|ids| !ids.contains(&record.id)) { continue; }
-        if cutoff.is_some_and(|cutoff| record.created_at.as_str() >= cutoff) { continue; }
-        if tx.execute("DELETE FROM records WHERE id = ?1", params![record.id]).map_err(|error| error.to_string())? == 1 { deleted.push(record); }
-    }
     tx.commit().map_err(|error| error.to_string())?;
     Ok(deleted)
 }

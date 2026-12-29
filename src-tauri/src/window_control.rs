@@ -1,3 +1,6 @@
+// 主窗口显隐状态机、轻量自启动参数检测、Dock 可见性联动与 Windows 强激活逻辑。
+// Main-window show/hide state machine, Lite startup flag detection, Dock visibility policy sync, and strong Windows activation.
+
 use crate::models::{AppState, DockVisibility};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -34,8 +37,6 @@ pub fn activate_main_window(app: &AppHandle, from_shortcut: bool) -> Result<(), 
     // 先恢复窗口再请求焦点，是为了覆盖“隐藏到托盘”“最小化”和“自启动轻量模式”三种不同后台状态。
     // Restoring before focusing covers the three background states: hidden-to-tray, minimized, and startup Lite mode.
     window.show().map_err(|error| error.to_string())?;
-    #[cfg(not(target_os = "macos"))]
-    let _ = window.set_shadow(false);
     // 主窗口不再套用 Windows Region，是因为无边框可缩放窗口存在隐藏边框，Region 会把该边框裁成截图中的直线残边。
     // The main window no longer uses a Windows Region because borderless resizable windows have hidden borders that Region clipping turns into visible straight artifacts.
     let _ = window.unminimize();
@@ -93,7 +94,7 @@ pub fn hide_main_window(app: &AppHandle, reason: HideReason) -> Result<(), Strin
 #[cfg(target_os = "windows")]
 fn native_activate_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOMOVE,
+        BringWindowToTop, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOMOVE,
         SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
 
@@ -105,7 +106,9 @@ fn native_activate_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     // Windows restricts foreground activation for background apps; combining ShowWindow and SetForegroundWindow fixes tray or shortcut wakes that only show without surfacing.
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
         BringWindowToTop(hwnd);
         SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);

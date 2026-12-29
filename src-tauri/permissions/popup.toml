@@ -1,3 +1,5 @@
+# 仅向悬浮卡片窗口开放卡片读写、置顶、收藏、缩放与关闭所需的最小命令集合。
+# Limit popup windows to the minimal command set for card display, pinning, favoriting, resizing, and closing.
 [[permission]]
 identifier = "allow-popup-commands"
 description = "Popup windows may invoke only clipboard-card commands."

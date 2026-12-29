@@ -1,3 +1,5 @@
+# 定义主窗口可调用的 ClipAnchor 后端命令白名单，其余子窗口专属命令不应在此暴露。
+# Define the main window backend command allowlist; keep sub-window-only commands out of this list.
 [[permission]]
 identifier = "allow-main-commands"
 description = "Main window may invoke ClipAnchor application commands."
@@ -13,11 +15,6 @@ commands.allow = [
   "save_settings",
   "set_translation_credential",
   "check_shortcut_conflicts",
-  "set_pin_service",
-  "set_history_service",
-  "set_privacy_mode",
-  "set_privacy_filter_mode",
-  "set_clipboard_paused",
   "set_autostart",
   "list_history",
   "list_quick_entries",
@@ -26,6 +23,7 @@ commands.allow = [
   "delete_quick_entry",
   "move_quick_entry",
   "open_quick_entry_accessibility",
+  "is_accessibility_trusted",
   "delete_records",
   "delete_records_force",
   "clear_all_data",
@@ -36,15 +34,8 @@ commands.allow = [
   "pin_history_item",
   "validate_record",
   "validate_favorites",
-  "toggle_popup_favorite",
   "copy_item",
-  "get_popup_item",
   "read_image_data_url",
-  "read_file_previews",
-  "close_popup",
-  "pin_popup",
-  "resize_popup",
-  "refresh_popup_shape",
   "save_popup_position",
   "export_history",
   "import_history",

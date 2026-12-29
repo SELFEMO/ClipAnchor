@@ -1,3 +1,6 @@
+// 剪贴板弹窗窗口调度、延迟显示、置顶/缩放/圆角裁剪、默认锚点保存与未置顶瞬态窗口回收。
+// Clipboard popup scheduling, delayed reveal, pinning, resizing, corner clipping, default anchor persistence, and transient popup pruning.
+
 use crate::{app_log, models::{AppSettings, AppState, ClipItem, ClipKind}};
 #[cfg(not(target_os = "linux"))]
 use crate::settings;
@@ -47,7 +50,7 @@ fn build_popup_window(app: &AppHandle, state: &AppState, item: &ClipItem, settin
     // 排队期间卡片可能已被用户关闭或去重回收，已释放的卡片不能再次创建窗口。
     // Cards may close or be deduplicated while queued; released cards must not recreate windows.
     if !state.temp_items.lock().map_err(|error| error.to_string())?.contains_key(&item.id) { return Ok(()); }
-    prune_transient_popups(app, state, pinned)?;
+    prune_transient_popups(app, state, &item.id, pinned)?;
     let (popup_width, popup_height) = popup_size_for_item(settings, item);
     let active_count = active_popup_count(app);
     let offset = ((active_count % 6) as f64) * 20.0;
@@ -200,6 +203,9 @@ pub fn pin_popup(app: &AppHandle, id: &str) -> Result<(), String> {
 }
 
 pub fn resize_popup(app: &AppHandle, id: &str, width: f64, height: f64) -> Result<(), String> {
+    if !width.is_finite() || !height.is_finite() {
+        return Err("Popup dimensions must be finite".into());
+    }
     if let Some(window) = app.get_webview_window(&popup_label(id)) {
         let width = width.clamp(260.0, 720.0);
         let height = height.clamp(118.0, 520.0);
@@ -243,6 +249,8 @@ pub fn save_position(app: &AppHandle, state: &AppState, x: f64, y: f64) -> Resul
     Ok(())
 }
 
+// 弹窗坐标当前按主显示器逻辑尺寸钳制并回退至 (24, 24)；查询参数按 UTF-8 字节执行 RFC 3986 百分号编码。
+// Popup coordinates clamp to the primary monitor's logical bounds with a (24, 24) fallback; query values use RFC 3986 percent-encoding over UTF-8 bytes.
 fn safe_popup_position_for_app(app: &AppHandle, x: f64, y: f64, popup_width: f64, popup_height: f64) -> (f64, f64) {
     let (max_x, max_y) = app.primary_monitor().ok().flatten().map(|monitor| {
         let size = monitor.size();
@@ -301,7 +309,7 @@ fn estimate_text_popup_height(item: &ClipItem, base_width: f64) -> f64 {
     48.0 + wrapped_lines.min(7.0) * 20.0
 }
 
-fn prune_transient_popups(app: &AppHandle, state: &AppState, incoming_pinned: bool) -> Result<(), String> {
+fn prune_transient_popups(app: &AppHandle, state: &AppState, incoming_id: &str, incoming_pinned: bool) -> Result<(), String> {
     if incoming_pinned {
         return Ok(());
     }
@@ -317,11 +325,15 @@ fn prune_transient_popups(app: &AppHandle, state: &AppState, incoming_pinned: bo
     }
     let mut ordered = candidates;
     ordered.sort_by(|a, b| a.1.cmp(&b.1));
-    for (id, _) in ordered.into_iter().take(3) {
+    for (id, _) in ordered.into_iter().filter(|(id, _)| id != incoming_id).take(3) {
         // 未置顶弹窗过多时先回收最旧的临时窗口，是为了避免 Windows WebView 同时创建过多置顶小窗导致白屏或卡死。
         // Old transient popups are recycled when too many are open to avoid Windows WebView freezes from too many always-on-top windows.
-        let _ = close_popup(app, &id);
-        crate::resource_store::release_popup(state, &id)?;
+        if let Some(window) = app.get_webview_window(&popup_label(&id)) {
+            window.close().map_err(|error| error.to_string())?;
+        } else {
+            let state = state.clone();
+            thread::spawn(move || { let _ = crate::resource_store::release_popup(&state, &id); });
+        }
     }
     Ok(())
 }

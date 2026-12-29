@@ -1,3 +1,5 @@
+// 托管图像资源及缩略图的引用计数核对、安全回收与弹窗缓存同步。
+// Reference-checked reclamation of managed image resources/thumbnails and popup cache synchronization.
 use crate::{app_log, database, fs_guard, models::{AppState, HistoryRecord}};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
@@ -42,16 +44,26 @@ pub fn cleanup_candidates_locked(state: &AppState, records: &[HistoryRecord]) ->
 }
 
 fn remove_unreferenced(state: &AppState, candidates: impl IntoIterator<Item = PathBuf>, referenced: &HashSet<PathBuf>) -> Result<(), String> {
-    let mut failed = false;
-    for path in candidates {
-        if !owned_name(&path) || !path.exists() { continue; }
-        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    let remove = |path: &Path| -> Result<(), String> {
+        if !owned_name(path) { return Ok(()); }
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
         // 回收只处理真实托管文件，符号链接不能把 UUID 文件名映射到用户的其他文件。
         // Reclaim only real managed files; symlinks must not map UUID names onto unrelated user files.
-        if !metadata.is_file() || metadata.file_type().is_symlink() { continue; }
-        let allowed = fs_guard::assert_resource_file(&state.paths, &path)?;
-        if referenced.contains(&allowed) || !owned_name(&allowed) { continue; }
-        if fs::remove_file(&allowed).is_err() { failed = true; }
+        if !metadata.is_file() || metadata.file_type().is_symlink() { return Ok(()); }
+        let allowed = fs_guard::assert_resource_file(&state.paths, path)?;
+        if referenced.contains(&allowed) || !owned_name(&allowed) { return Ok(()); }
+        fs::remove_file(allowed).map_err(|error| error.to_string())
+    };
+    let mut failed = false;
+    for path in candidates {
+        if let Err(error) = remove(&path) {
+            failed = true;
+            app_log::warn(&state.paths, "resources", format!("Failed to remove {}: {error}", path.display()));
+        }
     }
     if failed { Err("Some unused image resources could not be removed; cleanup will retry".into()) } else { Ok(()) }
 }
@@ -105,6 +117,29 @@ pub fn cleanup_after_commit(state: &AppState, records: &[HistoryRecord]) {
     // 数据库已提交后，清理失败不能伪装成保存失败，否则前端重试会造成第二次修改。
     // Once the database commits, cleanup failure must not masquerade as save failure and cause a second mutation on retry.
     if let Err(error) = cleanup_candidates_locked(state, records) { app_log::warn(&state.paths, "resources", error); }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct RecordUpdated { pub source_record_id: String, pub merged_ids: Vec<String>, pub deleted_ids: Vec<String> }
+
+// 刷新弹窗缓存记录内容时必须保留原 item.is_pinned（窗口置顶态），不可用数据库收藏态覆盖。
+// When refreshing cached popup records, preserve the existing item.is_pinned (window pin state) instead of overwriting it with the DB favorite flag.
+pub fn refresh_cached_record_locked(state: &AppState, record: &HistoryRecord, merged_ids: &[String]) -> Result<(), String> {
+    let mut items = state.temp_items.lock().map_err(|error| error.to_string())?;
+    let mut sources = state.popup_sources.lock().map_err(|error| error.to_string())?;
+    // 合并后先重绑定来源并同步内容，所有窗口才能继续引用保留下来的真实记录。
+    // Merges rebind sources before syncing content so every window continues to reference the surviving record.
+    for (id, item) in items.iter_mut() {
+        let source = sources.get(id).cloned().unwrap_or_else(|| id.clone());
+        if source == record.id || merged_ids.contains(&source) {
+            let pinned = item.is_pinned;
+            *item = record.clone();
+            item.id = id.clone();
+            item.is_pinned = pinned;
+            sources.insert(id.clone(), record.id.clone());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -167,27 +202,6 @@ mod tests {
         assert!(!orphan.exists()); assert!(!preview_path(&orphan).exists()); assert!(!staging.exists()); assert!(user_file.exists());
     }
 
-}
-
-#[derive(Clone, serde::Serialize)]
-pub struct RecordUpdated { pub source_record_id: String, pub merged_ids: Vec<String>, pub deleted_ids: Vec<String> }
-
-pub fn refresh_cached_record_locked(state: &AppState, record: &HistoryRecord, merged_ids: &[String]) -> Result<(), String> {
-    let mut items = state.temp_items.lock().map_err(|error| error.to_string())?;
-    let mut sources = state.popup_sources.lock().map_err(|error| error.to_string())?;
-    // 合并后先重绑定来源并同步内容，所有窗口才能继续引用保留下来的真实记录。
-    // Merges rebind sources before syncing content so every window continues to reference the surviving record.
-    for (id, item) in items.iter_mut() {
-        let source = sources.get(id).cloned().unwrap_or_else(|| id.clone());
-        if source == record.id || merged_ids.contains(&source) {
-            let pinned = item.is_pinned;
-            *item = record.clone();
-            item.id = id.clone();
-            item.is_pinned = pinned;
-            sources.insert(id.clone(), record.id.clone());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

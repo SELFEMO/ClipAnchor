@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; script-src-attr 'none'; style-src 'unsafe-inline'; img-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="description" content="Pin copied text, images and files above your windows. Find them again in local clipboard history on macOS, Windows and Linux.">
-  <meta name="theme-color" content="#f8fbff">
+  <meta name="theme-color" content="#ffffff">
   <meta property="og:title" content="ClipAnchor · Pin your clipboard">
   <meta property="og:description" content="Keep what you copy in sight, right on your desktop.">
   <meta property="og:type" content="website">
@@ -13,12 +14,15 @@
   <link rel="apple-touch-icon" href="assets/clipanchor-icon.png">
   <title>ClipAnchor · Pin your clipboard</title>
   <script>
+    // 首屏同步判定语言与深浅主题，避免页面初次绘制时发生语言回退或主题闪烁。
+    // Synchronously resolve initial language and theme before first paint to prevent FOUC and locale flicker.
     (() => {
       const storeKey = 'clipanchor-docs-lang';
       const normalize = (value) => String(value || '').toLowerCase().replace('_', '-').startsWith('zh') ? 'zh' : 'en';
       const readStoredLanguage = () => {
         try {
-          return localStorage.getItem(storeKey);
+          const value = localStorage.getItem(storeKey);
+          return value === 'zh' || value === 'en' ? value : null;
         } catch (_) {
           return null;
         }
@@ -41,11 +45,15 @@
       document.documentElement.dataset.lang = initialLang;
       let theme;
       try { theme = localStorage.getItem('clipanchor-docs-theme'); } catch {}
-      document.documentElement.classList.toggle('dark', theme ? theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches);
+      const dark = theme ? theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.classList.toggle('dark', dark);
+      document.querySelector('meta[name="theme-color"]').content = dark ? '#0d1524' : '#ffffff';
     })();
   </script>
 
   <style>
+    /* 主题设计变量与暗色覆写。
+       Theme design tokens and dark overrides. */
     :root {
       color-scheme: light;
       --page: #fff;
@@ -120,6 +128,8 @@
     .link { display: inline-flex; gap: 5px; color: var(--blue); font-weight: 600; }
     .link:hover { text-decoration: underline; }
     .link .icon,nav .icon { width: 16px; }
+    /* 粘性导航栏与语言、主题和菜单按钮。
+       Sticky navigation and controls for language, theme, and menu. */
     header { position: sticky; z-index: 5; top: 0; background: var(--page); border-bottom: 1px solid var(--line); }
     .bar { height: 76px; justify-content: space-between; }
     .brand { gap: 6px; font-size: 23px; font-weight: 750; letter-spacing: -.055em; }
@@ -132,6 +142,8 @@
     #menu, .dark #themeButton svg:first-child, html:not(.dark) #themeButton svg+svg,
     #menu[aria-expanded="false"] svg+svg,#menu[aria-expanded="true"] svg:first-child { display: none; }
 
+    /* 首屏介绍与互动演示的历史列表和置顶卡片。
+       Hero layout, interactive demo history, and pinned cards. */
     .hero { position: relative; isolation: isolate; overflow: hidden; background: radial-gradient(ellipse 42% 76% at 75% 51%, var(--bloom), transparent), linear-gradient(120deg,var(--page),var(--hero) 67%,var(--band)); border-bottom: 1px solid var(--line); }
     .hero::before { content: ""; position: absolute; z-index: -1; inset: 0; background: radial-gradient(var(--dots) 1px, transparent 1.25px) 0 0/22px 22px; mask-image: radial-gradient(ellipse 44% 75% at 78% 50%, #000 15%, transparent 98%); }
     .hero-inner { display: grid; grid-template-columns: 46% 51%; align-items: center; justify-content: space-between; padding-block: clamp(70px,7.3vw,112px); }
@@ -212,6 +224,8 @@
     #privacy .link,#faq .link { margin-top: 18px; }
     #privacy p { font-size: 18px; }
     #privacy p+p { margin-top: 18px; }
+    /* 安装包下载与 Homebrew 命令并排展示。
+       Side-by-side package downloads and Homebrew commands. */
     .downloads { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: stretch; }
     .downloads>div { background: var(--card); border: 1px solid var(--line); padding: 30px; border-radius: 20px; min-width: 0; overflow-wrap: anywhere; }
     .downloads p,.downloads .link,.downloads strong,.downloads summary { font-size: 15px; }
@@ -253,6 +267,8 @@
     footer .wrap { gap: 18px 28px; padding: 32px 0; flex-wrap: wrap; font-size: 14px; color: var(--body); }
     footer .brand { color: var(--ink); margin-right: auto; }
 
+    /* 按视口宽度调整布局，并尊重用户减少动态效果的偏好。
+       Adapt the layout to viewport width and honor reduced-motion preferences. */
     @media (min-width: 961px) and (max-width: 1190px) {
       .demo { height: 420px; }
       .history { height: 325px; }
@@ -364,7 +380,8 @@
   </style>
 </head>
 <body id="top">
-  <svg style="display:none" aria-hidden="true">
+  <!-- 内联 SVG 图标精灵表：供页面通过 <use href="#i-*"> 复用，避免外部图标请求。 / Inline SVG icon sprite reused via <use href="#i-*"> without external icon requests. -->
+  <svg hidden aria-hidden="true">
     <defs>
       <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
       <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
@@ -394,6 +411,7 @@
       <symbol id="i-linux" viewBox="0 0 24 24"><path d="M8 9Q8 1 12 1q4 0 4 8l4 7-1 3 2 2-5 1-2-2h-4l-2 2-5-1 2-2-1-3Zm2-3v1m4-1v1m-4 2 2 1 2-1M9 12l-2 5m8-5 2 5"/></symbol>
     </defs>
   </svg>
+  <!-- 顶部粘性导航栏：品牌标识、锚点导航、语言/主题切换与移动端折叠菜单。 / Sticky site header: brand, anchor nav, language/theme toggles, and mobile drawer trigger. -->
   <header>
     <div class="wrap bar">
       <a class="brand" href="#top"><img src="assets/clipanchor-icon.png" width="46" height="46" alt="">ClipAnchor</a>
@@ -402,10 +420,10 @@
         <a data-zh="使用流程" href="#workflow">How it works</a>
         <a data-zh="隐私" href="#privacy">Privacy</a>
         <a data-zh="常见问题" href="#faq">FAQ</a>
-        <a href="https://github.com/SELFEMO/ClipAnchor/wiki" class="wiki"><span data-zh="使用手册">Guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+        <a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/wiki" class="wiki"><span data-zh="使用手册">Guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
       </nav>
       <div class="tools">
-        <a class="square" href="https://github.com/SELFEMO/ClipAnchor" aria-label="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+        <a class="square" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor" aria-label="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
         <button class="square" id="langButton" aria-label="简体中文"><span data-zh="EN">中文</span></button>
         <button class="square" id="themeButton" aria-label="Dark mode"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg></button>
         <a class="btn primary" href="#download"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg><span data-zh="下载">Download</span></a>
@@ -414,6 +432,7 @@
     </div>
   </header>
   <main>
+    <!-- 首屏介绍与纯前端互动演示：使用本地示例数据模拟历史筛选、收藏与置顶卡片。 / Hero section and client-side interactive demo using sample data to simulate history, favorites, and pinning. -->
     <section class="hero">
       <div class="wrap hero-inner">
         <div class="intro">
@@ -474,6 +493,7 @@
       </div>
     </section>
 
+    <!-- 核心功能卡片 / Core feature cards -->
     <section class="wrap section" id="features">
       <h2 data-zh="复制之后，还能做什么？">Useful beyond the next paste</h2>
       <div class="features">
@@ -488,6 +508,7 @@
       </div>
     </section>
 
+    <!-- 三步使用流程 / Three-step workflow -->
     <section id="workflow">
       <div class="wrap section">
         <h2 data-zh="从剪贴板到桌面">From clipboard to desktop</h2>
@@ -500,11 +521,12 @@
       </div>
     </section>
 
+    <!-- 本地存储与隐私说明 / Local storage and privacy overview -->
     <section id="privacy" class="wrap section">
       <div>
         <span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span>
         <h2 data-zh="历史记录，留在本机">Your history stays local</h2>
-        <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/Privacy"><span data-zh="隐私保护指南">Privacy guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+        <a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/wiki/Privacy"><span data-zh="隐私保护指南">Privacy guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
       </div>
       <div>
         <p data-zh="历史记录保存在本机的 SQLite 数据库中。可以选择捕获类型、暂停监听，或开启轻量过滤检查文本和文件名。过滤规则不会识别图片中的文字。">ClipAnchor stores history in a local SQLite database. Choose which types to capture, pause listening or enable the light filter for text and filenames. It does not scan text in images.</p>
@@ -512,12 +534,13 @@
       </div>
     </section>
 
+    <!-- 下载区：左侧拉取 GitHub Releases 资产并校验 SHA-256 摘要，右侧提供 Homebrew Tap 安装命令。 / Download section: fetches GitHub Releases with SHA-256 verification on the left and Homebrew Tap commands on the right. -->
     <section id="download">
       <div class="wrap section">
         <h2 data-zh="下载 ClipAnchor">Download ClipAnchor</h2>
         <div class="downloads">
           <div class="packages">
-            <div class="platforms">
+            <div class="platforms" role="group" aria-label="Operating system">
               <button data-os="macos"><svg class="icon" aria-hidden="true"><use href="#i-mac"/></svg>macOS</button>
               <button data-os="windows"><svg class="icon" aria-hidden="true"><use href="#i-win"/></svg>Windows</button>
               <button data-os="linux"><svg class="icon" aria-hidden="true"><use href="#i-linux"/></svg>Linux</button>
@@ -547,16 +570,16 @@
             <p id="releaseStatus" role="status"></p>
             <div id="packages"></div>
             <div class="release-links">
-              <a class="link" href="https://github.com/SELFEMO/ClipAnchor/releases"><span data-zh="全部版本">All releases</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+              <a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/releases"><span data-zh="全部版本">All releases</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
               <span data-zh="可用架构以 GitHub 正式版为准。">Available architectures vary by release.</span>
             </div>
-            <p id="macNote" hidden><span data-zh="新构建采用 Ad-hoc 签名，尚无 Developer ID 签名和 Apple 公证。如提示无法验证开发者，确认来源和完整性后可按 Apple 指引单独允许打开。若提示应用已损坏，请先核对架构、DMG 摘要和应用签名。">New builds use Ad-hoc signing without Developer ID or Apple notarization. If macOS cannot verify the developer, check the source and integrity before following Apple’s instructions. For a damaged-app alert, check the CPU, DMG digest and app signature first.</span> <a class="link" id="apple" href="https://support.apple.com/en-us/102445"><span data-zh="Apple 指引">Apple guidance</span></a></p>
+            <p id="macNote" hidden><span data-zh="新构建采用 Ad-hoc 签名，尚无 Developer ID 签名和 Apple 公证。如提示无法验证开发者，确认来源和完整性后可按 Apple 指引单独允许打开。若提示应用已损坏，请先核对架构、DMG 摘要和应用签名。">New builds use Ad-hoc signing without Developer ID or Apple notarization. If macOS cannot verify the developer, check the source and integrity before following Apple’s instructions. For a damaged-app alert, check the CPU, DMG digest and app signature first.</span> <a class="link" id="apple" referrerpolicy="no-referrer" href="https://support.apple.com/en-us/102445"><span data-zh="Apple 指引">Apple guidance</span></a></p>
             <p data-zh="Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。" id="linuxNote" hidden>Linux requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator.</p>
           </div>
           <div class="brew">
-            <h3><a href="https://github.com/SELFEMO/homebrew-tap"><img src="assets/selfemo-brew-tap.svg" width="40" height="40" alt="SELFEMO Homebrew Tap"></a><span data-zh="通过 Homebrew 安装">Install with Homebrew</span></h3>
-            <p><a class="link" href="https://github.com/SELFEMO/homebrew-tap">SELFEMO Homebrew Tap</a> · <span data-zh="仅分发正式版">Stable releases only</span></p>
-            <p><a class="link" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb">macOS Cask</a> · <a class="link" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb">Linux Formula</a></p>
+            <h3><a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/homebrew-tap"><img src="assets/selfemo-brew-tap.svg" width="40" height="40" alt="SELFEMO Homebrew Tap"></a><span data-zh="通过 Homebrew 安装">Install with Homebrew</span></h3>
+            <p><a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/homebrew-tap">SELFEMO Homebrew Tap</a> · <span data-zh="仅分发正式版">Stable releases only</span></p>
+            <p><a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Casks/clipanchor.rb">macOS Cask</a> · <a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/homebrew-tap/blob/main/Formula/clipanchor.rb">Linux Formula</a></p>
             <strong>macOS · Apple Silicon / Intel</strong>
             <p data-zh="Intel 需要双架构 Cask。若配方仅列出 ARM64，请下载 Intel DMG。">Intel requires the dual-architecture Cask. If the Cask lists only ARM64, download the Intel DMG.</p>
             <div class="terminal"><code>brew install --cask selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
@@ -575,17 +598,18 @@
               <code>brew uninstall --formula selfemo/tap/clipanchor</code>
               <p data-zh="建议通过 Homebrew 升级以同步安装记录。从旧 Tap 切换时，请完全退出、备份数据，普通卸载旧版，勿用 --zap。执行 brew untap selfemo/clipanchor 后再从统一 Tap 安装。">Use Homebrew to keep its version records current. Moving from selfemo/clipanchor? Quit the app and back up your data. Remove the old copy without --zap, run brew untap selfemo/clipanchor and install from the shared tap.</p>
               <p data-zh="从 1.0.2 首次升级到仅使用 GitHub 摘要的新版本时，请用 Homebrew 或手动下载安装包。">When upgrading from 1.0.2 to the first version that relies solely on GitHub digests, use Homebrew or install the package manually.</p>
-              <a class="link" id="installGuide" href="https://github.com/SELFEMO/ClipAnchor/blob/main/README.md#homebrew"><span data-zh="安装与迁移说明">Installation and migration guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+              <a class="link" id="installGuide" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/blob/main/README.md#homebrew"><span data-zh="安装与迁移说明">Installation and migration guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
             </details>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- 常见问题折叠区与页脚链接。 / Expandable FAQ section and site footer links. -->
     <section id="faq" class="wrap section">
       <div>
         <h2 data-zh="常见问题">Common questions</h2>
-        <a class="link" href="https://github.com/SELFEMO/ClipAnchor/wiki/FAQ"><span data-zh="查看完整手册">More in the Wiki</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+        <a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/wiki/FAQ"><span data-zh="查看完整手册">More in the Wiki</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
       </div>
       <div>
         <details id="quick-entry">
@@ -615,14 +639,15 @@
       </div>
     </section>
   </main>
+  <!-- 常见问题折叠区与页脚链接。 / Expandable FAQ section and site footer links. -->
   <footer>
     <div class="wrap">
       <a class="brand" href="#top"><img src="assets/clipanchor-icon.png" width="46" height="46" alt="">ClipAnchor</a>
-      <a href="https://github.com/SELFEMO/ClipAnchor/wiki"><span data-zh="使用手册">Guide</span></a>
-      <a href="https://github.com/SELFEMO/ClipAnchor">GitHub</a>
-      <a href="https://github.com/SELFEMO/ClipAnchor/releases"><span data-zh="发布记录">Releases</span></a>
-      <a href="https://github.com/SELFEMO/ClipAnchor/issues"><span data-zh="问题反馈">Report an issue</span></a>
-      <a href="https://github.com/SELFEMO/ClipAnchor/blob/main/LICENSE">Apache 2.0</a>
+      <a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/wiki"><span data-zh="使用手册">Guide</span></a>
+      <a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor">GitHub</a>
+      <a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/releases"><span data-zh="发布记录">Releases</span></a>
+      <a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/issues"><span data-zh="问题反馈">Report an issue</span></a>
+      <a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/blob/main/LICENSE">Apache 2.0</a>
     </div>
   </footer>
   <script>
@@ -646,6 +671,8 @@
       try { localStorage.setItem(key, choice); } catch {}
     }
 
+    // 菜单与主题切换时同步更新无障碍标签，手动选择的主题优先于系统偏好。
+    // Keep accessible labels in sync with menu and theme changes, giving an explicit theme choice priority over system preferences.
     function setMenu(open) {
       $('menu').setAttribute('aria-expanded', String(open));
       $('nav').classList.toggle('open', open);
@@ -677,6 +704,8 @@
       setTheme(event.matches);
     });
 
+    // 演示区独立维护示例条目的收藏与置顶状态，切换筛选条件时保留用户操作。
+    // Keep demo favorites and pins separate so both survive filter changes.
     const items = [...document.querySelectorAll('[data-type]')];
     const favorites = new Set();
     const pins = new Set(['image']);
@@ -723,7 +752,7 @@
       const previous = items.find(row => row.dataset.type === active);
       pins.delete(active);
       showClip(null);
-      (previous.hidden ? $('recent') : previous).focus({preventScroll: true});
+      (previous && !previous.hidden ? previous : $('recent')).focus({preventScroll: true});
     };
     function toggle(set) {
       if (set.has(active)) set.delete(active);
@@ -740,6 +769,8 @@
       showClip('image');
     };
 
+    // 从 GitHub Releases 获取发布信息，仅为名称唯一、上传完成且地址和 SHA-256 摘要格式符合预期的资产提供下载链接。
+    // Fetch GitHub Releases and link only uniquely named, uploaded assets with the expected URL and a valid SHA-256 digest format.
     const releaseApiUrl = 'https://api.github.com/repos/SELFEMO/ClipAnchor/releases';
     const releasesPageUrl = 'https://github.com/SELFEMO/ClipAnchor/releases';
     const releaseCacheKey = 'clipanchor-docs-releases';
@@ -761,7 +792,12 @@
       try {
         sessionStorage.setItem(releaseCacheKey, JSON.stringify({
           expiresAt: Date.now() + releaseCacheTtlMs,
-          releases,
+          releases: releases.map(({draft, prerelease, tag_name, assets}) => ({
+            draft, prerelease, tag_name,
+            assets: assets.map(({name, state, browser_download_url, digest}) => ({
+              name, state, browser_download_url, digest,
+            })),
+          })),
         }));
       } catch {}
     }
@@ -879,6 +915,7 @@
         }
         const link = document.createElement('a');
         link.href = asset.browser_download_url;
+        link.referrerPolicy = 'no-referrer';
         link.textContent = asset.name;
         link.append(document.querySelector('.cta .icon').cloneNode(true));
         if (!list.querySelector('a')) link.className = 'primary';
@@ -952,6 +989,8 @@
       renderDownload();
     }
 
+    // 复制安装命令时若无法写入剪贴板，选中命令以便用户手动复制。
+    // Select the install command for manual copying if the clipboard write fails.
     const copyButtons = document.querySelectorAll('.copy');
     let resetCopy;
     function clearCopy() {
@@ -973,6 +1012,8 @@
       resetCopy = setTimeout(clearCopy, 3000);
     };
 
+    // 切换语言时同步更新页面文案、元数据、帮助链接和无障碍标签。
+    // Update page copy, metadata, help links, and accessible labels together when switching languages.
     function applyLanguage() {
       initial.appliedLang = lang;
       document.documentElement.lang = tr('en', 'zh-CN');
@@ -984,6 +1025,7 @@
       $('apple').href = 'https://support.apple.com/' + tr('en-us','zh-cn') + '/102445';
       $('installGuide').href = 'https://github.com/SELFEMO/ClipAnchor/blob/main/' + tr('README.md','README.zh-CN.md') + '#homebrew';
       $('demo').setAttribute('aria-label',tr('Interactive example','产品互动演示'));
+      document.querySelector('.platforms').setAttribute('aria-label',tr('Operating system','操作系统'));
       document.querySelector('.sample img').alt = tr('Lighthouse by the sea','海边的灯塔');
       nameButton($('langButton'),tr('简体中文','English'));
       nameButton($('reset'),tr('Reset demo','重置演示'));

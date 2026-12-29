@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { transform } from 'esbuild';
 import { updateAction } from '../src/updateState.js';
@@ -42,6 +43,8 @@ test('a slow language scan cannot restore a dictionary superseded by a directory
   assert.deepEqual(await initial, ['updated dictionary']);
 });
 
+// 从 SettingsPage 源码中提取 persist/chooseLocale 并在隔离 VM 中运行，验证延迟语言切换仅提交局部补丁。
+// Slices persist/chooseLocale from SettingsPage source into an isolated VM to verify delayed locale switches submit partial patches only.
 test('the real delayed locale handler submits only its own patch', async () => {
   const source = await fs.readFile(new URL('../src/pages/SettingsPage.jsx', import.meta.url), 'utf8');
   const between = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
@@ -98,5 +101,5 @@ test('every frontend module parses without producing a build artifact', async ()
       }
     }
   }
-  await inspect(decodeURIComponent(root.pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+  await inspect(fileURLToPath(root));
 });

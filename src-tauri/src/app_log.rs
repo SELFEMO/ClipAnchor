@@ -1,8 +1,11 @@
+// 本地滚动日志文件管理：通过进程内互斥锁串行化分级写入、按大小轮转、按天数/数量清理与状态查询。
+// Local rotating file logger using an in-process mutex to serialize leveled writes, size rotation, retention cleanup, and status queries.
 use crate::paths::DataPaths;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use std::{fs::{self, OpenOptions}, io::Write, path::{Path, PathBuf}};
+use std::{fs::{self, OpenOptions}, io::Write, path::{Path, PathBuf}, sync::{Mutex, TryLockError}};
 
+static LOG_LOCK: Mutex<()> = Mutex::new(());
 const CURRENT_LOG_NAME: &str = "clipanchor.log";
 const MAX_CURRENT_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_LOG_RETENTION_DAYS: u32 = 7;
@@ -30,9 +33,11 @@ pub struct LogStatusPayload {
 }
 
 pub fn init(paths: &DataPaths) -> Result<(), String> {
+    let guard = LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     fs::create_dir_all(&paths.logs).map_err(|error| error.to_string())?;
     rotate_if_needed(paths)?;
     cleanup_archives(paths, configured_retention_days(paths))?;
+    drop(guard);
     info(paths, "startup", "logger initialized");
     Ok(())
 }
@@ -50,6 +55,7 @@ pub fn error(paths: &DataPaths, area: &str, message: impl AsRef<str>) {
 }
 
 pub fn status(paths: &DataPaths) -> Result<LogStatusPayload, String> {
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     fs::create_dir_all(&paths.logs).map_err(|error| error.to_string())?;
     rotate_if_needed(paths)?;
     let retention_days = configured_retention_days(paths);
@@ -69,6 +75,7 @@ pub fn status(paths: &DataPaths) -> Result<LogStatusPayload, String> {
 }
 
 pub fn clear(paths: &DataPaths) -> Result<usize, String> {
+    let guard = LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     fs::create_dir_all(&paths.logs).map_err(|error| error.to_string())?;
     let mut removed = 0usize;
     for entry in fs::read_dir(&paths.logs).map_err(|error| error.to_string())? {
@@ -78,15 +85,27 @@ pub fn clear(paths: &DataPaths) -> Result<usize, String> {
             removed += 1;
         }
     }
+    drop(guard);
     info(paths, "log", format!("cleared {} log file(s)", removed));
     Ok(removed)
 }
 
 fn write(paths: &DataPaths, level: &str, area: &str, message: &str) {
+    let _guard = if std::thread::panicking() {
+        match LOG_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    } else {
+        LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    };
     if fs::create_dir_all(&paths.logs).is_err() {
         return;
     }
-    let _ = rotate_if_needed(paths);
+    if let Ok(true) = rotate_if_needed(paths) {
+        let _ = cleanup_archives(paths, configured_retention_days(paths));
+    }
     let line = format!(
         "{} [{}] [{}] {}\n",
         Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -94,46 +113,45 @@ fn write(paths: &DataPaths, level: &str, area: &str, message: &str) {
         sanitize_area(area),
         sanitize_message(message)
     );
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(current_log_path(paths)) {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(current_log_path(paths)) {
         let _ = file.write_all(line.as_bytes());
     }
 }
 
-fn rotate_if_needed(paths: &DataPaths) -> Result<(), String> {
+fn rotate_if_needed(paths: &DataPaths) -> Result<bool, String> {
     let current = current_log_path(paths);
     if !current.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let size = current.metadata().map_err(|error| error.to_string())?.len();
     if size < MAX_CURRENT_LOG_BYTES {
-        return Ok(());
+        return Ok(false);
     }
     let archive = archive_path(paths);
     fs::rename(&current, archive).map_err(|error| error.to_string())?;
-    cleanup_archives(paths, configured_retention_days(paths))
+    Ok(true)
 }
 
 fn cleanup_archives(paths: &DataPaths, retention_days: u32) -> Result<(), String> {
-    if !paths.logs.exists() {
-        return Ok(());
-    }
     let cutoff = Utc::now() - Duration::days(i64::from(retention_days));
-    let mut archives = archive_log_paths(paths)?;
-    for path in archives.iter() {
-        if let Ok(modified) = modified_utc(path) {
-            if modified < cutoff {
-                let _ = fs::remove_file(path);
-            }
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(&paths.logs).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if is_archive_log_file(&path) && path.is_file() {
+            archives.push((modified_utc(&path).ok(), path));
         }
     }
-    archives = archive_log_paths(paths)?;
-    archives.sort_by_key(|path| modified_utc(path).ok());
-    while archives.len() > MAX_ARCHIVE_FILES {
-        if let Some(path) = archives.first().cloned() {
-            let _ = fs::remove_file(&path);
-            archives.remove(0);
-        } else {
-            break;
+    archives.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (index, (modified, path)) in archives.into_iter().enumerate() {
+        if index >= MAX_ARCHIVE_FILES || modified.is_some_and(|time| time < cutoff) {
+            let _ = fs::remove_file(path);
         }
     }
     Ok(())
@@ -174,17 +192,6 @@ fn list_log_files(paths: &DataPaths) -> Result<Vec<LogFileInfo>, String> {
     }
     files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
     Ok(files)
-}
-
-fn archive_log_paths(paths: &DataPaths) -> Result<Vec<PathBuf>, String> {
-    let mut archives = Vec::new();
-    for entry in fs::read_dir(&paths.logs).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
-        if is_archive_log_file(&path) && path.is_file() {
-            archives.push(path);
-        }
-    }
-    Ok(archives)
 }
 
 fn current_log_path(paths: &DataPaths) -> PathBuf {
@@ -232,11 +239,11 @@ fn sanitize_message(message: &str) -> String {
     message.replace('\r', " ").replace('\n', " ").chars().take(1200).collect()
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     let units = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0usize;
-    while value > 1024.0 && unit < units.len() - 1 {
+    while value >= 1024.0 && unit < units.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }

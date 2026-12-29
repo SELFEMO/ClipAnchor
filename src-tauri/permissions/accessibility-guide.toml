@@ -1,3 +1,5 @@
+# 仅向 macOS 辅助功能引导窗口开放权限检测、打开应用位置与拖拽区域设置命令。
+# Restrict the macOS accessibility guide window to permission checks, app reveal, and drag-region commands.
 [[permission]]
 identifier = "allow-accessibility-guide-commands"
 description = "Allow the macOS permission guide to check access and present the current app."

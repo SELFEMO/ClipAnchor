@@ -1,6 +1,6 @@
 use crate::{app_log, models::{AppState, LanguageMessageStatus, LanguagePackPayload}};
 use chrono::Utc;
-use std::{collections::HashMap, fs, time::Duration};
+use std::{collections::HashMap, fs, io::{self, Read}, sync::OnceLock, time::Duration};
 use tauri::{AppHandle, Emitter, State};
 
 fn canonical_language_part(part: &str, index: usize) -> String {
@@ -64,8 +64,8 @@ fn language_pack_reference_messages(value: serde_json::Value) -> HashMap<String,
                 Some((key, value.as_str().unwrap_or_default().to_string()))
             })
             .collect(),
-        // Mixed-version frontends may still send only a key array. Those packs remain
-        // discoverable, but source-change detection needs the current English dictionary.
+        // 混用版本的前端可能仍只发送键名数组；此类包仍可被发现，但变更检测依赖当前英文基准词典。
+        // Mixed-version frontends may still send only a key array. Those packs remain discoverable, but source-change detection needs the current English dictionary.
         serde_json::Value::Array(values) => values
             .into_iter()
             .filter_map(|value| value.as_str().map(str::trim).filter(|key| !key.is_empty()).map(|key| (key.to_string(), String::new())))
@@ -75,8 +75,8 @@ fn language_pack_reference_messages(value: serde_json::Value) -> HashMap<String,
 }
 
 fn language_text_hash(value: &str) -> String {
-    // FNV-1a is intentionally used as a lightweight change fingerprint. It matches the
-    // existing legacy language-pack metadata and is not intended as a security hash.
+    // 此处刻意使用 FNV-1a 作为轻量变更指纹以兼容旧语言包元数据，不作安全哈希用途。
+    // FNV-1a is intentionally used as a lightweight change fingerprint. It matches the existing legacy language-pack metadata and is not intended as a security hash.
     let mut hash: u32 = 0x811c9dc5;
     for byte in value.as_bytes() {
         hash ^= u32::from(*byte);
@@ -87,6 +87,7 @@ fn language_text_hash(value: &str) -> String {
 
 fn language_pack_for_disk(pack: &LanguagePackPayload) -> LanguagePackPayload {
     let mut disk = pack.clone();
+    // 以下字段仅反映本次扫描的运行时比对结果，每次加载时重算，落盘前须清空。
     // These fields describe the current runtime comparison and are recalculated on scan.
     disk.file_name.clear();
     disk.file_hash.clear();
@@ -133,16 +134,30 @@ pub(crate) fn window_language_pack(
     Some((pack.code.clone(), messages))
 }
 
+fn read_language_file(path: &std::path::Path) -> io::Result<String> {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let mut text = String::new();
+    fs::File::open(path)?.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Language file exceeds 2 MiB"));
+    }
+    Ok(text)
+}
+
 fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Result<Vec<LanguagePackPayload>, String> {
     let reference_messages = language_pack_reference_messages(required_keys);
     let mut required_keys = reference_messages.keys().cloned().collect::<Vec<_>>();
     required_keys.sort();
     let directory = language_pack_dir(state);
-    if !directory.exists() { return Ok(Vec::new()); }
+    let files = match fs::read_dir(&directory) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
     app_log::info(&state.paths, "i18n", format!("checking language pack directory {}", directory.to_string_lossy()));
 
     let mut entries = Vec::new();
-    for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+    for entry in files {
         match entry {
             Ok(entry) => entries.push(entry),
             Err(error) => {
@@ -180,7 +195,7 @@ fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Re
         );
         let diagnostic_code = if file_code.is_empty() { "unknown" } else { file_code.as_str() };
 
-        let text = match fs::read_to_string(&path) {
+        let text = match read_language_file(&path) {
             Ok(value) => value,
             Err(error) => {
                 packs.push(damaged_language_pack(diagnostic_code, &file_name, error.to_string()));
@@ -202,7 +217,7 @@ fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Re
         // Linux 文件名可能包含非 UTF-8 字节或仅作为用户备注；有效 JSON 内声明的语言代码应优先决定选项，而不是强制依赖文件名。
         // Linux filenames may contain non-UTF-8 bytes or serve only as user notes; a valid JSON-declared language code should define the option instead of requiring the filename.
         pack.code = if declared_code.is_empty() { file_code.clone() } else { declared_code };
-        if pack.code.is_empty() || is_core_language_code(&pack.code) {
+        if pack.code.is_empty() || pack.code == "auto" || is_core_language_code(&pack.code) {
             continue;
         }
         claim_language_code(&mut seen_codes, &pack.code, &file_name)?;
@@ -226,7 +241,6 @@ fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Re
         pack.removed_keys.clear();
         pack.modified_keys.clear();
 
-        let mut metadata_changed = false;
         for key in &required_keys {
             let Some(translation) = pack.messages.get(key) else {
                 pack.missing_keys.push(key.clone());
@@ -236,33 +250,28 @@ fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Re
             let current_translation_hash = language_text_hash(translation);
             let current_source = reference_messages.get(key).cloned().unwrap_or_default();
             let current_source_hash = if current_source.is_empty() { String::new() } else { language_text_hash(&current_source) };
-            let status = pack.message_status.entry(key.clone()).or_insert_with(|| {
-                metadata_changed = true;
-                LanguageMessageStatus {
-                    source_hash: current_source_hash.clone(),
-                    translation_hash: current_translation_hash.clone(),
-                    modified: false,
-                }
+            let status = pack.message_status.entry(key.clone()).or_insert_with(|| LanguageMessageStatus {
+                source_hash: current_source_hash.clone(),
+                translation_hash: current_translation_hash.clone(),
+                modified: false,
             });
 
             if status.translation_hash.is_empty() {
                 status.translation_hash = current_translation_hash.clone();
-                metadata_changed = true;
             } else if status.translation_hash != current_translation_hash {
-                // A translation changed outside the generator. Record the new baseline and
-                // protect the human edit from automatic overwrite during incremental updates.
+                // 翻译在生成器之外被修改时更新基线并标记为人工编辑，增量更新不得自动覆盖。
+                // A translation changed outside the generator. Record the new baseline and protect the human edit from automatic overwrite during incremental updates.
                 status.translation_hash = current_translation_hash.clone();
                 if !status.modified {
                     status.modified = true;
                 }
-                metadata_changed = true;
             }
 
             if !current_source_hash.is_empty() {
                 if status.source_hash.is_empty() {
+                    // 缺失元数据的旧语言包就地补齐源基准哈希，无需额外消耗翻译 API。
                     // Metadata-free legacy packs are migrated without spending API calls.
                     status.source_hash = current_source_hash.clone();
-                    metadata_changed = true;
                 } else if status.source_hash != current_source_hash {
                     pack.outdated_keys.push(key.clone());
                 }
@@ -297,7 +306,6 @@ fn scan_language_packs(required_keys: serde_json::Value, state: &AppState) -> Re
 
         // 扫描只计算状态；元数据随显式保存落盘，避免弹窗读取语言时修改用户文件。
         // Scanning only computes status; metadata is persisted by explicit saves so popup reads cannot rewrite user files.
-        let _ = metadata_changed;
         packs.push(pack);
     }
 
@@ -336,14 +344,17 @@ fn claim_language_code(seen: &mut HashMap<String, String>, code: &str, file_name
 fn assert_language_file_unchanged(path: &std::path::Path, expected: &str) -> Result<(), String> {
     // 生成任务可能持续数分钟；保存前比较扫描快照，避免覆盖这期间尚未重新扫描的人工修改或删除。
     // Generation can take minutes; compare the scanned snapshot before saving so intervening manual edits or deletions cannot be overwritten.
-    if path.exists() {
-        let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| "Language file is no longer valid UTF-8")?.trim_start_matches('\u{feff}');
-        if expected.is_empty() || crate::update_trust::hex_sha256(text.as_bytes()) != expected {
-            return Err("Language file changed after scanning. Refresh it before generating again; the current file was preserved.".into());
+    let text = match read_language_file(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if expected.is_empty() { return Ok(()); }
+            return Err("Language file was deleted after scanning; it has not been recreated.".into());
         }
-    } else if !expected.is_empty() {
-        return Err("Language file was deleted after scanning; it has not been recreated.".into());
+        Err(error) => return Err(error.to_string()),
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    if expected.is_empty() || crate::update_trust::hex_sha256(text.as_bytes()) != expected {
+        return Err("Language file changed after scanning. Refresh it before generating again; the current file was preserved.".into());
     }
     Ok(())
 }
@@ -354,7 +365,7 @@ fn assert_language_code_unused(directory: &std::path::Path, identity: &str, code
         if entry.file_name() == std::ffi::OsStr::new(identity) || !entry.file_type().map_err(|error| error.to_string())?.is_file() { continue; }
         let path = entry.path();
         if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json")) { continue; }
-        if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(text) = read_language_file(&path) {
             if let Ok(existing) = serde_json::from_str::<LanguagePackPayload>(text.trim_start_matches('\u{feff}')) {
                 let declared = normalize_language_code(&existing.code);
                 let declared = if declared.is_empty() { normalize_language_code(path.file_stem().and_then(|value| value.to_str()).unwrap_or("")) } else { declared };
@@ -382,7 +393,7 @@ pub fn start_language_pack_watcher(app: AppHandle, state: AppState) {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             if let Ok(current) = fingerprint() {
-                if previous.as_ref().is_some_and(|previous| previous != &current) {
+                if previous.as_ref() != Some(&current) {
                     // 外部编辑器不经过保存命令；目录变更通知让所有窗口重新读取相同词典。
                     // External editors bypass save commands; directory-change events make every window reload the same dictionaries.
                     let _ = app.emit("language-packs-changed", ());
@@ -420,8 +431,8 @@ pub fn save_language_pack(mut pack: LanguagePackPayload, app: AppHandle, state: 
     if pack.source_locale.trim().is_empty() {
         pack.source_locale = "en".into();
     }
-    // Ensure every saved translation has a status record. Frontend incremental updates
-    // normally provide these values, while this fallback keeps direct/manual callers valid.
+    // 确保每条已保存翻译都具备状态基线；增量更新通常已携带，该兜底兼容手工或直调保存。
+    // Ensure every saved translation has a status record. Frontend incremental updates normally provide these values, while this fallback keeps direct/manual callers valid.
     for (key, translation) in &pack.messages {
         let status = pack.message_status.entry(key.clone()).or_default();
         if status.translation_hash.is_empty() {
@@ -462,12 +473,15 @@ fn resolve_language_file(directory: &std::path::Path, file_name: &str) -> Result
         || file_name.contains(['/', '\\', ':'])
     { return Err("Invalid language file identity".into()); }
     let target = directory.join(name);
-    if let Ok(metadata) = fs::symlink_metadata(&target) {
-        if !metadata.is_file() || metadata.file_type().is_symlink() { return Err("Language file must be a regular local file".into()); }
-        let parent = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-        if fs::canonicalize(&target).map_err(|error| error.to_string())?.parent() != Some(parent.as_path()) {
-            return Err("Language file is outside the active directory".into());
-        }
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_file() { return Err("Language file must be a regular local file".into()); }
+    let parent = fs::canonicalize(directory).map_err(|error| error.to_string())?;
+    if fs::canonicalize(&target).map_err(|error| error.to_string())?.parent() != Some(parent.as_path()) {
+        return Err("Language file is outside the active directory".into());
     }
     Ok(target)
 }
@@ -480,11 +494,13 @@ pub fn delete_language_pack(code: String, file_name: Option<String>, app: AppHan
     }
     let identity = file_name.filter(|name| !name.is_empty()).unwrap_or_else(|| format!("{}.json", normalized));
     let target = resolve_language_file(&language_pack_dir(&state), &identity)?;
-    if !target.exists() { return Ok(false); }
     // 使用扫描返回的真实文件名，而不是语言代码猜测路径；持久删除标记防止旧安装资源重新复制回来。
     // Use the scanned filename rather than guessing from the locale; durable tombstones prevent legacy resources from restoring deleted packs.
-    crate::paths::mark_language_pack_deleted(&state.paths, &identity, &normalized)?;
-    fs::remove_file(target).map_err(|error| error.to_string())?;
+    match fs::remove_file(target) {
+        Ok(()) => crate::paths::mark_language_pack_deleted(&state.paths, &identity, &normalized)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    }
     let _ = app.emit("language-packs-changed", ());
     app_log::info(&state.paths, "i18n", format!("deleted language pack {}", normalized));
     Ok(true)
@@ -564,15 +580,31 @@ fn translate_ui_text_blocking(
     // Resolve the selected provider's credential in the backend so the frontend cannot copy it or send it to another provider.
     let api_key = state.settings.lock().map_err(|_| "Settings are unavailable".to_string())?
         .translation_api_keys.get(&normalized_provider).cloned().unwrap_or_default();
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(24))
-        .user_agent("ClipAnchor-i18n/desktop")
-        .build()
-        .map_err(|error| error.to_string())?;
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(24))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("ClipAnchor-i18n/desktop")
+            .build()
+            .map_err(|_| "TRANSLATION_NETWORK_ERROR".to_string())
+    }).as_ref().map_err(Clone::clone)?;
     match normalized_provider.as_str() {
-        "uapis" => translate_with_uapis(&client, &normalized_target, &text, &api_key, state),
-        _ => translate_with_mymemory(&client, &normalized_target, &text, &api_key, state),
+        "uapis" => translate_with_uapis(client, &normalized_target, &text, &api_key, state),
+        _ => translate_with_mymemory(client, &normalized_target, &text, &api_key, state),
     }
+}
+
+fn translation_response(request: reqwest::blocking::RequestBuilder) -> Result<serde_json::Value, String> {
+    const LIMIT: u64 = 1024 * 1024;
+    let response = request.send().map_err(|_| "TRANSLATION_NETWORK_ERROR")?;
+    let status = response.status();
+    if status.as_u16() == 429 { return Err("TRANSLATION_RATE_LIMITED".into()); }
+    if !status.is_success() { return Err(format!("TRANSLATION_HTTP_ERROR:{}", status.as_u16())); }
+    let mut payload = Vec::new();
+    response.take(LIMIT + 1).read_to_end(&mut payload).map_err(|_| "TRANSLATION_RESPONSE_ERROR")?;
+    if payload.len() as u64 > LIMIT { return Err("TRANSLATION_RESPONSE_ERROR".into()); }
+    serde_json::from_slice(&payload).map_err(|_| "TRANSLATION_INVALID_RESPONSE".into())
 }
 
 fn translate_with_mymemory(client: &reqwest::blocking::Client, target_code: &str, text: &str, api_key: &str, state: &AppState) -> Result<String, String> {
@@ -594,28 +626,17 @@ fn translate_with_mymemory(client: &reqwest::blocking::Client, target_code: &str
         "https://api.mymemory.translated.net/get",
         &params,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|_| "TRANSLATION_NETWORK_ERROR")?;
     let mut request = client.get(url);
     if !api_key.is_empty() && !api_key.contains('@') {
         request = request.header("X-Mymemory-Key", api_key);
     }
-    let response = request
-        .send()
-        .map_err(|_| "TRANSLATION_NETWORK_ERROR".to_string())?;
-    let status = response.status();
-    let payload = response.text().map_err(|_| "TRANSLATION_RESPONSE_ERROR".to_string())?;
-    if !status.is_success() {
-        if status.as_u16() == 429 {
-            return Err("TRANSLATION_RATE_LIMITED".into());
-        }
-        return Err(format!("TRANSLATION_HTTP_ERROR:{}", status.as_u16()));
-    }
-    let value: serde_json::Value = serde_json::from_str(&payload).map_err(|_| "TRANSLATION_INVALID_RESPONSE".to_string())?;
+    let value = translation_response(request)?;
     extract_json_text(&value, &[&["responseData", "translatedText"], &["translatedText"], &["matches", "0", "translation"]])
         .filter(|translated| !translated.trim().is_empty())
         .ok_or_else(|| {
             app_log::warn(&state.paths, "i18n", "MyMemory response did not contain translated text");
-            "Translation response is missing translated text".to_string()
+            "TRANSLATION_MISSING_TEXT".to_string()
         })
 }
 
@@ -627,7 +648,7 @@ fn translate_with_uapis(client: &reqwest::blocking::Client, target_code: &str, t
         "https://uapis.cn/api/v1/translate/text",
         &[("to_lang", target_code)],
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|_| "TRANSLATION_NETWORK_ERROR")?;
     let mut request = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -637,18 +658,7 @@ fn translate_with_uapis(client: &reqwest::blocking::Client, target_code: &str, t
         // UAPI uses standard Bearer authentication; sending only the documented header avoids duplicating a secret into an undefined custom header.
         request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", api_key));
     }
-    let response = request
-        .send()
-        .map_err(|_| "TRANSLATION_NETWORK_ERROR".to_string())?;
-    let status = response.status();
-    let payload = response.text().map_err(|_| "TRANSLATION_RESPONSE_ERROR".to_string())?;
-    if !status.is_success() {
-        if status.as_u16() == 429 {
-            return Err("TRANSLATION_RATE_LIMITED".into());
-        }
-        return Err(format!("TRANSLATION_HTTP_ERROR:{}", status.as_u16()));
-    }
-    let value: serde_json::Value = serde_json::from_str(&payload).map_err(|_| "TRANSLATION_INVALID_RESPONSE".to_string())?;
+    let value = translation_response(request)?;
     extract_json_text(&value, &[
         &["data", "translated_text"],
         &["data", "translatedText"],
@@ -670,7 +680,7 @@ fn translate_with_uapis(client: &reqwest::blocking::Client, target_code: &str, t
     .filter(|translated| !translated.trim().is_empty())
     .ok_or_else(|| {
         app_log::warn(&state.paths, "i18n", "UAPI response did not contain translated text");
-        "Translation response is missing translated text".to_string()
+        "TRANSLATION_MISSING_TEXT".to_string()
     })
 }
 
@@ -731,6 +741,7 @@ fn find_translation_string(value: &serde_json::Value) -> Option<String> {
 pub fn read_clipboard_text_for_input(state: State<'_, AppState>) -> Result<String, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     let text = clipboard.get_text().map_err(|error| error.to_string())?;
+    if text.len() > super::MAX_CREDENTIAL_BYTES { return Err("credentialTooLong".into()); }
     // API Key 读取只记录字符数量，不记录内容，既能诊断 macOS 粘贴问题，也不会把密钥写入日志。
     // API-key reads log only character count, never content, so macOS paste issues remain diagnosable without leaking credentials.
     app_log::info(&state.paths, "i18n", format!("clipboard text read for settings input: {} character(s)", text.chars().count()));

@@ -13,11 +13,15 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/SELFEMO/ClipAnchor/releases/latest">
+    <img src="https://img.shields.io/github/v/release/SELFEMO/ClipAnchor?display_name=release&label=Release" alt="Latest Release" />
+  </a>
+</p>
+
 ## Overview
 
 ClipAnchor is a cross-platform clipboard pinning tool built with Rust, Tauri, and React. It monitors copied text, images, and files in the background, turns them into compact desktop popups, and saves non-sensitive content into local history. Important items can be favorited, pinned again, copied back to the clipboard, searched, and managed from the history list.
-
-**v2.1.0 is in development and has not been released.** It adds **Quick Entry** on Windows and macOS so you can paste recently copied text or a saved snippet into the field where you’re typing.
 
 ClipAnchor is designed to stay **portable** and **quiet**. Portable layouts keep a `data/` folder beside the executable. Homebrew installations use a separate [user data folder](#data-location). When launched at system startup, ClipAnchor enters Lite mode by default: no main window is shown, while the tray icon, clipboard monitor, and database service keep running silently.
 
@@ -31,23 +35,21 @@ Before public release or production use, review the code, test every target plat
 
 ## Current Verification Status
 
-**v2.1.0** — The local release build succeeded on Apple Silicon (ARM64). The standalone app and the app inside the DMG passed strict signature checks. First launch, permissions and Quick Entry after installation still need testing. Windows, Linux and Intel Mac testing is pending.
+This table summarizes previous builds and tests. For verification results specific to a release, see its notes on [GitHub Releases](https://github.com/SELFEMO/ClipAnchor/releases).
 
-### v2.0.1 and earlier builds
-
-Both multi-architecture builds succeeded for the v2.0.1 development version. `npm run desktop:build:windows:all` produced six installers and `npm run desktop:build:linux:all` produced four packages.
+Previous builds targeting x64 and ARM64 produced six installers with `npm run desktop:build:windows:all` and four packages with `npm run desktop:build:linux:all`.
 
 | Platform | Architecture | Build and packaging | Runtime and upgrades |
 |---|---|---|---|
-| Windows | x64 | This run produced one NSIS EXE and two MSIs (`en-US` and `zh-CN`). | Earlier smoke tests passed for desktop startup, the tray, clipboard, history, updates and CLI. |
-| Windows | ARM64 | This run produced one NSIS EXE and two MSIs (`en-US` and `zh-CN`). An earlier native build passed offline installer integrity checks. | Testing on Windows ARM64 hardware is pending. |
-| Windows | x86 | An earlier native build produced installers that passed offline integrity checks. This run skipped x86. | Installation, runtime, upgrades and removal on x86 hardware are pending. |
-| Linux | x64 | This run produced a DEB and an RPM. An earlier native build succeeded on Ubuntu x64. | Earlier Ubuntu x64 smoke tests covered startup, the tray, clipboard, history, Lite-mode autostart and core settings. |
-| Linux | ARM64 | This run produced a DEB and an RPM. An earlier build cross-compiled and linked successfully on Ubuntu x64. | Testing on Linux ARM64 hardware is pending. |
-| macOS | ARM64 | Local APP and DMG builds succeeded. | Earlier APP/DMG runtime smoke tests passed on Apple Silicon. |
-| macOS | x64 | Local APP and DMG builds succeeded. `release-v1.0.2` included the Intel DMG. | Testing on an Intel Mac is pending. |
+| Windows | x64 | The build produced one NSIS EXE and two MSIs (`en-US` and `zh-CN`). | Earlier smoke tests passed for desktop startup, the tray, clipboard, history, updates and CLI. |
+| Windows | ARM64 | The build produced one NSIS EXE and two MSIs (`en-US` and `zh-CN`). An earlier native build passed offline installer integrity checks. | Testing on Windows ARM64 hardware is pending. |
+| Windows | x86 | An earlier native build produced installers that passed offline integrity checks. The dual-architecture build excludes x86. | Installation, runtime, upgrades and removal on x86 hardware are pending. |
+| Linux | x64 | The build produced a DEB and an RPM. An earlier native build succeeded on Ubuntu x64. | Earlier Ubuntu x64 smoke tests covered startup, the tray, clipboard, history, Lite-mode autostart and core settings. |
+| Linux | ARM64 | The build produced a DEB and an RPM. An earlier build cross-compiled and linked successfully on Ubuntu x64. | Testing on Linux ARM64 hardware is pending. |
+| macOS | ARM64 | Local APP and DMG release builds succeeded. The standalone app and the app inside the DMG passed strict signature checks. | Earlier APP/DMG runtime smoke tests passed on Apple Silicon. First launch, permissions and Quick Entry after installation still need testing. |
+| macOS | x64 | Local APP and DMG builds succeeded. A previous release included the Intel DMG. | Testing on an Intel Mac is pending. |
 
-All four locally rebuilt v2.0.1 Linux packages passed offline checks for integrity, ELF architecture and the required `secret-tool` dependency. Both portable directories passed earlier integrity and architecture checks. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
+All four locally rebuilt Linux packages passed offline checks for integrity, ELF architecture and the required `secret-tool` dependency. Both portable directories passed earlier integrity and architecture checks. See [Linux desktop notes](#linux-desktop-notes) for shortcut and window placement limits.
 
 Installation, desktop use, in-app upgrades and removal still need testing on each target for these builds. Installation through the Homebrew tap also needs verification on macOS and Linux.
 
@@ -84,7 +86,7 @@ Download the installer from [GitHub Releases](https://github.com/SELFEMO/ClipAnc
 
 ClipAnchor targets GNU/Linux with glibc. Run `uname -m` on the destination machine. Choose **x64** for `x86_64` or **ARM64** for `aarch64`. Check any suggestion on the [download page](https://selfemo.github.io/ClipAnchor/#download) against this result. If the CPU is unknown, select it manually. Choose DEB or RPM for your distribution and keep the same format when upgrading.
 
-Use a file listed in the selected release. For example, the Linux assets in [release-v1.0.2](https://github.com/SELFEMO/ClipAnchor/releases/tag/release-v1.0.2) are x64 only. If your combination is missing, [build from source](#build-linux-installers) or wait for a matching asset.
+Available Linux architectures and package formats may vary by release. Check the asset list for the selected release. If your combination is missing, [build from source](#build-linux-installers) or wait for a matching asset.
 
 From the download directory, run `sha256sum ./ClipAnchor_Linux_x64.deb` with your actual filename. Compare the full result with the GitHub SHA-256 for that file. Stop if the digest is missing or differs. Quit ClipAnchor and back up the [active data folder](#data-location) before upgrading or removing it.
 
@@ -95,7 +97,7 @@ From the download directory, run `sha256sum ./ClipAnchor_Linux_x64.deb` with you
 
 Both packages install `/usr/bin/clipanchor` under the package name `clip-anchor`. Use one channel at a time and keep the package manager’s dependency and signature checks enabled. The desktop requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator. Package names vary by distribution.
 
-**Compatibility.** Both v2.0.1 executables built on Ubuntu 26.04.1 LTS (glibc 2.43) require the `GLIBC_2.39` symbol version. Older systems may fail to load them. No minimum distribution release has been verified. For older systems, follow [Tauri’s guidance on choosing a build environment](https://v2.tauri.app/distribute/debian/).
+**Compatibility.** Linux executables built on Ubuntu 26.04.1 LTS (glibc 2.43) require the `GLIBC_2.39` symbol version. Older systems may fail to load them. No minimum distribution release has been verified. For older systems, follow [Tauri’s guidance on choosing a build environment](https://v2.tauri.app/distribute/debian/).
 
 #### Translation keys on Linux
 
@@ -633,7 +635,7 @@ A foreground prompt appears only when a compatible package is ready to install. 
 - Linux system updates require the running architecture (x64 or ARM64), Tauri’s DEB/RPM marker, the distribution’s `ID` or `ID_LIKE` and the installed `clip-anchor` package record to agree. ClipAnchor resolves the executable path and checks ownership with `dpkg-query` or `rpm`. Ambiguous ownership or a missing asset stops automatic updates. It never substitutes another architecture or format. Update portable copies manually.
 - For Homebrew, use the upgrade command in the table above. ClipAnchor skips installer downloads when it identifies a managed copy from the Caskroom app link or Linux Cellar path.
 
-**Upgrading from 1.0.2.** That client requires a separate checksum file. For the first release without one, upgrade once via Homebrew or install the matching package manually. Subsequent builds use the GitHub digest directly.
+**Upgrading from legacy checksum-file releases.** If your client requires a separate checksum file, use Homebrew or install the matching package manually for the first upgrade to a release without one. Subsequent upgrades use the GitHub digest directly.
 
 ClipAnchor caches packages in `updates/` under the [active data directory](#data-location). It reuses a complete file only if the asset URL fingerprint, expected size and SHA-256 match. Reusing a cached file leaves older packages in place. For a new download, ClipAnchor uses HTTPS with approved GitHub hosts, writes to a temporary file and renames it after verification. Only then does it remove older packages. A cleanup failure produces a warning and does not block the update.
 
@@ -692,9 +694,9 @@ Actual output depends on the host operating system, CPU architecture, and instal
 3. Confirm each [GitHub asset](https://docs.github.com/en/rest/releases/assets) has `state: uploaded` and a `sha256:` digest with 64 hexadecimal digits. Leave **Set as a pre-release** off and publish. For a preview, use `pre-release-vX.Y.Z` and select **Set as a pre-release**.
 4. Review the [Homebrew workflow](.github/workflows/homebrew.yml). It checks the release tag against Cargo. The Cask requires both DMGs. The Formula tracks each Linux DEB’s version, URL and SHA-256 independently. A missing or unfinished ARM64 upload leaves its previous entry intact, or omits it on first publication. The x64 Formula entry and the Cask can still advance. Duplicate assets, unexpected URLs or invalid digests on uploaded targets stop the sync before any recipe is written.
 
-The workflow reads ClipAnchor with `contents: read`. The existing `HOMEBREW_TAP_TOKEN` needs **Contents → Read and write** only on `SELFEMO/homebrew-tap`. It pushes only changed ClipAnchor recipes from the [templates](.github/homebrew/) to `main`. The old root recipes remain frozen pending installation and migration checks.
+The workflow reads ClipAnchor with `contents: read`. The existing `HOMEBREW_TAP_TOKEN` needs **Contents → Read and write** only on `SELFEMO/homebrew-tap`. It pushes only changed ClipAnchor recipes from the [templates](.github/homebrew/) to `main`.
 
-**Manual sync.** After adding missing assets or resolving a push conflict, open [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original `release_tag` (for example, `release-v1.0.2`). This uses the current logic and the tagged Cargo version. It skips older versions independently for the Cask and each Linux architecture. Unchanged recipes produce no commit.
+**Manual sync.** After adding missing assets or resolving a push conflict, open [Publish ClipAnchor to Homebrew](https://github.com/SELFEMO/ClipAnchor/actions/workflows/homebrew.yml) → **Run workflow**, select `main` and enter the original `release_tag` (in the form `release-vX.Y.Z`). This uses the current logic and the tagged Cargo version. It skips older versions independently for the Cask and each Linux architecture. Unchanged recipes produce no commit.
 
 Never replace an existing installer under a published tag. Bump the patch version for fixes. Sync rejects a changed digest already pinned under the same tag. GitHub digests verify file contents against the uploaded assets. They do not authenticate the developer or protect against a compromised publishing account.
 

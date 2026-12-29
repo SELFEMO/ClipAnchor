@@ -15,6 +15,8 @@ const linuxAssets = {
 };
 const formulaBlock = /^  on_(intel|arm) do\r?\n(.*?)^  end(?:\r?\n|$)/gms;
 
+// 解析现有 Formula 的单架构或双架构锁定信息，用于在增量同步时保留另一架构的已发布摘要。
+// Parse existing single- or dual-arch Linux Formula pins so partial syncs preserve the other architecture.
 function linuxPins(recipe) {
   const pins = {};
   if (recipe === undefined) return pins;
@@ -56,6 +58,8 @@ function releaseDigest(release, assetName) {
   return sha;
 }
 
+// 仅允许正式 release-vX.Y.Z 且版本单调递增的发行版更新配方，并禁止同一 tag 下替换已锁定资产摘要。
+// Allow only stable, monotonically newer release-vX.Y.Z tags and reject digest changes under the same tag.
 export function selectRelease(release, cargoVersion, current) {
   const tag = release.tag_name;
   if (release.draft || release.prerelease || tag.startsWith('pre-release-v')) return null;
@@ -118,6 +122,8 @@ export function selectRelease(release, cargoVersion, current) {
   return packages.length ? { tag, version: cargoVersion, packages } : null;
 }
 
+// 根据已就绪架构数量将模板渲染为双架构 Cask 及单/双架构 Linux Formula。
+// Render templates into the dual-arch Cask and single- or dual-arch Linux Formula based on available assets.
 export function renderRecipes({ tag, version, packages }) {
   const recipes = {};
   for (const { path, template, name, hashes, pins } of packages) {
@@ -127,8 +133,8 @@ export function renderRecipes({ tag, version, packages }) {
         const pin = pins[arch];
         if (!pin) return '';
         const spec = pins.intel && pins.arm
-          ? block + '\n'
-          : body.replace(/^  /gm, '') + '\n  depends_on arch: :' + linuxAssets[arch].cpu + '\n';
+          ? block
+          : body.replace(/^  /gm, '') + '  depends_on arch: :' + linuxAssets[arch].cpu + '\n';
         return spec.replace('@URL@', pin.url).replace('@VERSION@', pin.version).replace('@SHA256@', pin.sha);
       });
       continue;
@@ -145,6 +151,9 @@ export function renderRecipes({ tag, version, packages }) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const api = 'repos/' + process.env.GITHUB_REPOSITORY + '/releases/';
   const { RELEASE_ID, RELEASE_TAG } = process.env;
+  if (!/^release-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(RELEASE_TAG)) {
+    throw new Error('Expected release-vX.Y.Z.');
+  }
   const endpoint = RELEASE_ID || 'tags/' + encodeURIComponent(RELEASE_TAG);
   const release = JSON.parse(execFileSync('gh', ['api', api + endpoint], { encoding: 'utf8' }));
   if (release.tag_name !== RELEASE_TAG) throw new Error('Release tag changed since publication.');

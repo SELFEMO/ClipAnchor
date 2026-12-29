@@ -30,6 +30,8 @@ export function PositionMap({ settings, t, onSave }) {
     setDraft((current) => ({ x: clamp(current.x, 0, maxX), y: clamp(current.y, 0, maxY) }));
   }, [maxX, maxY]);
 
+  // 以模拟弹窗中心对齐指针坐标并按可用边界归一化，使拖动结果与真实弹窗屏幕坐标保持一致。
+  // Centers the mock popup on the pointer and normalizes within usable bounds so drag output matches real screen coordinates.
   function updateFromPointer(event) {
     const rect = mapRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -45,6 +47,7 @@ export function PositionMap({ settings, t, onSave }) {
   }
 
   function beginDrag(event) {
+    if (event.button !== 0) return;
     event.preventDefault();
     updateFromPointer(event);
     event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -80,7 +83,7 @@ export function PositionMap({ settings, t, onSave }) {
       <div
         ref={mapRef}
         className="position-map-canvas"
-        style={{ aspectRatio: `${Math.max(1, Math.round(maxX))} / ${Math.max(1, Math.round(maxY))}` }}
+        style={{ aspectRatio: screenWidth / screenHeight }}
         onPointerDown={beginDrag}
         onPointerMove={(event) => event.buttons === 1 && updateFromPointer(event)}
       >

@@ -17,19 +17,19 @@ export function DataSection({
   clearData,
   logManagementHintLines,
   logStatus,
+  logRetentionDays,
   updateLogRetentionDays,
   openLogFolder,
   refreshUsage,
   clearLogFiles
 }) {
-  const logRetentionDays = Number(logStatus?.retention_days || boot.settings?.log_retention_days || 7);
   return (
     <>
       <div className="settings-card wide data-card full-data-card">
         <h2><Database size={18} /> {t('data')}</h2>
         <div className="data-management-primary-row">
           <div className="data-summary-strip"><span>{t('dataUsage')}</span><strong>{dataUsage?.display || '...'}</strong></div>
-          <label className="scale-step-row history-limit-row"><SettingName help={t('helpHistoryLimit')}>{t('historyLimit')}</SettingName><Stepper value={historyLimit} min={0} max={10000} step={100} suffix={historyLimit === 0 ? ` ${t('unlimited')}` : ''} onChange={setHistoryLimit} onReset={() => setHistoryLimit(0)} resetLabel={t('resetScale')} /></label>
+          <label className="scale-step-row history-limit-row"><SettingName help={t('helpHistoryLimit')}>{t('historyLimit')}</SettingName><Stepper value={historyLimit} min={0} max={10000} step={100} suffix={historyLimit === 0 ? ` ${t('unlimited')}` : ''} onChange={setHistoryLimit} onReset={() => setHistoryLimit(0)} resetLabel={t('resetDefault')} /></label>
         </div>
         <label className="vertical database-path-field"><SettingName>{t('dbPath')}</SettingName><input className="portable-path-input" readOnly dir="ltr" spellCheck="false" value={boot.paths.database} title={boot.paths.database} onFocus={selectPortablePath} onDoubleClick={selectPortablePath} /></label>
         <div className="old-history-cleanup">
@@ -64,7 +64,7 @@ export function DataSection({
             <span className="log-size-pill">{logStatus?.display_size || '...'}</span>
           </div>
           <div className="log-control-grid">
-            <label className="scale-step-row log-retention-row"><SettingName help={t('helpLogRetentionDays')}>{t('logRetentionDays')}</SettingName><Stepper value={logRetentionDays} min={1} max={90} step={1} suffix={` ${t('days')}`} onChange={updateLogRetentionDays} onReset={() => updateLogRetentionDays(7)} resetLabel={t('resetScale')} /></label>
+            <label className="scale-step-row log-retention-row"><SettingName help={t('helpLogRetentionDays')}>{t('logRetentionDays')}</SettingName><Stepper value={logRetentionDays} min={1} max={90} step={1} suffix={` ${t('days')}`} onChange={updateLogRetentionDays} onReset={() => updateLogRetentionDays(7)} resetLabel={t('resetDefault')} /></label>
             <label className="vertical log-path-field"><SettingName>{t('logPath')}</SettingName><input className="portable-path-input" readOnly dir="ltr" spellCheck="false" value={logStatus?.directory || boot.paths.logs || ''} title={logStatus?.directory || boot.paths.logs || ''} onFocus={selectPortablePath} onDoubleClick={selectPortablePath} /></label>
           </div>
           <div className="log-file-strip">

@@ -1,9 +1,11 @@
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { linuxReleaseTarget, readLinuxElf } from './toolchain.mjs';
+import { linuxReleaseTarget, readLinuxElf, resolveRepoRoot } from './toolchain.mjs';
 
+// 收集 Linux 便携版所需的共享库与资源，禁止符号链接越出所在目录并校验所有 .so 架构一致。
+// Collect Linux portable shared libraries and resources while confining symlinks and verifying .so ELF arches.
 function linuxExtras(release, cpu) {
   const library = /\.so(?:\..+)?$/i;
   const files = [];
@@ -35,6 +37,8 @@ function linuxExtras(release, cpu) {
   return files;
 }
 
+// 按平台经临时目录原子组装便携目录并写入便携标记与数据目录，若目标已存在则中止以保护用户数据。
+// Atomically assemble platform-specific portable payloads via a staging dir, aborting if the target exists.
 export function packagePortable(root = process.cwd(), platform = process.platform, output, targetTriple = '') {
   if (targetTriple && platform !== 'linux') throw new Error('--target is only supported for Linux portable packages.');
   const cpu = platform === 'linux' ? linuxReleaseTarget(targetTriple) : null;
@@ -55,25 +59,31 @@ export function packagePortable(root = process.cwd(), platform = process.platfor
   // 旧便携目录可能存有用户数据库，拒绝覆盖可以避免打包动作清空运行数据或混入旧文件。
   // Existing portable directories may hold user databases; refusing overwrite protects data and prevents stale payloads.
   mkdirSync(dirname(output), { recursive: true });
-  mkdirSync(output);
-  const executableName = platform === 'darwin' ? 'ClipAnchor.app' : platform === 'win32' ? 'clipanchor.exe' : 'clipanchor';
-  cpSync(payload, join(output, executableName), { recursive: platform === 'darwin', dereference: false });
-  if (extras) {
-    for (const { name, directory, link } of extras) {
-      const dest = join(output, name);
-      if (directory) mkdirSync(dest);
-      else if (link) symlinkSync(link, dest);
-      else cpSync(join(release, name), dest);
+  const stage = mkdtempSync(join(dirname(output), '.portable-'));
+  try {
+    const executableName = platform === 'darwin' ? 'ClipAnchor.app' : platform === 'win32' ? 'clipanchor.exe' : 'clipanchor';
+    cpSync(payload, join(stage, executableName), { recursive: platform === 'darwin', dereference: false });
+    if (extras) {
+      for (const { name, directory, link } of extras) {
+        const dest = join(stage, name);
+        if (directory) mkdirSync(dest);
+        else if (link) symlinkSync(link, dest);
+        else cpSync(join(release, name), dest);
+      }
+    } else {
+      const library = platform === 'darwin' ? /\.dylib$/i : /\.dll$/i;
+      for (const entry of readdirSync(release, { withFileTypes: true })) {
+        if (entry.isFile() && library.test(entry.name)) cpSync(join(release, entry.name), join(stage, entry.name));
+      }
+      if (existsSync(join(release, 'resources'))) cpSync(join(release, 'resources'), join(stage, 'resources'), { recursive: true });
     }
-  } else {
-    const library = platform === 'darwin' ? /\.dylib$/i : /\.dll$/i;
-    for (const entry of readdirSync(release, { withFileTypes: true })) {
-      if (entry.isFile() && library.test(entry.name)) cpSync(join(release, entry.name), join(output, entry.name));
-    }
-    if (existsSync(join(release, 'resources'))) cpSync(join(release, 'resources'), join(output, 'resources'), { recursive: true });
+    if (platform === 'win32') writeFileSync(join(stage, 'ClipAnchor.portable'), '');
+    if (platform !== 'darwin') mkdirSync(join(stage, 'data'));
+    renameSync(stage, output);
+  } catch (error) {
+    rmSync(stage, { recursive: true, force: true });
+    throw error;
   }
-  if (platform === 'win32') writeFileSync(join(output, 'ClipAnchor.portable'), '');
-  if (platform !== 'darwin') mkdirSync(join(output, 'data'));
   return output;
 }
 
@@ -87,7 +97,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       throw new Error('Usage: node scripts/package-portable.mjs [output] [--target <triple>]');
     }
     const destination = positionals[0] ? resolve(positionals[0]) : undefined;
-    const output = packagePortable(process.cwd(), process.platform, destination, values.target?.[0]);
+    const output = packagePortable(resolveRepoRoot(), process.platform, destination, values.target?.[0]);
     console.log(`Portable package prepared under ${output}`);
   } catch (error) {
     console.error(error.message);

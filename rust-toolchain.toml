@@ -1,3 +1,5 @@
+# 锁定稳定版工具链与最小组件集，保证跨平台构建与格式/静态检查行为一致。
+# Pin the stable toolchain with the minimal profile so formatting, linting, and builds stay consistent across platforms.
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]

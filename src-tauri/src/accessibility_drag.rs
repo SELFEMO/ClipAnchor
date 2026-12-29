@@ -1,3 +1,6 @@
+// 旧版 macOS 辅助功能引导的原生拖拽覆盖视图，用于将 ClipAnchor.app 直接拖入系统设置列表。
+// Native drag overlay view for legacy macOS Accessibility onboarding so users can drag ClipAnchor.app directly into System Settings.
+
 use objc::{
     declare::ClassDecl,
     msg_send,
@@ -7,6 +10,8 @@ use objc::{
 };
 use std::{ffi::CString, os::unix::ffi::OsStrExt, ptr};
 
+// SAFETY: Rect 实现 CGRect 的 ObjC 编码布局；三个不同值的静态字节地址用作关联对象键，session 强引用 view 以防拖拽途中被提前释放。
+// SAFETY: Rect encodes the CGRect ObjC layout; three distinct static byte addresses serve as associated-object keys, and session retains view to keep it alive mid-drag.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Rect {
@@ -57,14 +62,32 @@ extern "C" fn mouse_dragged(view: &Object, _: Sel, _: *mut Object) {
         let down = StrongPtr::retain(down);
         objc_setAssociatedObject(view, &MOUSE_DOWN, ptr::null_mut(), RETAIN_NONATOMIC);
         let url = objc_getAssociatedObject(view, &BUNDLE);
+        if url.is_null() {
+            return;
+        }
+        let (Some(workspace_class), Some(item_class), Some(array_class)) = (
+            Class::get("NSWorkspace"), Class::get("NSDraggingItem"), Class::get("NSArray"),
+        ) else {
+            return;
+        };
         let path: *mut Object = msg_send![url, path];
-        let workspace: *mut Object = msg_send![Class::get("NSWorkspace").unwrap(), sharedWorkspace];
+        let workspace: *mut Object = msg_send![workspace_class, sharedWorkspace];
+        if path.is_null() || workspace.is_null() {
+            return;
+        }
         let icon: *mut Object = msg_send![workspace, iconForFile: path];
-        let item: *mut Object = msg_send![Class::get("NSDraggingItem").unwrap(), alloc];
-        let item = StrongPtr::new(msg_send![item, initWithPasteboardWriter: url]);
+        let item: *mut Object = msg_send![item_class, alloc];
+        let item: *mut Object = msg_send![item, initWithPasteboardWriter: url];
+        if item.is_null() {
+            return;
+        }
+        let item = StrongPtr::new(item);
         let frame: Rect = msg_send![view, bounds];
         let _: () = msg_send![*item, setDraggingFrame: frame contents: icon];
-        let items: *mut Object = msg_send![Class::get("NSArray").unwrap(), arrayWithObject: *item];
+        let items: *mut Object = msg_send![array_class, arrayWithObject: *item];
+        if items.is_null() {
+            return;
+        }
         let session: *mut Object = msg_send![view, beginDraggingSessionWithItems: items event: *down source: view];
         if !session.is_null() {
             objc_setAssociatedObject(session, &REGION, view as *const Object as *mut Object, RETAIN_NONATOMIC);
@@ -78,13 +101,13 @@ extern "C" fn operation_mask(_: &Object, _: Sel, _: *mut Object, context: isize)
     if context == OUTSIDE_APPLICATION { COPY } else { 0 }
 }
 
-fn drag_view_class() -> &'static Class {
+fn drag_view_class() -> Option<&'static Class> {
     const NAME: &str = "ClipAnchorAccessibilityDragView";
     if let Some(class) = Class::get(NAME) {
-        return class;
+        return Some(class);
     }
-    let mut class = ClassDecl::new(NAME, Class::get("NSView").unwrap()).unwrap();
-    class.add_protocol(Protocol::get("NSDraggingSource").unwrap());
+    let mut class = ClassDecl::new(NAME, Class::get("NSView")?)?;
+    class.add_protocol(Protocol::get("NSDraggingSource")?);
     unsafe {
         class.add_method(sel!(acceptsFirstMouse:), accepts_first_mouse as extern "C" fn(&Object, Sel, *mut Object) -> BOOL);
         class.add_method(sel!(mouseDownCanMoveWindow), mouse_down_can_move_window as extern "C" fn(&Object, Sel) -> BOOL);
@@ -96,7 +119,7 @@ fn drag_view_class() -> &'static Class {
             operation_mask as extern "C" fn(&Object, Sel, *mut Object, isize) -> usize,
         );
     }
-    class.register()
+    Some(class.register())
 }
 
 #[tauri::command]
@@ -105,7 +128,10 @@ pub fn set_accessibility_drag_region(
     rect: Option<[f64; 4]>,
 ) -> Result<(), String> {
     let region = if let Some([x, y, width, height]) = rect {
-        if crate::accessibility_guide::uses_app_picker() {
+        if ![x, y, width, height].iter().all(|v| v.is_finite()) || width <= 0.0 || height <= 0.0 {
+            return Err("Invalid accessibility drag region".into());
+        }
+        if crate::accessibility_guide::uses_app_picker(crate::quick_entry_macos::macos_version()?) {
             return Err("This macOS version uses the app picker".into());
         }
         let bundle = crate::macos_native::current_app_bundle().ok_or("No running app bundle")?;
@@ -132,11 +158,21 @@ pub fn set_accessibility_drag_region(
             let _: () = msg_send![view, setFrame: frame];
             return;
         }
-        let url: *mut Object = msg_send![Class::get("NSURL").unwrap(),
+        let (Some(url_class), Some(view_class)) = (Class::get("NSURL"), drag_view_class()) else {
+            return;
+        };
+        let url: *mut Object = msg_send![url_class,
             fileURLWithFileSystemRepresentation: path.as_ptr() isDirectory: YES relativeToURL: ptr::null_mut::<Object>()
         ];
-        let view: *mut Object = msg_send![drag_view_class(), alloc];
-        let view = StrongPtr::new(msg_send![view, initWithFrame: frame]);
+        if url.is_null() {
+            return;
+        }
+        let view: *mut Object = msg_send![view_class, alloc];
+        let view: *mut Object = msg_send![view, initWithFrame: frame];
+        if view.is_null() {
+            return;
+        }
+        let view = StrongPtr::new(view);
         objc_setAssociatedObject(*view, &BUNDLE, url, RETAIN_NONATOMIC);
         objc_setAssociatedObject(webview, &REGION, *view, RETAIN_NONATOMIC);
         let _: () = msg_send![webview, addSubview: *view];

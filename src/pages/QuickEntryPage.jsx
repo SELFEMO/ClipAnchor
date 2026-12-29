@@ -1,16 +1,19 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { GripVertical, Keyboard, Pencil, Plus, Save, Search, TextCursorInput, Trash, X } from 'lucide-react';
 import { api } from '../api.js';
+import { createMutationQueue } from '../settingsState.js';
 import { formatShortcutForDisplay } from '../shortcutDisplay.js';
 import { useTransientScrollbar } from '../useTransientScrollbar.js';
 import { SettingsSoftDialog } from './settings/widgets.jsx';
 
 const PANEL_LIMIT = 10;
 
+// 使用原生 <dialog> 承载快捷短语编辑弹窗，在保存进行中禁止 Escape 取消与重复提交。
+// Host quick-entry editing in a native <dialog>, blocking Escape cancellation and duplicate submits while saving is in flight.
 export function QuickEntryEditor({ t, draft, onCancel, onSaved }) {
   const dialog = useRef(null);
-  const [text, setText] = useState(draft.text);
+  const [text, setText] = useState(draft.text || '');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -64,10 +67,15 @@ export function QuickEntryNotice({ t, entry, onChange, onMoved }) {
 
   async function promote() {
     setMoving(true);
+    setError('');
     try {
       const entries = await api.listQuickEntries();
-      await api.moveQuickEntry(entry.id, entries[PANEL_LIMIT - 1].id);
-      onChange({ ...entry, position: PANEL_LIMIT });
+      if (entries.length >= PANEL_LIMIT) {
+        await api.moveQuickEntry(entry.id, entries[PANEL_LIMIT - 1].id);
+        onChange({ ...entry, position: PANEL_LIMIT });
+      } else {
+        onChange(entries.find((item) => item.id === entry.id) || null);
+      }
       onMoved?.();
     } catch (error) {
       setError(String(error));
@@ -87,8 +95,10 @@ export function QuickEntryNotice({ t, entry, onChange, onMoved }) {
 }
 
 export default function QuickEntryPage({ t, titlebarContent, isMacOS, shortcut, onOpenShortcut, onEditingChange }) {
-  const pane = useRef(null);
-  useTransientScrollbar(pane);
+  const bindPane = useTransientScrollbar();
+  const queueMove = useMemo(createMutationQueue, []);
+  const requestRef = useRef(0);
+  const mounted = useRef(false);
   const [entries, setEntries] = useState(null);
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState(null);
@@ -101,18 +111,38 @@ export default function QuickEntryPage({ t, titlebarContent, isMacOS, shortcut, 
   const term = query.trim().toLowerCase();
 
   function refresh() {
-    api.listQuickEntries().then(setEntries).catch((error) => setError(String(error)));
+    if (!mounted.current) return;
+    const sequence = ++requestRef.current;
+    return api.listQuickEntries().then((next) => {
+      if (sequence !== requestRef.current) return;
+      setEntries(next);
+      setError('');
+    }).catch((error) => {
+      if (sequence === requestRef.current) setError(String(error));
+    });
   }
 
   useEffect(() => {
+    mounted.current = true;
     refresh();
+    return () => {
+      mounted.current = false;
+      requestRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isMacOS) return;
-    const checkPermission = () => api.bootstrap()
-      .then(({ capabilities }) => setPermissionRequired(!capabilities.quick_entry_accessibility_trusted))
-      .catch((error) => setError(String(error)));
+    let disposed = false;
+    const checkPermission = () => api.isAccessibilityTrusted()
+      .then((trusted) => { if (!disposed) setPermissionRequired(!trusted); })
+      .catch((error) => { if (!disposed) setError(String(error)); });
     checkPermission();
     window.addEventListener('focus', checkPermission);
-    return () => window.removeEventListener('focus', checkPermission);
+    return () => {
+      disposed = true;
+      window.removeEventListener('focus', checkPermission);
+    };
   }, [isMacOS]);
 
   useEffect(() => {
@@ -131,16 +161,19 @@ export default function QuickEntryPage({ t, titlebarContent, isMacOS, shortcut, 
     setTarget(null);
   }
 
-  async function move(entry, position) {
+  // 向下移动时目标槽位包含自身占位，因此需偏移 +1 以得到后端期望的插入锚点 beforeId。
+  // Moving downward accounts for the dragged item's own slot, offsetting by +1 to compute the backend's expected beforeId anchor.
+  function move(entry, position) {
     if (entry.position === position) return;
     const before = entries[position - 1 + (entry.position < position ? 1 : 0)];
-    try {
+    return queueMove(async () => {
       await api.moveQuickEntry(entry.id, before?.id ?? null);
+      if (!mounted.current) return;
       setSaved(entry.position > PANEL_LIMIT && position === PANEL_LIMIT ? { ...entry, position } : null);
-      refresh();
-    } catch (error) {
-      setError(String(error));
-    }
+      await refresh();
+    }).catch((error) => {
+      if (mounted.current) setError(String(error));
+    });
   }
 
   const deleteDialog = deleteTarget && {
@@ -216,7 +249,7 @@ export default function QuickEntryPage({ t, titlebarContent, isMacOS, shortcut, 
   const create = () => openEditor({ text: '' });
 
   return (
-    <section className="clipboard-pane scroll-area quick-entry-page" ref={pane}>
+    <section className="clipboard-pane scroll-area quick-entry-page" ref={bindPane}>
       {titlebarContent && createPortal(
         <>
           <label className="history-search-field">

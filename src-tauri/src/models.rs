@@ -1,7 +1,11 @@
+// 跨模块共享的数据模型、IPC 载荷、配置结构与全局运行时状态定义（注：ClipItem.is_pinned 在 DB 中表示“收藏”，在弹窗 temp_items 中表示“窗口置顶”）。
+// Shared domain models, IPC payloads, settings schemas, and global runtime state (note: ClipItem.is_pinned means "favorited" in DB and "window pinned" in popup temp_items).
 use crate::{paths, settings};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::{atomic::{AtomicBool, AtomicI64, AtomicU64}, Arc, Mutex}};
 
+// 区分剪贴板内容类型，供存储与界面选择对应的处理方式。
+// Identifies the clipboard content type for storage and display.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipKind {
@@ -11,6 +15,8 @@ pub enum ClipKind {
     Mixed,
 }
 
+// 历史记录与临时弹窗共享同一份内容结构。
+// History records and temporary popups share the same content schema.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClipItem {
     pub id: String,
@@ -28,6 +34,8 @@ pub struct ClipItem {
 pub type ClipRecord = ClipItem;
 pub type HistoryRecord = ClipRecord;
 
+// 将各项全局操作映射到用户配置的组合键。
+// Maps each global action to its configured key combination.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutSettings {
@@ -54,6 +62,8 @@ impl Default for ShortcutSettings {
     }
 }
 
+// 向界面报告冲突的快捷键、冲突类型及来源。
+// Reports the conflicting shortcut, conflict type, and source to the UI.
 #[derive(Clone, Debug, Serialize)]
 pub struct ShortcutConflictPayload {
     pub shortcut_key: String,
@@ -62,6 +72,8 @@ pub struct ShortcutConflictPayload {
     pub source: String,
 }
 
+// 指定 macOS 在何种情况下显示 Dock 图标。
+// Controls when macOS displays the Dock icon.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockVisibility {
@@ -70,6 +82,8 @@ pub enum DockVisibility {
     Never,
 }
 
+// 指定复制后主窗口的保留或隐藏策略。
+// Controls whether the main window stays open or hides after a copy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AfterCopyBehavior {
@@ -78,11 +92,17 @@ pub enum AfterCopyBehavior {
     Hide,
 }
 
+// 应用设置总结构，包含持久化偏好、运行期元信息与仅驻留内存的翻译凭据。
+// Application settings combining persisted preferences, runtime metadata, and memory-only translation credentials.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     #[serde(skip_deserializing)]
     pub settings_epoch: u64,
+    #[serde(skip)]
+    pub settings_recovered: bool,
+    #[serde(skip)]
+    pub history_storage_unavailable: bool,
     pub pin_service_enabled: bool,
     pub history_service_enabled: bool,
     pub clipboard_paused: bool,
@@ -127,6 +147,8 @@ pub struct AppSettings {
     pub shortcuts: ShortcutSettings,
 }
 
+// 在反序列化边界校验快捷输入默认选中项位于 0..=10 范围内。
+// Validates at the deserialization boundary that Quick Entry default selection stays within 0..=10.
 fn deserialize_quick_entry_selection<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     match u8::deserialize(deserializer)? {
         selection @ 0..=10 => Ok(selection),
@@ -134,10 +156,18 @@ fn deserialize_quick_entry_selection<'de, D: serde::Deserializer<'de>>(deseriali
     }
 }
 
+impl AppSettings {
+    pub fn history_capture_enabled(&self) -> bool {
+        self.history_service_enabled && !self.history_storage_unavailable
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             settings_epoch: 0,
+            settings_recovered: false,
+            history_storage_unavailable: false,
             pin_service_enabled: true,
             history_service_enabled: true,
             clipboard_paused: false,
@@ -178,6 +208,8 @@ impl Default for AppSettings {
 }
 
 
+// 向界面提供更新检查、下载与安装的进度和结果。
+// Reports progress and outcomes for update checks, downloads, and installation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateStatusPayload {
@@ -235,6 +267,8 @@ impl Default for UpdateStatusPayload {
 }
 
 
+// 用原文与译文的哈希跟踪单条翻译的修改状态。
+// Tracks edits to each translation using source and translation hashes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LanguageMessageStatus {
@@ -243,6 +277,8 @@ pub struct LanguageMessageStatus {
     pub modified: bool,
 }
 
+// 在语言包读写时一并传递语言元数据、译文与逐条修改状态。
+// Carries locale metadata, translations, and per-message edit status when reading or writing a language pack.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LanguagePackPayload {
@@ -297,6 +333,8 @@ impl Default for LanguagePackPayload {
     }
 }
 
+// 告诉前端当前平台是否支持弹窗定位和全局快捷键。
+// Tells the UI whether the platform supports popup positioning and global shortcuts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlatformCapabilities {
     pub platform: String,
@@ -304,6 +342,8 @@ pub struct PlatformCapabilities {
     pub global_shortcuts_supported: bool,
 }
 
+// 向前端一次提供初始化所需的设置、路径、平台能力、版本与启动问题。
+// Supplies settings, paths, capabilities, version, and startup issues together for UI initialization.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BootstrapPayload {
     pub settings: AppSettings,
@@ -313,6 +353,8 @@ pub struct BootstrapPayload {
     pub startup_issues: Vec<String>,
 }
 
+// 将运行目录与数据库路径以字符串形式提供给前端。
+// Exposes runtime directories and the database path to the UI as strings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PathPayload {
     pub data: String,
@@ -322,6 +364,8 @@ pub struct PathPayload {
     pub logs: String,
 }
 
+// 全局共享运行时状态；加锁顺序须严格遵守 storage_lock -> settings / (temp_items -> popup_sources)。
+// Global shared runtime state; lock acquisition must follow storage_lock -> settings / (temp_items -> popup_sources).
 #[derive(Clone)]
 pub struct AppState {
     pub paths: paths::DataPaths,
@@ -336,6 +380,8 @@ pub struct AppState {
 }
 
 impl AppState {
+    // 先准备运行目录并加载设置，再为各服务建立共享状态。
+    // Prepares runtime directories and loads settings before creating shared service state.
     pub fn new() -> Result<Self, String> {
         let paths = paths::resolve()?;
         paths::ensure(&paths)?;
@@ -345,6 +391,7 @@ impl AppState {
             Ok(loaded) => (loaded, Vec::new()),
             Err(error) => {
                 let mut safe = AppSettings::default();
+                safe.settings_recovered = true;
                 safe.clipboard_paused = true;
                 safe.privacy_filter_mode = "light".into();
                 safe.privacy_mode = true;

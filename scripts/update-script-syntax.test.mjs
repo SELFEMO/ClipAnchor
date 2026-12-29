@@ -7,12 +7,18 @@ import { join } from 'node:path';
 
 const source = readFileSync(new URL('../src-tauri/src/update_service.rs', import.meta.url), 'utf8');
 
+// 从 Rust 更新服务源码提取内嵌 Shell/PowerShell 模板并验证语法与 macOS 事务式替换回滚逻辑。
+// Extract embedded Shell/PowerShell updater scripts from Rust source to test syntax and macOS transactional rollback.
 function script(name, rawDelimiter) {
   const declaration = source.indexOf(`fn ${name}(`);
   assert.ok(declaration >= 0);
-  const begin = source.indexOf(`${rawDelimiter}"`, declaration) + rawDelimiter.length + 1;
+  const beginIndex = source.indexOf(`${rawDelimiter}"`, declaration);
+  assert.ok(beginIndex >= 0);
+  const begin = beginIndex + rawDelimiter.length + 1;
   const closing = `"${rawDelimiter.slice(1)}`;
-  let content = source.slice(begin, source.indexOf(closing, begin));
+  const endIndex = source.indexOf(closing, begin);
+  assert.ok(endIndex >= 0);
+  let content = source.slice(begin, endIndex);
   if (rawDelimiter === 'r###') {
     content = content.replace(/(?<!\{)\{[a-z_]+\}(?!\})/g, "'fixture'").replaceAll('{{', '{').replaceAll('}}', '}');
   }
@@ -44,6 +50,7 @@ test('macOS transactional copy preserves original on failure and supports rollba
   writeFileSync(join(commands, 'fixture-plist'), '#!/bin/sh\ncase "$2" in *Identifier) printf "%s" "${TEST_BUNDLE_ID:-com.clipanchor.desktop}";; *) printf clipanchor;; esac\n', { mode: 0o755 });
   const helper = join(root, 'copy helper.sh');
   writeFileSync(helper, script('macos_copy_helper_script', 'r#')
+    .replaceAll('/usr/bin/ditto', 'ditto')
     .replaceAll('/usr/libexec/PlistBuddy', 'fixture-plist')
     .replaceAll('/usr/bin/codesign', 'fixture-codesign'), { mode: 0o755 });
   const original = join(root, 'ClipAnchor.app');

@@ -1,10 +1,13 @@
+// 快捷入口跨平台会话状态机、面板构建布局与 IPC 命令入口。
+// Cross-platform Quick Entry session state machine, panel layout, and IPC command entry points.
+
 use crate::{app_log, database, models::AppState};
 #[cfg(target_os = "macos")]
 use crate::quick_entry_macos as native;
 #[cfg(target_os = "windows")]
 use crate::quick_entry_windows as native;
 use std::{
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, Weak},
     thread,
     time::Duration,
 };
@@ -14,6 +17,8 @@ use tauri::{AppHandle, Manager, Size, State, WebviewUrl, WebviewWindow, WebviewW
 #[path = "quick_entry_windows_input.rs"]
 mod windows_input;
 
+// 快捷条目的 CRUD 命令供主窗口调用，直接透传至数据库层；辅助功能设置入口仅在 macOS 编译并联动引导浮窗。
+// Quick Entry CRUD commands serve the main window and forward directly to the database layer; the Accessibility entry compiles only on macOS and opens the guide window.
 #[tauri::command]
 pub fn list_quick_entries(state: State<'_, AppState>) -> Result<Vec<database::QuickEntry>, String> {
     database::list_quick_entries(&state.paths, None)
@@ -91,6 +96,8 @@ const PREVIEW_HEIGHT: f64 = 100.0;
 const MAX_VISIBLE_ROWS: usize = 4;
 const ANCHOR_GAP: f64 = 6.0;
 
+// 会话状态机按 Idle -> Opening -> Active -> Committing -> Feedback -> Closing 流转，防止面板失焦或重入快捷键破坏提交流程。
+// The session state machine transitions through Idle -> Opening -> Active -> Committing -> Feedback -> Closing to prevent focus loss or repeated shortcuts from breaking commits.
 #[derive(Default)]
 pub(crate) struct SessionState(Mutex<Phase>);
 
@@ -101,25 +108,27 @@ enum Phase {
     Opening,
     Active {
         target: Option<Arc<native::Target>>,
-        panel: PanelPayload,
+        panel: Arc<PanelPayload>,
         #[cfg(target_os = "macos")]
         focused: bool,
     },
-    Committing,
-    Feedback,
+    Committing(Arc<PanelPayload>),
+    Feedback(Arc<PanelPayload>),
     Closing,
 }
 
+// 快捷键入口立即切换阶段并在后台线程采集目标，窗口构建与定位统一回到主线程执行以避免阻塞与平台线程违例。
+// The hotkey entry flips phase immediately and captures the target on a worker thread, while window creation and placement run on the main thread to avoid blocking and UI thread violations.
 pub(crate) fn open(app: &AppHandle) {
     let state = app.state::<SessionState>();
-    let mut phase = state.0.lock().unwrap();
+    let Ok(mut phase) = state.0.lock() else { return };
     match &*phase {
         Phase::Idle => *phase = Phase::Opening,
         Phase::Opening => {
             *phase = Phase::Closing;
             return;
         }
-        Phase::Active { .. } | Phase::Feedback => {
+        Phase::Active { .. } | Phase::Feedback(_) => {
             drop(phase);
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
@@ -138,7 +147,7 @@ pub(crate) fn open(app: &AppHandle) {
         if let Err(error) = open_session(&app) {
             log_issue(&app, &error);
             if let Some(window) = app.get_webview_window(LABEL) {
-                let _ = window.destroy();
+                let _ = destroy(&window);
             } else {
                 reset(&app);
             }
@@ -207,14 +216,14 @@ fn build_panel(
     panel.visible_rows = rows;
     let focusable = !panel.non_activating;
     let state = app.state::<SessionState>();
-    let mut phase = state.0.lock().unwrap();
+    let mut phase = state.0.lock().map_err(|error| error.to_string())?;
     if matches!(*phase, Phase::Closing) {
         *phase = Phase::Idle;
         return Ok(());
     }
     *phase = Phase::Active {
         target,
-        panel,
+        panel: Arc::new(panel),
         #[cfg(target_os = "macos")]
         focused: false,
     };
@@ -264,11 +273,17 @@ fn panel_placement(
     let (left, top, right, bottom) = anchor.unwrap_or_default();
     #[cfg(target_os = "windows")]
     let (work_left, work_top, work_width, work_height, scale) = {
-        let monitor = app
-            .monitor_from_point((left + right) / 2.0, (top + bottom) / 2.0)
-            .map_err(|error| error.to_string())?
-            .or(app.primary_monitor().map_err(|error| error.to_string())?)
-            .ok_or("No screen is available for Quick Entry")?;
+        let monitor = if anchor.is_some() {
+            app.monitor_from_point((left + right) / 2.0, (top + bottom) / 2.0)
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        let monitor = match monitor {
+            Some(monitor) => monitor,
+            None => app.primary_monitor().map_err(|error| error.to_string())?
+                .ok_or("No screen is available for Quick Entry")?,
+        };
         let area = monitor.work_area();
         (
             f64::from(area.position.x),
@@ -327,7 +342,8 @@ fn handle_window_event(window: &WebviewWindow, event: &WindowEvent) {
         #[cfg(target_os = "macos")]
         WindowEvent::Focused(false) => {
             let state = window.app_handle().state::<SessionState>();
-            let was_focused = matches!(*state.0.lock().unwrap(), Phase::Active { focused: true, .. });
+            let was_focused = state.0.lock()
+                .is_ok_and(|phase| matches!(*phase, Phase::Active { focused: true, .. }));
             if was_focused {
                 let _ = cancel(window, true);
             }
@@ -348,14 +364,16 @@ pub fn get_quick_entry_panel(
 ) -> Result<PanelPayload, String> {
     let state = window.app_handle().state::<SessionState>();
     let mut phase = state.0.lock().map_err(|error| error.to_string())?;
-    let Phase::Active { panel, target, .. } = &*phase else {
-        return Err("No Quick Entry session is active".into());
+    let (mut panel, target, feedback) = match &*phase {
+        Phase::Active { panel, target: Some(target), .. } => ((**panel).clone(), Some(Arc::clone(target)), None),
+        Phase::Active { panel, target: None, .. } => {
+            let snapshot = ((**panel).clone(), None, Some(Arc::downgrade(panel)));
+            *phase = Phase::Feedback(Arc::clone(panel));
+            snapshot
+        }
+        Phase::Feedback(panel) => ((**panel).clone(), None, None),
+        _ => return Err("No Quick Entry session is active".into()),
     };
-    let mut panel = panel.clone();
-    let target = target.clone();
-    if target.is_none() {
-        *phase = Phase::Feedback;
-    }
     drop(phase);
     let locale = if panel.locale == "auto" {
         system_locale.as_deref().unwrap_or("auto")
@@ -370,7 +388,9 @@ pub fn get_quick_entry_panel(
         panel.messages = Some(messages);
     }
     let Some(target) = target else {
-        show_feedback(window);
+        if let Some(generation) = feedback {
+            show_feedback(window, generation);
+        }
         return Ok(panel);
     };
     if !target.foreground_matches() {
@@ -406,7 +426,7 @@ fn cancel(window: &WebviewWindow, _external: bool) -> Result<(), String> {
         Phase::Active { target, .. } if !_external => target.clone(),
         _ => None,
     };
-    if !matches!(*phase, Phase::Active { .. } | Phase::Feedback) {
+    if !matches!(*phase, Phase::Active { .. } | Phase::Feedback(_)) {
         return Ok(());
     }
     *phase = Phase::Closing;
@@ -421,7 +441,14 @@ fn cancel(window: &WebviewWindow, _external: bool) -> Result<(), String> {
             }
         }
     }
-    window.destroy().map_err(|error| error.to_string())
+    destroy(window)
+}
+
+fn destroy(window: &WebviewWindow) -> Result<(), String> {
+    window.destroy().map_err(|error| {
+        reset(window.app_handle());
+        error.to_string()
+    })
 }
 
 #[tauri::command]
@@ -434,7 +461,7 @@ pub async fn select_quick_entry(id: String, window: WebviewWindow) -> Result<Sel
 fn select(window: WebviewWindow, id: &str) -> Result<SelectionOutcome, String> {
     let app = window.app_handle();
     let state = app.state::<SessionState>();
-    let (target, text) = {
+    let (target, text, generation) = {
         let mut phase = state.0.lock().map_err(|error| error.to_string())?;
         let Phase::Active { target: Some(target), panel, .. } = &*phase else {
             return Err("No Quick Entry session is active".into());
@@ -445,10 +472,10 @@ fn select(window: WebviewWindow, id: &str) -> Result<SelectionOutcome, String> {
             .chain(&panel.entries)
             .find(|item| item.id == id)
             .ok_or("Quick Entry selection not found")?;
-        let selected = (Arc::clone(target), item.text.clone());
+        let selected = (Arc::clone(target), item.text.clone(), Arc::clone(panel));
         // 激活原应用之前锁定提交状态，面板自己触发的失焦事件不会取消这次选择。
         // Enter the committing phase before activating the original app so our own focus change cannot cancel the selection.
-        *phase = Phase::Committing;
+        *phase = Phase::Committing(Arc::clone(panel));
         selected
     };
 
@@ -459,11 +486,22 @@ fn select(window: WebviewWindow, id: &str) -> Result<SelectionOutcome, String> {
             SelectionOutcome { copied: false, pasted: false, message: Some("quickEntryTargetLost") }
         }
     };
+    let mut phase = state.0.lock().map_err(|error| error.to_string())?;
+    let Phase::Committing(panel) = &mut *phase else { return Ok(outcome) };
+    if !Arc::ptr_eq(panel, &generation) {
+        return Ok(outcome);
+    }
+    drop(generation);
     if outcome.pasted {
-        let _ = window.destroy();
+        *phase = Phase::Closing;
+        drop(phase);
+        let _ = destroy(&window);
     } else {
-        *state.0.lock().map_err(|error| error.to_string())? = Phase::Feedback;
-        show_feedback(window.clone());
+        Arc::make_mut(panel).feedback = outcome.message;
+        let generation = Arc::downgrade(panel);
+        *phase = Phase::Feedback(Arc::clone(panel));
+        drop(phase);
+        show_feedback(window, generation);
     }
     Ok(outcome)
 }
@@ -550,16 +588,27 @@ fn write_and_paste(
     SelectionOutcome { copied: true, pasted: message.is_none(), message }
 }
 
-fn show_feedback(window: WebviewWindow) {
+// 反馈条以无激活方式展示并在固定时长后按会话代际校验销毁；run_main 通过容量为 1 的通道将主线程闭包结果同步回传调用线程。
+// Feedback banners appear without activation and destroy themselves after a timeout with generation checks; run_main synchronously returns main-thread closure results over a bounded channel.
+fn show_feedback(window: WebviewWindow, generation: Weak<PanelPayload>) {
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
         let panel = window.clone();
-        let result = run_main(window.app_handle(), move || show_without_activation(&panel));
+        let current = generation.clone();
+        let result = run_main(window.app_handle(), move || {
+            current.upgrade().map(|_| show_without_activation(&panel))
+        });
         match result {
-            Ok(Ok(())) => thread::sleep(Duration::from_secs(3)),
-            Ok(Err(error)) | Err(error) => log_issue(window.app_handle(), &error),
+            Ok(None) => return,
+            Ok(Some(Ok(()))) => thread::sleep(Duration::from_secs(3)),
+            Ok(Some(Err(error))) | Err(error) => log_issue(window.app_handle(), &error),
         }
-        let _ = window.destroy();
+        let app = window.app_handle().clone();
+        let _ = run_main(&app, move || {
+            if generation.upgrade().is_some() {
+                let _ = destroy(&window);
+            }
+        });
     });
 }
 
@@ -569,9 +618,10 @@ fn show_without_activation(window: &WebviewWindow) -> Result<(), String> {
     window
         .set_focusable(false)
         .map_err(|error| error.to_string())?;
-    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    let hwnd = crate::window_control::native_window_hwnd(window)
+        .ok_or("Cannot obtain the Quick Entry panel window")?;
     unsafe {
-        ShowWindow(hwnd.0.cast(), SW_SHOWNOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     Ok(())
 }

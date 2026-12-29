@@ -1,25 +1,22 @@
+# ClipAnchor 桌面端 Rust 后端清单，版本号作为全仓唯一产品版本源。
+# ClipAnchor desktop Rust backend manifest; its package version is the single product version source across the repo.
 [package]
 name = "clipanchor"
-version = "2.1.1"
+version = "2.2.1"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
 
-[package.metadata]
-
 [lints.rust]
-# 旧版 objc 宏内部仍引用 cargo-clippy feature cfg；全局允许该 lint 是为了清理 macOS 构建输出中的依赖噪声，而不是掩盖项目代码问题。
-# Legacy objc macros still reference a cargo-clippy feature cfg internally; allowing this lint globally cleans dependency noise from macOS builds without hiding project-code issues.
-unexpected_cfgs = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
 
 [features]
-# 透明窗口在 macOS 上由私有 API gate 控制；显式透传给 tauri 依赖，避免 tauri dev 的 --no-default-features 关闭后端方法。
-# Transparent windows on macOS are gated by the private API feature; forwarding it explicitly keeps the backend method available under tauri dev --no-default-features.
+# 保留显式特性入口以便按需检测，实际构建中 tauri 依赖已默认开启 macos-private-api。
+# Keep an explicit feature gate for callers while the tauri dependency enables macos-private-api directly.
 macos-private-api = ["tauri/macos-private-api"]
-# objc 旧宏内部检查 feature="cargo-clippy"；声明空 feature 可以让新版 rustc 知道这是依赖宏的兼容分支，而不是项目误写配置。
-# Older objc macros check feature="cargo-clippy" internally; declaring an empty feature tells modern rustc this is a dependency compatibility branch, not a project cfg typo.
-cargo-clippy = []
 
+# 桌面与潜在移动端共享的库目标配置。
+# Library target shared by desktop and potential mobile targets.
 [lib]
 name = "clipanchor_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -29,6 +26,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Direct Tauri crates use tilde requirements so a missing lock cannot resolve the next minor and fail the CLI check.
 tauri-build = { version = "~2.7.6", features = [] }
 
+# 跨平台核心运行时依赖（窗口、数据库、剪贴板、图像与网络）。
+# Core cross-platform runtime dependencies (windowing, SQLite, clipboard, imaging, and HTTP).
 [dependencies]
 tauri = { version = "~2.12.7", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-dialog = "~2.7.1"
@@ -46,16 +45,22 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.22"
 raw-window-handle = "0.6"
 
+# Windows 平台原生 Win32/COM/注册表依赖。
+# Windows-specific Win32, COM, and registry dependencies.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Globalization", "Win32_Security_Cryptography"] }
 winreg = "0.55"
 
+# Linux 平台 GTK/GDK 与 URL 解析依赖。
+# Linux-specific GTK/GDK and URL parsing dependencies.
 [target.'cfg(target_os = "linux")'.dependencies]
 gdk = "0.18.2"
 gdk-pixbuf = "0.18.5"
 gtk = "0.18.2"
 url = "2.5.8"
 
+# macOS 平台 Objective-C 运行时桥接依赖。
+# macOS-specific Objective-C runtime bridge dependency.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"

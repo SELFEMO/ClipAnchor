@@ -2,34 +2,32 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveNodeBinary } from './node-tool.mjs';
-import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, linuxReleaseTarget, prepareWindowsBuildEnv } from './toolchain.mjs';
+import { ensureCargoLock, ensureLinuxBuildDependencies, ensureRustToolchain, parseBuildTarget, prepareWindowsBuildEnv, resolveRepoRoot } from './toolchain.mjs';
 import { syncNpmPackageVersion } from './app-version.mjs';
 
-const targetIndex = process.argv.indexOf('--target');
-const targetTriple = targetIndex >= 0 ? process.argv[targetIndex + 1] || '' : '';
-const normalizedTarget = targetTriple.toLowerCase();
-const isWindowsTarget = targetTriple ? normalizedTarget.includes('windows') : process.platform === 'win32';
-const isMacTarget = process.platform === 'darwin' || normalizedTarget.includes('apple-darwin');
-const isLinuxTarget = normalizedTarget.includes('linux') || (process.platform === 'linux' && !isWindowsTarget && !isMacTarget);
-let targetLabel = targetTriple || (isLinuxTarget ? `Linux ${process.arch} host` : 'Windows host');
+// 依据显式 --target 或当前宿主识别目标平台，并在构建前后对比安装包快照以确保产物已重新生成。
+// Resolve target platform from --target or host and snapshot installers to ensure fresh build output.
+let targetLabel;
 let stage = 'preflight';
 
 function runTauri(args, env) {
   const result = spawnSync(process.execPath, args, { env, stdio: 'inherit', windowsHide: true });
   if (result.error) throw new Error(`Failed to start Tauri: ${result.error.message}`);
   if (result.status !== 0) {
-    if (isWindowsTarget || isLinuxTarget) console.error(`[${targetLabel}] ${stage} failed (${result.signal || `exit code ${result.status}`})`);
+    console.error(`[${targetLabel}] ${stage} failed (${result.signal || `exit code ${result.status}`})`);
     process.exit(result.status ?? 1);
   }
 }
 
 function main() {
+  const root = resolveRepoRoot();
+  const { targetTriple, platform, cpu } = parseBuildTarget(process.argv.slice(2), process.env);
+  const isWindowsTarget = platform === 'Windows';
+  const isMacTarget = platform === 'macOS';
+  const isLinuxTarget = platform === 'Linux';
+  targetLabel = targetTriple || `${platform} ${process.arch} host`;
   const host = ensureRustToolchain(isLinuxTarget || (process.platform === 'win32' && isWindowsTarget));
   if (isLinuxTarget) {
-    if (process.argv.length !== 2 && (targetIndex !== 2 || !targetTriple || process.argv.length !== 4)) {
-      throw new Error('Expected no arguments or --target <triple>');
-    }
-    const cpu = linuxReleaseTarget(targetTriple);
     if (!targetTriple && host !== cpu.triple) {
       throw new Error(`The Rust host ${host} does not match the Linux GNU ${cpu.arch} host build.`);
     }
@@ -40,11 +38,6 @@ function main() {
   const { version } = syncNpmPackageVersion();
   if (isLinuxTarget) stage = 'native dependency check';
   const linuxEnv = isLinuxTarget && ensureLinuxBuildDependencies(targetTriple, host);
-  const cargoLockPath = join(process.cwd(), 'src-tauri', 'Cargo.lock');
-
-  if (!existsSync(cargoLockPath)) {
-    throw new Error('Missing src-tauri/Cargo.lock. Restore it from Git before building: git restore src-tauri/Cargo.lock');
-  }
 
   if (isLinuxTarget) stage = 'Tauri CLI resolution';
   const tauriEntry = resolveNodeBinary('@tauri-apps/cli', 'tauri');
@@ -83,7 +76,7 @@ function main() {
   const statOptions = { bigint: true, throwIfNoEntry: false };
   if (isWindowsTarget || isLinuxTarget) {
     stage = 'installer snapshot';
-    const bundle = join(process.cwd(), 'src-tauri', 'target', targetTriple, 'release', 'bundle');
+    const bundle = join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle');
     for (const format of bundleTargets) {
       const dir = join(bundle, format);
       if (!existsSync(dir)) continue;
@@ -119,6 +112,6 @@ try {
   // 构建前置错误只输出一条可执行信息，是为了避免 Node 堆栈掩盖真正缺失的工具或文件。
   // Build preflight failures print one actionable line so a Node stack trace cannot obscure the missing tool or file.
   const message = error instanceof Error ? error.message : String(error);
-  console.error(isWindowsTarget || isLinuxTarget ? `[${targetLabel}] ${stage} failed: ${message}` : message);
+  console.error(targetLabel ? `[${targetLabel}] ${stage} failed: ${message}` : message);
   process.exit(1);
 }

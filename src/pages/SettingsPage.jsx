@@ -60,6 +60,8 @@ function normalizeSettings(value) {
     ...publicValue,
     locale: value?.locale === 'auto' ? 'auto' : (normalizeLocaleCode(value?.locale || 'auto') || 'auto'),
     auto_update_enabled: value?.auto_update_enabled !== false,
+    auto_destroy_seconds: value?.auto_destroy_seconds ?? 3,
+    light_mode_minutes: value?.light_mode_minutes ?? 5,
     clipboard_paused: Boolean(value?.clipboard_paused),
     privacy_filter_mode: value?.privacy_filter_mode === 'off' || value?.privacy_filter_mode === 'light'
       ? value.privacy_filter_mode
@@ -123,10 +125,6 @@ function getTranslationProvider(value, legacyUrl = '') {
   return translationProviders[normalizeTranslationProvider(value, legacyUrl)] || translationProviders[defaultTranslationProvider];
 }
 
-function providerNameFromId(value, legacyUrl = '') {
-  return getTranslationProvider(value, legacyUrl).logName;
-}
-
 function mapTranslationTargetCode(code, providerId = defaultTranslationProvider) {
   const normalized = normalizeLocaleCode(code);
   if (normalized === 'zh-Hant' || normalized === 'zh-TW' || normalized.startsWith('zh-Hant-')) return 'zh-TW';
@@ -144,6 +142,8 @@ function isBuiltInLanguageCode(code) {
     || normalized.startsWith('zh-Hans-');
 }
 
+// 使用 UTF-8 字节的 FNV-1a 32 位哈希计算文本指纹，必须与后端语言包完整性校验保持逐字节一致。
+// Computes a 32-bit FNV-1a hash over UTF-8 bytes to match the backend language-pack integrity check byte-for-byte.
 function languageTextHash(value) {
   let hash = 0x811c9dc5;
   const bytes = new TextEncoder().encode(String(value ?? ''));
@@ -166,7 +166,7 @@ function readMessageStatus(status, key) {
 export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange, onEditingChange, updateStatus, onCheckUpdate, languagePacks = [], onLanguagePacksChange = () => {} }) {
   const quickShortcut = useRef(null);
   useEffect(() => {
-    if (focusQuickShortcut) {
+    if (focusQuickShortcut && quickShortcut.current) {
       quickShortcut.current.scrollIntoView({ block: 'center' });
       quickShortcut.current.focus({ preventScroll: true });
     }
@@ -197,6 +197,10 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
   const [shortcutConflictResults, setShortcutConflictResults] = useState([]);
   const hasDraft = Boolean(languageCodeDraft || translationApiKeyDraft);
 
+  useEffect(() => () => {
+    credentialDraftRef.current = '';
+  }, []);
+
   useEffect(() => {
     onEditingChange(hasDraft);
     return () => onEditingChange(false);
@@ -219,7 +223,7 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
 
   const duplicateConflicts = useMemo(() => {
     if (!globalShortcutsSupported) return new Set();
-    const values = Object.values(settings.shortcuts || {}).map(normalizeShortcutForStorage);
+    const values = shortcutOrder.map((key) => normalizeShortcutForStorage(settings.shortcuts[key] || defaultShortcuts[key]));
     return new Set(values.filter((value, index) => values.indexOf(value) !== index));
   }, [globalShortcutsSupported, settings.shortcuts]);
 
@@ -229,7 +233,7 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     if (!globalShortcutsSupported) return undefined;
     const timer = window.setTimeout(async () => {
       try {
-        const results = await api.checkShortcutConflicts({ ...defaultShortcuts, ...(settings.shortcuts || {}) });
+        const results = await api.checkShortcutConflicts(settingsRef.current.shortcuts);
         if (!disposed) setShortcutConflictResults(Array.isArray(results) ? results : []);
       } catch (error) {
         // 冲突检测失败不应阻断设置编辑；后端会记录平台诊断，界面只保留可即时判断的应用内重复提示。
@@ -281,7 +285,8 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
         const packs = await api.listLanguagePacks(referenceLanguageMessages);
         if (!disposed) onLanguagePacksChange(Array.isArray(packs) ? packs : []);
       } catch (error) {
-        // The normal settings scan writes detailed diagnostics; focus refresh stays silent.
+        // 常规扫描会写入详细诊断日志；窗口获焦触发的自动刷新保持静默以免刷屏。
+        // The normal settings scan writes detailed diagnostics; focus refresh stays silent to avoid log noise.
         console.error('ClipAnchor language-pack focus refresh failed:', error);
       }
     }
@@ -291,8 +296,8 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
       refreshTimer = window.setTimeout(rescanLocalLanguagePacks, 120);
     }
 
-    // Scan once when the settings page mounts, then rescan after the user returns from
-    // Finder/Explorer so manually copied JSON files appear without another app restart.
+    // 设置页挂载时扫描一次，并在用户从访达/资源管理器切回窗口时重扫，使手动放入的 JSON 语言包无需重启即可显示。
+    // Scan once on mount and rescan when returning from Finder/Explorer so manually copied JSON packs appear without restarting.
     scheduleRescan();
     window.addEventListener('focus', scheduleRescan);
     return () => {
@@ -333,16 +338,13 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     // 切换语言前后都写入轻量日志，是为了让“语言包是否被激活”可排查，同时不记录任何实际界面文案。
     // Lightweight logs are written before and after locale switching so activation can be diagnosed without storing any UI copy.
     await api.logLanguagePackEvent('activate_requested', normalized, provider, true, 'settings-ui').catch(() => {});
-    try {
-      const saved = await update({ locale: normalized });
-      if (!saved) return null;
-      await api.logLanguagePackEvent('activate_saved', saved.locale, provider, true, 'settings-ui').catch(() => {});
-      return saved;
-    } catch (error) {
-      await api.logLanguagePackEvent('activate_failed', normalized, provider, false, String(error)).catch(() => {});
-      showSettingsAlert(t('language'), String(error), 'error');
+    const saved = await update({ locale: normalized });
+    if (saved === null) {
+      await api.logLanguagePackEvent('activate_failed', normalized, provider, false, 'settings-ui').catch(() => {});
       return null;
     }
+    await api.logLanguagePackEvent('activate_saved', saved.locale, provider, true, 'settings-ui').catch(() => {});
+    return saved;
   }
 
   function showCredentialError(error) {
@@ -411,11 +413,11 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     return nextKey;
   }
 
-  async function pasteTranslationApiKey() {
+  async function pasteTranslationApiKey(saveImmediately) {
     if (languageGenerationState.busy || !activeTranslationProvider.supportsApiKey) return;
     try {
       const nextKey = applyPastedTranslationApiKey(await api.readClipboardTextForInput());
-      await saveTranslationApiKey(nextKey);
+      if (saveImmediately) await saveTranslationApiKey(nextKey);
     } catch (error) {
       showSettingsAlert(t('translationApiSettingsTitle'), t('translationApiKeyPasteFailed').replace('{error}', String(error)), 'error');
     }
@@ -430,7 +432,7 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
   }
 
   const updateShortcuts = (key, value) => update({ shortcuts: { [key]: value } });
-  const isMac = /Mac|iPhone|iPad|iPod/i.test(window.navigator?.platform || '');
+  const isMac = boot.capabilities?.platform === 'macos';
 
   async function updateLogRetentionDays(value) {
     const days = Math.min(90, Math.max(1, Math.floor(Number(value) || 7)));
@@ -524,9 +526,9 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     try {
       const packs = await api.listLanguagePacks(referenceLanguageMessages);
       const normalized = Array.isArray(packs) ? packs : [];
+      onLanguagePacksChange(normalized);
       const warningCount = normalized.filter((pack) => pack.integrity && pack.integrity !== 'complete').length;
       await api.logLanguagePackEvent('scan_finished', '', 'local-pack-store', true, `${normalized.length} pack(s), ${warningCount} warning(s)`).catch(() => {});
-      onLanguagePacksChange(normalized);
       return normalized;
     } catch (error) {
       const detail = String(error?.message || error);
@@ -534,7 +536,6 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
       if (throwOnError) throw error;
       // 自动刷新失败时保留已经加载的选项，是为了避免一次临时文件锁或目录读取错误把整个扩展语言列表清空。
       // Automatic refresh keeps the already loaded options after a transient file-lock or directory-read failure instead of clearing the entire extension language list.
-      return languagePacks;
     }
   }
 
@@ -560,6 +561,8 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     }
   }
 
+  // 在调用在线翻译前将 {...} 占位符替换为不可变标记，防止翻译接口篡改模板参数名。
+  // Replaces {...} placeholders with sentinel tokens before online translation so providers do not alter template variables.
   function preservePlaceholders(text) {
     const placeholders = [];
     const safe = String(text || '').replace(/\{[^}]+\}/g, (match) => {
@@ -571,13 +574,19 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
   }
 
   function restorePlaceholders(text, placeholders) {
-    return placeholders.reduce((value, [token, original]) => value.replaceAll(token, original), String(text || ''));
+    const restored = placeholders.reduceRight((value, [token, original]) => value.replaceAll(token, original), String(text || ''));
+    const expected = placeholders.map(([, original]) => original).sort();
+    const actual = (restored.match(/\{[^}]+\}/g) || []).sort();
+    if (actual.length !== expected.length || actual.some((name, index) => name !== expected[index]) || restored.includes('CLIPANCHOR_PLACEHOLDER_')) {
+      throw new Error('The translation changed a placeholder.');
+    }
+    return restored;
   }
 
   async function translateUiString(text, targetCode, providerId = settingsRef.current.translation_api_provider) {
     if (!String(text || '').trim()) return text || '';
     const { safe, placeholders } = preservePlaceholders(text);
-    const provider = getTranslationProvider(providerId, settings.translation_api_url);
+    const provider = getTranslationProvider(providerId, settingsRef.current.translation_api_url);
     const apiTargetCode = mapTranslationTargetCode(targetCode, provider.id);
     // 翻译请求统一交给 Tauri 后端，是为了绕开 WebView 的 CORS/fetch 限制，并让每个 Provider 的请求格式与返回字段集中适配。
     // Translation requests are routed through the Tauri backend to avoid WebView CORS/fetch limits and keep provider-specific request/response adapters centralized.
@@ -585,21 +594,21 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     return restorePlaceholders(translated || safe, placeholders);
   }
 
-  async function performLanguagePackGeneration(requestedCode, { activateAfterSave = false, regenerated = false, existingPack = null } = {}) {
+  async function performLanguagePackGeneration(requestedCode, { regenerated = false, existingPack = null } = {}) {
     const rawCode = String(requestedCode || '').trim();
     const targetCode = normalizeLocaleCode(rawCode || detectSystemLanguageCode());
+    const effectiveProvider = getTranslationProvider(settingsRef.current.translation_api_provider, settingsRef.current.translation_api_url);
     if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/.test(targetCode)) {
-      await api.logLanguagePackEvent('generate_rejected', targetCode, providerNameFromId(settings.translation_api_provider, settings.translation_api_url), false, 'invalid-code').catch(() => {});
+      await api.logLanguagePackEvent('generate_rejected', targetCode, effectiveProvider.logName, false, 'invalid-code').catch(() => {});
       setLanguageGenerationState({ busy: false, message: t('languageCodeInvalid'), tone: 'warning', current: 0, total: 0, percent: 0 });
       return false;
     }
     if (isBuiltInLanguageCode(targetCode)) {
-      await api.logLanguagePackEvent('generate_rejected', targetCode, providerNameFromId(settings.translation_api_provider, settings.translation_api_url), false, 'built-in-language').catch(() => {});
+      await api.logLanguagePackEvent('generate_rejected', targetCode, effectiveProvider.logName, false, 'built-in-language').catch(() => {});
       setLanguageGenerationState({ busy: false, message: t('languageBuiltInNotice'), tone: 'warning', current: 0, total: 0, percent: 0 });
       return false;
     }
 
-    const effectiveProvider = getTranslationProvider(settings.translation_api_provider, settings.translation_api_url);
     if (effectiveProvider.supportsApiKey && credentialDraftRef.current.trim()) {
       if (!(await saveTranslationApiKey(credentialDraftRef.current))) {
         setLanguageGenerationState((current) => ({ ...current, busy: false }));
@@ -637,8 +646,8 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
 
       translated[key] = translation;
       nextMessageStatus[key] = {
-        // Keep the previous source hash for a protected manual translation when the English
-        // source changed. The scanner will continue to request human review without overwriting it.
+        // 英文原文变更时为受保护的人工译文保留旧 source_hash，使扫描器继续提示人工复核而不自动覆盖。
+        // Keep the previous source_hash for protected manual translations when English changes so the scanner flags human review instead of overwriting.
         source_hash: sourceChanged && manuallyModified ? oldStatus.sourceHash : sourceHash,
         translation_hash: translationHash,
         modified: manuallyModified
@@ -714,8 +723,9 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
         messages: translated,
         message_status: nextMessageStatus
       });
-      const packs = await refreshLanguagePacks();
+      await refreshLanguagePacks();
       const nextLocale = saved?.code || targetCode;
+      const activateAfterSave = !regenerated || settingsRef.current.locale === targetCode;
       if (activateAfterSave && !(await chooseLocale(nextLocale))) throw new Error('Language pack was saved, but activation failed.');
 
       await api.logLanguagePackEvent(regenerated ? 'incremental_update_finished' : 'generate_finished', nextLocale, providerName, true, `${totalToTranslate} translated, ${reused} reused, ${removed} removed, ${manuallyProtected} manual-review`).catch(() => {});
@@ -734,19 +744,20 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
         total: totalToTranslate,
         percent: 100
       });
-      onLanguagePacksChange(packs);
       return true;
     } catch (error) {
       const rawError = String(error?.message || error);
       const userMessage = rawError === 'TRANSLATION_RATE_LIMITED'
         ? t('languageGenerateRateLimited')
         : t('languageGenerateFailed').replace('{error}', rawError);
-      await api.logLanguagePackEvent(regenerated ? 'incremental_update_failed' : 'generate_failed', targetCode, effectiveProvider.logName, false, rawError === 'TRANSLATION_RATE_LIMITED' ? '429 rate-limited' : rawError).catch(() => {});
+      await api.logLanguagePackEvent(regenerated ? 'incremental_update_failed' : 'generate_failed', targetCode, effectiveProvider.logName, false, rawError === 'TRANSLATION_RATE_LIMITED' ? '429 rate-limited' : rawError.slice(0, 100)).catch(() => {});
       setLanguageGenerationState({ busy: false, message: userMessage, tone: 'error', current: 0, total: 0, percent: 0 });
       return false;
     }
   }
 
+  // 使用 ref 重入锁在 React 状态提交前拦截连续双击，避免并发触发多个语言包翻译任务。
+  // Uses a ref reentrancy lock to block rapid double-clicks before React state flushes and prevent concurrent generation runs.
   async function runLanguagePackGeneration(code, options) {
     if (generationBusyRef.current) return false;
     generationBusyRef.current = true;
@@ -763,13 +774,13 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
   }
 
   async function generateLanguagePack() {
-    await runLanguagePackGeneration(languageCodeDraft, { activateAfterSave: true });
+    await runLanguagePackGeneration(languageCodeDraft);
   }
 
   async function regenerateLanguagePack(language) {
     const targetCode = normalizeLocaleCode(language?.code || '');
     if (!targetCode || languageGenerationState.busy) return;
-    await runLanguagePackGeneration(targetCode, { activateAfterSave: settings.locale === targetCode, regenerated: true, existingPack: language });
+    await runLanguagePackGeneration(targetCode, { regenerated: true, existingPack: language });
   }
 
   async function chooseExtraLanguage(language) {
@@ -788,8 +799,8 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
     }
 
     if (['incomplete', 'update_available'].includes(integrity)) {
-      // This confirmation is intentionally user-facing and concise. Detailed key names,
-      // source hashes, and incremental-update statistics remain internal diagnostics only.
+      // 面向用户的确认提示刻意保持简洁，具体缺失键名、哈希与增量统计仅保留在内部诊断中。
+      // This confirmation stays intentionally concise for users; key names, hashes, and incremental stats remain internal diagnostics only.
       const message = t('languageUpdatePrompt').replace('{language}', label);
       showSettingsConfirm(
         t('languageUpdatePromptTitle'),
@@ -818,15 +829,14 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
       async () => {
         try {
           await api.logLanguagePackEvent('delete_requested', targetCode, 'local-pack-store', true, 'settings-ui').catch(() => {});
-          if (settings.locale === targetCode) {
+          if (settingsRef.current.locale === targetCode) {
             // 当前语言被删除前先切回自动，是为了避免设置继续指向一个已经不存在的本地语言文件。
             // The active locale is switched back to Auto before deletion so settings never point at a local pack that no longer exists.
             if (!(await chooseLocale('auto'))) return;
           }
           const removed = await api.deleteLanguagePack(targetCode, language.fileName || language.file_name || '');
           await api.logLanguagePackEvent('delete_finished', targetCode, 'local-pack-store', Boolean(removed), removed ? 'file removed' : 'file missing').catch(() => {});
-          const packs = await refreshLanguagePacks();
-          onLanguagePacksChange(packs);
+          await refreshLanguagePacks();
           setLanguageGenerationState({ busy: false, message: t('languageDeleteDone').replace('{language}', language?.nativeName || language?.label || targetCode), tone: 'success', current: 0, total: 0, percent: 0 });
         } catch (error) {
           const detail = String(error?.message || error);
@@ -875,7 +885,7 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
 
         <AppearanceSection
           t={t}
-          isMacOS={boot.capabilities.platform === 'macos'}
+          isMacOS={isMac}
           settings={settings}
           update={update}
           chooseLocale={chooseLocale}
@@ -905,7 +915,6 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
           uiScale={uiScale}
           setUiScale={setUiScale}
           setPopupScale={setPopupScale}
-          showSettingsAlert={showSettingsAlert}
         />
 
         {globalShortcutsSupported ? (
@@ -983,7 +992,7 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
             <PositionMap
               settings={settings}
               t={t}
-              onSave={() => {}}
+              onSave={(popup_x, popup_y) => applySettings({ ...settingsRef.current, popup_x, popup_y })}
             />
           </div>
         ) : null}
@@ -1004,6 +1013,7 @@ export default function SettingsPage({ t, boot, focusQuickShortcut, onBootChange
           clearData={clearData}
           logManagementHintLines={logManagementHintLines}
           logStatus={logStatus}
+          logRetentionDays={logRetentionDays}
           updateLogRetentionDays={updateLogRetentionDays}
           openLogFolder={openLogFolder}
           refreshUsage={refreshUsage}

@@ -1,16 +1,21 @@
+// 路径规范化、目录逃逸防护以及历史导入/导出边界校验。
+// Path canonicalization, directory-escape guards, and history import/export boundary checks.
+
 use crate::paths::DataPaths;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
+// 限制单次历史导入的文件字节数（50 MiB）与最大记录数（20,000 条）。
+// Caps single history imports at 50 MiB and 20,000 records.
 pub const MAX_HISTORY_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_HISTORY_IMPORT_RECORDS: usize = 20_000;
 
 pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    // Windows canonicalize 会加上 \\?\ 或 \\?\UNC\ 前缀；msiexec 和路径包含判断都需要普通 Win32 路径。
-    // Windows canonicalize adds a \\?\ or \\?\UNC\ prefix; msiexec and containment checks both need ordinary Win32 paths.
+    // Windows canonicalize 会加上 \\?\ 或 \\?\UNC\ 前缀；NSIS 安装器与路径包含判断都需要普通 Win32 路径。
+    // Windows canonicalize adds \\?\ or \\?\UNC\ prefixes; NSIS and containment checks require plain Win32 paths.
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
@@ -20,8 +25,13 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-pub fn canonicalize_existing(path: &Path) -> Result<PathBuf, String> {
-    fs::canonicalize(path).map_err(|error| format!("Cannot resolve path {}: {}", path.display(), error))
+// 规范化现有路径并按组件前缀校验是否落在允许目录内；assert_update_file 同时拒收符号链接并确保 updates 目录存在。
+// Canonicalizes existing paths and enforces component-wise containment; assert_update_file also rejects symlinks and ensures updates exists.
+pub fn canonicalize_existing(paths: &DataPaths, path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|error| {
+        crate::app_log::warn(paths, "fs_guard", format!("Cannot resolve path {}: {}", path.display(), error));
+        "Cannot resolve path".to_string()
+    })
 }
 
 pub fn path_is_within(path: &Path, root: &Path) -> bool {
@@ -30,9 +40,9 @@ pub fn path_is_within(path: &Path, root: &Path) -> bool {
     path.starts_with(&root)
 }
 
-pub fn assert_path_within(path: &Path, root: &Path, label: &str) -> Result<PathBuf, String> {
-    let canonical = canonicalize_existing(path)?;
-    let root = canonicalize_existing(root)?;
+pub fn assert_path_within(paths: &DataPaths, path: &Path, root: &Path, label: &str) -> Result<PathBuf, String> {
+    let canonical = canonicalize_existing(paths, path)?;
+    let root = canonicalize_existing(paths, root)?;
     if !path_is_within(&canonical, &root) {
         return Err(format!("{} is outside the allowed directory", label));
     }
@@ -40,15 +50,32 @@ pub fn assert_path_within(path: &Path, root: &Path, label: &str) -> Result<PathB
 }
 
 pub fn assert_resource_file(paths: &DataPaths, candidate: &Path) -> Result<PathBuf, String> {
-    assert_path_within(candidate, &paths.resources, "Image path")
+    assert_path_within(paths, candidate, &paths.resources, "Image path")
+}
+
+pub(crate) fn update_directory(paths: &DataPaths) -> Result<PathBuf, String> {
+    let updates = paths.data.join("updates");
+    fs::create_dir_all(&updates).map_err(|error| error.to_string())?;
+    if !fs::symlink_metadata(&updates).map_err(|error| error.to_string())?.is_dir() {
+        return Err("Invalid update directory".into());
+    }
+    canonicalize_existing(paths, &updates)
 }
 
 pub fn assert_update_file(paths: &DataPaths, candidate: &Path) -> Result<PathBuf, String> {
-    let updates = paths.data.join("updates");
-    fs::create_dir_all(&updates).map_err(|error| error.to_string())?;
-    assert_path_within(candidate, &updates, "Update package")
+    let updates = update_directory(paths)?;
+    if !fs::symlink_metadata(candidate).map_err(|error| error.to_string())?.is_file() {
+        return Err("Update package must be a regular file".into());
+    }
+    let canonical = canonicalize_existing(paths, candidate)?;
+    if canonical.parent() != Some(updates.as_path()) {
+        return Err("Update package is outside the allowed directory".into());
+    }
+    Ok(canonical)
 }
 
+// 校验历史导入/导出扩展名、文件大小上限与记录条数上限。
+// Validates history import/export extensions, file size limits, and record count caps.
 fn extension_of(path: &Path) -> String {
     path.extension()
         .and_then(|value| value.to_str())
@@ -59,7 +86,8 @@ fn extension_of(path: &Path) -> String {
 pub fn assert_history_file_extension(path: &Path, format: &str) -> Result<(), String> {
     let expected = match format.trim().to_ascii_lowercase().as_str() {
         "csv" => "csv",
-        _ => "json",
+        "json" => "json",
+        _ => return Err("Unsupported history format".into()),
     };
     let actual = extension_of(path);
     if actual != expected {
