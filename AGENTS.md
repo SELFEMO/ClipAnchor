@@ -9,6 +9,13 @@ The default shell is PowerShell. Pass commit messages and PR bodies with here-st
 本地 Cursor skill 在 `.cursor/skills/clipanchor-dev/`，该目录被 gitignore，**仓库内以本文件为准**。
 A local Cursor skill may exist under `.cursor/skills/clipanchor-dev/`; that directory is gitignored. **This file is the source of truth in the repository.**
 
+## Windows `cmd.exe` 引号与转义 / Quoting and escaping
+
+- 用双引号包住 `python -c` 的整段代码，Python 字符串用单引号，例如 `python -c "print('a>b|c&d')"`。`cmd.exe` 不把单引号当作参数引号。代码中需要双引号字符时可用 `chr(34)`，不要依赖 `\"` 保护命令行。
+  Enclose the entire `python -c` argument in double quotes and use single quotes for Python strings. Single quotes do not protect arguments in `cmd.exe`. Use `chr(34)` for a literal double quote instead of relying on `\"` for shell quoting.
+- 用双引号包住整个正则参数，例如 `rg -n "^(name|version)\s*=" src-tauri\Cargo.toml`。引号内保留正则自身的转义，不给 `|` 额外加 `^`。在引号外传递字面字符时，用 `^<`、`^>`、`^|`、`^&` 避免触发重定向、管道或命令分隔。
+  Double-quote the entire regex argument. Keep regex escapes intact and leave `|` unprefixed inside the quotes. Outside quotes, use `^<`, `^>`, `^|` and `^&` for literal characters to avoid redirection, pipes or command separation.
+
 ## Execution gate
 
 不要执行 `run` / `build` 或任何会改 Git 状态的命令，除非用户明确点了指令名：`run`、`build`、`git-status`、`git-update`、`git-commit`、`git-push`、`git-branch`、`git-pr`，或中文等价说法（运行、构建、提交、推送、新分支、开 PR）。
