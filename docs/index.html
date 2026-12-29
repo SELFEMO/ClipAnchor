@@ -503,7 +503,7 @@
           <a class="link" href="#quick-entry"><span data-zh="快捷键入">Quick Entry</span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></a>
         </article>
         <article><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg></span><h3 data-zh="轻量运行">Start quietly</h3><p data-zh="登录时可只启动托盘和后台服务，需要管理记录时再打开主窗口。">Start in the tray at login. Bring back the main window when you need it.</p></article>
-        <article><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span><h3 data-zh="随时暂停监听">Pause in a click</h3><p data-zh="复制私密信息前暂停监听，或开启本地轻量过滤，跳过疑似敏感文本。">Pause before copying a secret, or turn on the local sensitive text filter.</p></article>
+        <article><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span><h3 data-zh="随时暂停监听">Pause in a click</h3><p data-zh="复制私密信息前可暂停监听。也可开启轻量过滤，在本机检查文本和文件路径。">Pause before copying a secret. You can also enable the light filter to check text and file paths locally.</p></article>
         <article><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-tune"/></svg></span><h3 data-zh="自由调整">Make it yours</h3><p data-zh="切换主题与语言，分别调整窗口和卡片缩放，设定临时弹窗停留的时间。">Choose a theme and language, adjust card size and set how long temporary cards stay open.</p></article>
       </div>
     </section>
@@ -529,7 +529,7 @@
         <a class="link" referrerpolicy="no-referrer" href="https://github.com/SELFEMO/ClipAnchor/wiki/Privacy"><span data-zh="隐私保护指南">Privacy guide</span><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
       </div>
       <div>
-        <p data-zh="历史记录保存在本机的 SQLite 数据库中。可以选择捕获类型、暂停监听，或开启轻量过滤检查文本和文件名。过滤规则不会识别图片中的文字。">ClipAnchor stores history in a local SQLite database. Choose which types to capture, pause listening or enable the light filter for text and filenames. It does not scan text in images.</p>
+        <p data-zh="历史记录保存在本机的 SQLite 数据库中。你可以选择捕获类型或暂停监听。轻量过滤开启后，会检查复制的文本和文件路径（含目录名），不会识别图片中的文字。">ClipAnchor stores history in a local SQLite database. You can choose which types to capture or pause listening. When enabled, the light filter checks copied text and file paths, including directory names. It does not scan text in images.</p>
         <p data-zh="检查更新时应用会访问 GitHub。在线生成语言包时，界面文案会发给你选定的翻译服务。上方演示不会读取你的剪贴板。">Update checks contact GitHub. Generating an online language pack sends interface strings to your chosen translation service. The demo above never reads your clipboard.</p>
       </div>
     </section>
@@ -574,7 +574,7 @@
               <span data-zh="可用架构以 GitHub 正式版为准。">Available architectures vary by release.</span>
             </div>
             <p id="macNote" hidden><span data-zh="新构建采用 Ad-hoc 签名，尚无 Developer ID 签名和 Apple 公证。如提示无法验证开发者，确认来源和完整性后可按 Apple 指引单独允许打开。若提示应用已损坏，请先核对架构、DMG 摘要和应用签名。">New builds use Ad-hoc signing without Developer ID or Apple notarization. If macOS cannot verify the developer, check the source and integrity before following Apple’s instructions. For a damaged-app alert, check the CPU, DMG digest and app signature first.</span> <a class="link" id="apple" referrerpolicy="no-referrer" href="https://support.apple.com/en-us/102445"><span data-zh="Apple 指引">Apple guidance</span></a></p>
-            <p data-zh="Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。" id="linuxNote" hidden>Linux requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator.</p>
+            <p data-zh="Linux 需要 GTK 3、WebKitGTK 4.1 和 Ayatana AppIndicator。要在重启后继续使用翻译 API 密钥，还需安装 secret-tool，并确保当前桌面会话能通过 Secret Service 访问已解锁的密钥环。" id="linuxNote" hidden>Linux requires GTK 3, WebKitGTK 4.1 and Ayatana AppIndicator. To keep your translation API key across restarts, install secret-tool and make sure your desktop session can access an unlocked keyring through Secret Service.</p>
           </div>
           <div class="brew">
             <h3><a referrerpolicy="no-referrer" href="https://github.com/SELFEMO/homebrew-tap"><img src="assets/selfemo-brew-tap.svg" width="40" height="40" alt="SELFEMO Homebrew Tap"></a><span data-zh="通过 Homebrew 安装">Install with Homebrew</span></h3>
@@ -584,7 +584,7 @@
             <p data-zh="Intel 需要双架构 Cask。若配方仅列出 ARM64，请下载 Intel DMG。">Intel requires the dual-architecture Cask. If the Cask lists only ARM64, download the Intel DMG.</p>
             <div class="terminal"><code>brew install --cask selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <strong>Linux · x86_64 / ARM64</strong>
-            <p data-zh="可用架构及各自版本以 Linux Formula 为准。">Check the Linux Formula for supported architectures and their versions.</p>
+            <p data-zh="可用架构及版本以 Linux Formula 为准。Formula 直接解包 DEB。要保存翻译 API 密钥，请另行确认 secret-tool 和 Secret Service 可用。">Check the Linux Formula for supported architectures and versions. The formula unpacks the DEB directly. To save your translation API key, check that secret-tool and Secret Service are available.</p>
             <div class="terminal"><code>brew install --formula selfemo/tap/clipanchor</code><button class="square copy" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button></div>
             <span id="copyResult" role="status"></span>
             <details>
